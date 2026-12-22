@@ -364,16 +364,19 @@ def compact_market(d):
              for it in sh["items"]]
     shift = {"c": r2(sh["coverage_pct"]), "r": sh["rise_n"], "k": sh["cool_n"], "i": items}
 
+    def chip_rows(lst):
+        out = []
+        for r in lst or []:
+            mv = r.get("main")
+            out.append([r["name"], r2(r["chg"]), r.get("label") or "",
+                        1 if (mv is not None and mv > 0) else (0 if mv is not None else 2)])
+        return out
     themes = []
     for t in d["themes"]:
-        rows = []
-        for r in t.get("seats_view") or []:
-            mv = r.get("main")
-            rows.append([r["name"], r2(r["chg"]), r.get("label") or "",
-                         1 if (mv is not None and mv > 0) else (0 if mv is not None else 2)])
         themes.append([t["name"], t["rating"], t["seats"], t["limits"], t["max_board"],
-                       t["main_txt"], t["inflow_cnt"], t["conclusion"], rows,
-                       t.get("sample_n") or 0])
+                       t["main_txt"], t["inflow_cnt"], t["conclusion"],
+                       chip_rows(t.get("seats_view")), t.get("sample_n") or 0,
+                       chip_rows(t.get("picks_view"))])
 
     def plate(lst):
         out = []
@@ -766,15 +769,26 @@ def main(out_path="/workspace/market_latest.json"):
         rep_codes = {s["code"] for s in reps_sorted}
         seat_rest = sorted([s for s in stocks if s["code"] in union_top30_codes and s["code"] not in rep_codes],
                            key=rep_key, reverse=True)
-        # 样本内涨停票也补齐显示，让「涨停 N 家」有明细可查（带板数徽章）
+        # 卡片个股分三段：3 只代表 → 样本内双榜前30席位票 → 分隔线下 2 只特别推荐
         shown_codes = {s["code"] for s in reps_sorted + seat_rest}
-        lim_rest = sorted([s for s in stocks if s["is_limit"] and s["code"] not in shown_codes],
-                          key=rep_key, reverse=True)
         seats_view = []
-        for s in reps_sorted + seat_rest + lim_rest:
+        for s in reps_sorted + seat_rest:
             f = funds.get(s["code"])
             seats_view.append({"name": s["name"], "chg": s["chg"], "label": s["label"],
                                "rep": s["code"] in rep_codes,
+                               "main": f["main"] if f else None})
+        # 特别推荐：未显示的样本票里，涨停优先、其次主力净流入最大，最多 2 只；排除大跌/跌停票
+        rest = [s for s in stocks if s["code"] not in shown_codes and s["chg"] > -5]
+        def pick_key(s):
+            f = funds.get(s["code"])
+            m = f["main"] if f else -1e18
+            return (1 if s["is_limit"] else 0, 1 if f and m > 0 else 0,
+                    m, s["boards"], s["chg"])
+        picks = sorted(rest, key=pick_key, reverse=True)[:2]
+        picks_view = []
+        for s in picks:
+            f = funds.get(s["code"])
+            picks_view.append({"name": s["name"], "chg": s["chg"], "label": s["label"],
                                "main": f["main"] if f else None})
         # 相关题材别名
         alias_cnt = {}
@@ -851,7 +865,7 @@ def main(out_path="/workspace/market_latest.json"):
             "board_rank": cb["rank"] if cb else 0, "board_chg": cb["chg"] if cb else None,
             "board_name": cb["name"] if cb else "",
             "full_zt": cb["zt"] if cb else 0,
-            "inds": inds, "reps": reps, "seats_view": seats_view,
+            "inds": inds, "reps": reps, "seats_view": seats_view, "picks_view": picks_view,
             "logic": logic, "conclusion": concl,
             "breakdown": breakdown, "_stocks": stocks,
             "sample_chg": round(avg_chg, 2),
