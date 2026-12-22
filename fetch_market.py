@@ -43,7 +43,7 @@ def fmt_amt(v):
 # ---------------- 1. 指数 ----------------
 def fetch_indices():
     codes = ["s_sh000001", "s_sz399006", "s_sh000688", "sh000001",
-             "gb_ixic", "znb_KOSPI", "int_hangseng", "int_nikkei",
+             "gb_ixic", "znb_KOSPI", "int_hangseng",
              "hf_CHA50CFD", "hf_OIL", "hf_GC", "hf_SI", "hf_CAD"]
     r = get("https://hq.sinajs.cn/list=" + ",".join(codes), headers=SINA_HEAD)
     r.encoding = "gbk"
@@ -72,9 +72,6 @@ def fetch_indices():
     f = raw.get("znb_KOSPI", [])
     if len(f) > 3:
         add("kospi", "韩国 KOSPI", "韩股 · 首尔综指", round(num(f[1]), 2), num(f[3]))
-    f = raw.get("int_nikkei", [])
-    if len(f) > 3:
-        add("nikkei", "日经 225", "日股 · 东京", round(num(f[1]), 2), num(f[3]))
     f = raw.get("int_hangseng", [])
     if len(f) > 3:
         add("hsi", "恒生指数", "港股 · 主板", round(num(f[1]), 2), num(f[3]))
@@ -111,65 +108,6 @@ def fetch_indices():
     if len(f) > 31:
         trade_date = f[30]
     return out, trade_date, raw
-
-
-# ---------------- 2. 全市场统计 ----------------
-def fetch_market_stats():
-    base = ("https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/"
-            "Market_Center.getHQNodeData?page={}&num=100&sort=symbol&asc=1&node=hs_a&symbol=&_s_r_a=page")
-    try:
-        cnt = int(get("https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/"
-                      "Market_Center.getHQNodeStockCount?node=hs_a", headers=SINA_HEAD).text.strip().strip('"'))
-    except Exception:
-        cnt = 5600
-    pages = cnt // 100 + 2
-
-    def pg(i):
-        try:
-            r = get(base.format(i), headers=SINA_HEAD, timeout=15)
-            arr = r.json() or []
-            return arr
-        except Exception:
-            return []
-
-    rows = []
-    with ThreadPoolExecutor(8) as ex:
-        for arr in ex.map(pg, range(1, pages + 1)):
-            rows.extend(arr)
-    # 去重
-    seen, uniq = set(), []
-    for x in rows:
-        if x.get("symbol") and x["symbol"] not in seen:
-            seen.add(x["symbol"]); uniq.append(x)
-    valid = []
-    for x in uniq:
-        try:
-            if float(x.get("trade") or 0) > 0:
-                valid.append(x)
-        except Exception:
-            pass
-    up = sum(1 for x in valid if float(x.get("changepercent") or 0) > 0)
-    dn = sum(1 for x in valid if float(x.get("changepercent") or 0) < 0)
-    flat = len(valid) - up - dn
-    amount = sum(float(x.get("amount") or 0) for x in valid)
-    nmc = sum(float(x.get("nmc") or 0) for x in valid)
-    shares = 0.0
-    prev_mv = 0.0
-    for x in valid:
-        nm = float(x.get("nmc") or 0)
-        tr = float(x["trade"])
-        pc = float(x.get("pricechange") or 0)
-        sh = nm * 10000 / tr
-        shares += sh
-        prev_mv += sh * (tr - pc)
-    avg_px = (nmc * 10000 / shares) if shares else 0
-    avg_prev = (prev_mv / shares) if shares else 0
-    avg_pct = (avg_px / avg_prev - 1) * 100 if avg_prev else 0
-    return {
-        "total": len(valid), "up": up, "down": dn, "flat": flat,
-        "up_ratio": round(up / len(valid) * 100, 1) if valid else 0,
-        "amount": amount, "avg_price": round(avg_px, 2), "avg_pct": round(avg_pct, 2),
-    }
 
 
 # ---------------- 3. 同花顺热榜 ----------------
@@ -330,21 +268,9 @@ def compact_market(d):
     """精简快照：短键 + 数组行。"""
     def r2(v):
         return round(float(v), 2)
-    ix = []
-    for x in d["indices"]:
-        g = 0 if x["group"] == "global" else 1
-        if x["key"] == "amount":
-            val = "%.2f万亿" % x["value"]
-        elif x["key"] == "avgprice":
-            val = "%.2f" % x["value"]
-        elif x["key"] == "breadth":
-            val = "%d/%d" % (x["breadth"]["up"], x["breadth"]["down"])
-        else:
-            val = ("%%.%df" % x["digits"]) % x["value"]
-        row = [g, x["name"], val, None if x["pct"] is None else r2(x["pct"])]
-        if x["key"] == "breadth":
-            row.append("占比 %.1f%%" % x["breadth"]["ratio"])
-        ix.append(row)
+    ix = [[0 if x["group"] == "global" else 1, x["name"],
+           ("%%.%df" % x["digits"]) % x["value"],
+           None if x["pct"] is None else r2(x["pct"])] for x in d["indices"]]
 
     db = [[r["name"], r2(r["chg"]), r["ths"] or 0, r["em"] or 0, 1 if r["inter"] else 0, r["code"]]
           for r in d["double"]["list"]]
@@ -427,10 +353,9 @@ def compact_market(d):
 def main(out_path="/workspace/market_latest.json"):
     t0 = time.time()
     indices, trade_date, _raw = fetch_indices()
-    stats = fetch_market_stats()
     ths = fetch_ths()
     em = fetch_em()
-    print("indices/market/ths/em %.1fs" % (time.time() - t0), trade_date, stats["up"], stats["down"])
+    print("indices/ths/em %.1fs" % (time.time() - t0), trade_date)
 
     # 行情补全：东财榜全部 + 热榜资金池 + 海外龙头池
     h1, d1 = ths["h1"], ths["d1"]
@@ -919,19 +844,7 @@ def main(out_path="/workspace/market_latest.json"):
         return res
     hk_top, us_top = ov_top(ths["hk"]), ov_top(ths["usa"])
 
-    # ---------- 指数卡片补充 ----------
     idx_cards = list(indices)
-    idx_cards.append({"key": "avgprice", "group": "cn", "name": "A股平均股价", "sub": "流通市值加权 · 元",
-                      "value": stats["avg_price"], "pct": stats["avg_pct"], "unit": "", "digits": 2,
-                      "note": "流通市值加权"})
-    idx_cards.append({"key": "amount", "group": "cn", "name": "两市成交额", "sub": "沪深京合计",
-                      "value": round(stats["amount"] / 1e12, 2), "pct": None, "unit": "万亿", "digits": 2,
-                      "note": "沪深京合计"})
-    idx_cards.append({"key": "breadth", "group": "cn", "name": "上涨 / 下跌家数", "sub": "全市场 A 股",
-                      "value": stats["up"], "pct": None, "unit": "", "digits": 0,
-                      "note": "平盘 %d 家 · 上涨占比 %s%%" % (stats["flat"], stats["up_ratio"]),
-                      "breadth": {"up": stats["up"], "down": stats["down"], "flat": stats["flat"],
-                                  "ratio": stats["up_ratio"]}})
 
     # 去掉内部字段
     for t in themes:
@@ -940,7 +853,7 @@ def main(out_path="/workspace/market_latest.json"):
     data = {
         "updated": NOW(), "trade_date": trade_date or "",
         "refresh_minutes": 5,
-        "indices": idx_cards, "market": stats,
+        "indices": idx_cards,
         "double": {"total": len(union_list), "inter": len(overlap),
                    "list": union_list, "overlap": overlap,
                    "ths_n": len(ths_rank), "em_n": len(em_rank)},
