@@ -729,26 +729,9 @@ def main(out_path="/workspace/market_latest.json"):
     themes_all.sort(key=lambda t: (-t["score"], -t["limits"], -t["seats"]))
     themes = themes_all[:6]
 
-    # 强度评分：以原始强度分为权重归一到 100 分，6 条主线合计恰好 100（最大余数法配平）
-    def norm_rating(ts, total=100):
-        base = [max(t["score"], 0) for t in ts]
-        s = sum(base)
-        if not ts:
-            return
-        if s <= 0:
-            q, r = divmod(total, len(ts))
-            for i, t in enumerate(ts):
-                t["rating"] = q + (1 if i < r else 0)
-            return
-        raw = [total * v / s for v in base]
-        vals = [int(x) for x in raw]
-        left = total - sum(vals)
-        order = sorted(range(len(ts)), key=lambda i: (-(raw[i] - vals[i]), -base[i]))
-        for i in order[:left]:
-            vals[i] += 1
-        for t, v in zip(ts, vals):
-            t["rating"] = v
-    norm_rating(themes)
+    # 强度评分：每条主线独立按百分制打分，单条满分 100（原始强度点数封顶）
+    for t in themes:
+        t["rating"] = min(100, max(0, int(round(t["score"]))))
     # 补齐：若不足 6 条，从概念榜/全部热股里补一个宽泛主题
     print("themes all:", [(t["key"], t["name"], t["score"], t["seats"], t["limits"], t["max_board"]) for t in themes_all[:9]])
 
@@ -886,7 +869,7 @@ def main(out_path="/workspace/market_latest.json"):
         "funds": fund_view, "fund_meta": fund_meta,
         "overseas": overseas, "overseas_warn": warn,
         "hk_top": hk_top, "us_top": us_top,
-        "formula": "原始强度分 = 席位(双榜前30个股数)×2 + 涨停个股数×3 + 最高连板数 + 资金方向(主力净流入合计>0记2) + 主力净流入个股数；展示评分按6条主线归一，合计100",
+        "formula": "强度评分(单条满分100，超过封顶) = 席位(双榜前30个股数)×2 + 涨停个股数×3 + 最高连板数 + 资金方向(主力净流入合计>0记2) + 主力净流入个股数；各主线独立计分",
     }
     data = compact_market(data)
     with open(out_path, "w", encoding="utf-8") as f:
