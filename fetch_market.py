@@ -369,7 +369,8 @@ def compact_market(d):
         for r in lst or []:
             mv = r.get("main")
             out.append([r["name"], r2(r["chg"]), r.get("label") or "",
-                        1 if (mv is not None and mv > 0) else (0 if mv is not None else 2)])
+                        1 if (mv is not None and mv > 0) else (0 if mv is not None else 2),
+                        1 if r.get("pick") else 0])
         return out
     themes = []
     for t in d["themes"]:
@@ -769,7 +770,7 @@ def main(out_path="/workspace/market_latest.json"):
         rep_codes = {s["code"] for s in reps_sorted}
         seat_rest = sorted([s for s in stocks if s["code"] in union_top30_codes and s["code"] not in rep_codes],
                            key=rep_key, reverse=True)
-        # 卡片个股分三段：3 只代表 → 样本内双榜前30席位票 → 分隔线下 2 只特别推荐
+        # 卡片个股分三段：3 只代表 → 样本内双榜前30席位票 → 分隔线下：全部涨停票 + 末尾推荐
         shown_codes = {s["code"] for s in reps_sorted + seat_rest}
         seats_view = []
         for s in reps_sorted + seat_rest:
@@ -777,19 +778,22 @@ def main(out_path="/workspace/market_latest.json"):
             seats_view.append({"name": s["name"], "chg": s["chg"], "label": s["label"],
                                "rep": s["code"] in rep_codes,
                                "main": f["main"] if f else None})
-        # 特别推荐：未显示的样本票里，涨停优先、其次主力净流入最大，最多 2 只；排除大跌/跌停票
+        # 横线下：未显示的样本票里先列全部今日涨停票，最下面再放 1-2 只主力净流入居前的推荐；排除大跌/跌停票
         rest = [s for s in stocks if s["code"] not in shown_codes and s["chg"] > -5]
-        def pick_key(s):
+        def limit_key(s):
             f = funds.get(s["code"])
-            m = f["main"] if f else -1e18
-            return (1 if s["is_limit"] else 0, 1 if f and m > 0 else 0,
-                    m, s["boards"], s["chg"])
-        picks = sorted(rest, key=pick_key, reverse=True)[:2]
+            return (s["boards"], f["main"] if f else -1e18, s["chg"])
+        limit_rest = sorted([s for s in rest if s["is_limit"]], key=limit_key, reverse=True)
+        inflow_rest = sorted([s for s in rest if not s["is_limit"]
+                              and funds.get(s["code"]) and funds[s["code"]]["main"] > 0],
+                             key=lambda s: (funds[s["code"]]["main"], s["chg"]), reverse=True)[:2]
+        inflow_codes = {s["code"] for s in inflow_rest}
         picks_view = []
-        for s in picks:
+        for s in limit_rest + inflow_rest:
             f = funds.get(s["code"])
             picks_view.append({"name": s["name"], "chg": s["chg"], "label": s["label"],
-                               "main": f["main"] if f else None})
+                               "main": f["main"] if f else None,
+                               "pick": s["code"] in inflow_codes})
         # 相关题材别名
         alias_cnt = {}
         for t in g["tags"]:
