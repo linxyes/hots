@@ -173,6 +173,62 @@ def fetch_ths():
     return res
 
 
+# ---------------- 主线题材关键词组（聚类与涨停原因题材判定共用） ----------------
+GROUP_RULES = [
+    ("机器人", ["机器人", "人形机器人", "减速器", "灵巧手", "伺服", "机器视觉", "丝杠", "谐波"]),
+    ("AI应用", ["AI应用", "人工智能", "AIGC", "大模型", "MLOps", "ChatGPT", "智能体", "多模态", "Sora", "AI手机", "AI眼镜"]),
+    ("算力硬件", ["CPO", "光模块", "光通信", "光纤", "算力", "数据中心", "液冷", "服务器", "PCB", "铜连接", "交换机"]),
+    ("芯片存储", ["芯片", "半导体", "存储", "光刻", "先进封装", "HBM", "芯片概念", "晶圆", "第三代半导体"]),
+    ("网络安全", ["网络安全", "数据安全", "信创", "国产操作系统", "国产软件", "华为鲲鹏", "华为昇腾", "电子身份证", "密码", "财税数字化", "数据要素"]),
+    ("量子科技", ["量子科技", "量子计算", "量子通信"]),
+    ("数字货币", ["数字货币", "跨境支付", "稳定币", "移动支付", "区块链", "Web3.0"]),
+    ("创新药", ["创新药", "医药", "生物", "CXO", "医疗", "疫苗", "减肥药", "中药", "化学制药"]),
+    ("消费", ["消费", "旅游", "零售", "食品", "啤酒", "冰雪", "预制菜", "IP经济", "潮玩", "免税"]),
+    ("汽车", ["汽车", "新能源车", "锂电", "电池", "无人驾驶", "整车", "汽车零部件"]),
+    ("卫星军工", ["卫星导航", "卫星互联网", "商业航天", "军工", "低空经济", "无人机"]),
+    ("金融", ["券商", "银行", "保险", "多元金融", "房地产"]),
+]
+
+def is_theme_tag(t, concept_board=None, industry_map=None):
+    """涨停原因题材词：命中题材组或板块榜才算有效题材，避免个股描述词污染"""
+    if any(k in t for _k, kws in GROUP_RULES for k in kws):
+        return True
+    return bool((concept_board and t in concept_board) or (industry_map and t in industry_map))
+
+
+# ---------------- 3b. 涨停原因（同花顺涨停池 reason_type） ----------------
+def fetch_limit_reasons(days=6):
+    """近若干自然日的涨停原因题材词，返回 {code: [题材词...]}；失败静默降级为空"""
+    base = "https://data.10jqka.com.cn/dataapi/limit_up/limit_up_pool"
+    field = "199112,10,9001,330323,330324,330325,9002,330329,133971,133970,1968584,3475914,9003,9004"
+    today = datetime.now(timezone(timedelta(hours=8))).date()
+    dates = [(today - timedelta(days=i)).strftime("%Y%m%d") for i in range(days)]
+    head = {"User-Agent": "Mozilla/5.0", "Referer": "https://data.10jqka.com.cn/"}
+
+    def one(ds):
+        u = "%s?page=1&limit=200&field=%s&filter=HS,GEM2STAR&order_field=330324&order_type=0&date=%s" % (
+            base, field, ds)
+        try:
+            j = get(u, headers=head, retries=1, timeout=12).json()
+            return [(x.get("code", ""), x.get("reason_type") or "")
+                    for x in ((j.get("data") or {}).get("info") or [])]
+        except Exception:
+            return []
+
+    out = {}
+    with ThreadPoolExecutor(6) as ex:
+        for rows in ex.map(one, dates):
+            for code, reason in rows:
+                if not code or not reason:
+                    continue
+                arr = out.setdefault(code, [])
+                for k in re.split(r"[+＋、,，/]", reason):
+                    k = k.strip()
+                    if k and k not in arr:
+                        arr.append(k)
+    return out
+
+
 # ---------------- 4. 东财人气榜 ----------------
 def fetch_em():
     r = requests.post("https://emappdata.eastmoney.com/stockrank/getAllCurrentList",
@@ -352,6 +408,10 @@ def main(out_path="/workspace/market_latest.json"):
 
     # 行情补全：东财榜全部 + 热榜资金池 + 海外龙头池
     h1, d1 = ths["h1"], ths["d1"]
+    reason_map = fetch_limit_reasons()
+    for x in h1 + d1:
+        x["reasons"] = reason_map.get(x["code"], [])
+    print("limit reasons %d codes %.1fs" % (len(reason_map), time.time() - t0))
     h1_by = {x["code"]: x for x in h1}
     d1_by = {x["code"]: x for x in d1}
     em30 = em[:30]
@@ -478,27 +538,33 @@ def main(out_path="/workspace/market_latest.json"):
         return 2
 
     def sector_judge(code):
-        # 板块涨跌幅只取同花顺概念/行业热榜自带的真实涨跌幅，不用个股均值冒充
+        # 题材归属优先取涨停原因（实际炒作方向），其次静态概念标签；
+        # 涨跌幅只取同花顺概念/行业热榜自带的真实值，不用个股均值冒充
         x = h1_by.get(code) or d1_by.get(code)
-        tags = (x or {}).get("concepts") or []
-        hit = None
+        concept_tags = (x or {}).get("concepts") or []
+        reason_tags = [t for t in ((x or {}).get("reasons") or [])
+                       if is_theme_tag(t, concept_board, industry_board)]
+        tags = reason_tags + concept_tags
+        hit, hit_tag = None, ""
         for t in tags:
             hit = concept_board.get(t) or industry_board.get(t)
             if hit:
+                hit_tag = t
                 break
         if not hit:
             boards = list(concept_board.values()) + list(industry_board.values())
             for t in tags:
                 cand = [p for p in boards if t in p["name"] or p["name"] in t]
                 if cand:
-                    hit = min(cand, key=lambda z: z["rank"])
+                    hit, hit_tag = min(cand, key=lambda z: z["rank"]), t
                     break
         if hit:
-            return hit["name"], round(hit["chg"], 2), sec_lvl(hit["chg"], hit["zt"]), True
+            return hit["name"], round(hit["chg"], 2), sec_lvl(hit["chg"], hit["zt"]), True, hit_tag in reason_tags
         if not tags:
-            return "", None, 2, False
-        best = max(tags, key=lambda t: sum(1 for s in h1 if t in (s.get("concepts") or [])))
-        return best, None, 2, False
+            return "", None, 2, False, False
+        best = max(reason_tags or concept_tags,
+                   key=lambda t: sum(1 for s in h1 if t in (s.get("concepts") or []) or t in (s.get("reasons") or [])))
+        return best, None, 2, False, best in reason_tags
 
     def mk_item(c, typ):
         info = stock_info(c)
@@ -519,9 +585,10 @@ def main(out_path="/workspace/market_latest.json"):
         else:
             desc = "24h 第 %d 名 → 1h 第 %d 名，下降 %d 位" % (d, a, a - d)
             base = "排名快速下滑，关注度降温，注意兑现压力"
-        sec, sec_chg, sec_lvl, sec_ok = sector_judge(c)
+        sec, sec_chg, sec_lvl, sec_ok, from_reason = sector_judge(c)
+        src = "涨停原因指向" if from_reason else "板块"
         if sec_ok:
-            env = "板块%s %+.2f%% %s" % (sec, sec_chg,
+            env = "%s%s %+.2f%% %s" % (src, sec, sec_chg,
                   "形成共振支撑" if sec_chg >= 1 else ("同步走弱形成拖累" if sec_chg < 0 else "表现平淡"))
         else:
             env = "%s未上板块热榜，无板块涨跌幅" % (sec or "所属板块")
@@ -574,26 +641,17 @@ def main(out_path="/workspace/market_latest.json"):
     plate_notes.append("涨停家数为概念/行业榜自带口径（全市场）；主线评分按样本内涨停数计入（15家封顶/35分），是权重最高因子，席位与连板高度决定持续性。")
 
     # ---------- 主线方向 ----------
-    GROUP_RULES = [
-        ("机器人", ["机器人", "人形机器人", "减速器", "灵巧手", "伺服", "机器视觉", "丝杠", "谐波"]),
-        ("AI应用", ["AI应用", "人工智能", "AIGC", "大模型", "MLOps", "ChatGPT", "智能体", "多模态", "Sora", "AI手机", "AI眼镜"]),
-        ("算力硬件", ["CPO", "光模块", "光通信", "光纤", "算力", "数据中心", "液冷", "服务器", "PCB", "铜连接", "交换机"]),
-        ("芯片存储", ["芯片", "半导体", "存储", "光刻", "先进封装", "HBM", "芯片概念", "晶圆", "第三代半导体"]),
-        ("网络安全", ["网络安全", "数据安全", "信创", "国产操作系统", "国产软件", "华为鲲鹏", "华为昇腾", "电子身份证", "密码", "财税数字化", "数据要素"]),
-        ("量子科技", ["量子科技", "量子计算", "量子通信"]),
-        ("数字货币", ["数字货币", "跨境支付", "稳定币", "移动支付", "区块链", "Web3.0"]),
-        ("创新药", ["创新药", "医药", "生物", "CXO", "医疗", "疫苗", "减肥药", "中药", "化学制药"]),
-        ("消费", ["消费", "旅游", "零售", "食品", "啤酒", "冰雪", "预制菜", "IP经济", "潮玩", "免税"]),
-        ("汽车", ["汽车", "新能源车", "锂电", "电池", "无人驾驶", "整车", "汽车零部件"]),
-        ("卫星军工", ["卫星导航", "卫星互联网", "商业航天", "军工", "低空经济", "无人机"]),
-        ("金融", ["券商", "银行", "保险", "多元金融", "房地产"]),
-    ]
+    concept_board = {p["name"]: p for p in ths["concept"]}
+    industry_board = ths["industry"]
+    industry_map = {p["name"]: p for p in ths["industry"]}
+
     all_tags = {}
     for x in h1:
         for t in x["concepts"]:
             all_tags[t] = all_tags.get(t, 0) + 1
-    concept_board = {p["name"]: p for p in ths["concept"]}
-    industry_board = ths["industry"]
+        for t in x["reasons"]:
+            if is_theme_tag(t, concept_board, industry_map):
+                all_tags[t] = all_tags.get(t, 0) + 1
 
     industry_hints = {
         "机器人": ["专用设备", "通用设备", "自动化设备", "电机", "仪器仪表"],
@@ -620,7 +678,7 @@ def main(out_path="/workspace/market_latest.json"):
                 tags.add(p["name"])
         if not tags:
             continue
-        stocks = [x for x in h1 if set(x["concepts"]) & tags]
+        stocks = [x for x in h1 if (set(x["concepts"]) | set(x["reasons"])) & tags]
         if not stocks:
             continue
         used_tags |= tags
@@ -640,7 +698,7 @@ def main(out_path="/workspace/market_latest.json"):
     extra_names = {p["name"] for p in ths["concept"][:10] if p["name"] not in used_tags}
     extra_names |= {t for t, n in all_tags.items() if n >= 3 and t not in used_tags}
     for nm in sorted(extra_names, key=lambda t: -(all_tags.get(t, 0))):
-        stocks = [x for x in h1 if nm in x["concepts"]]
+        stocks = [x for x in h1 if nm in x["concepts"] or nm in x["reasons"]]
         if len(stocks) >= 2:
             groups.append({"key": nm, "name": nm, "tags": {nm}, "stocks": stocks})
 
@@ -707,7 +765,7 @@ def main(out_path="/workspace/market_latest.json"):
             parts.append("概念榜第%d（%s %+.2f%%）" % (cb["rank"], cb["name"], cb["chg"]))
         if inds:
             parts.append("行业榜 %s" % "、".join("#%d %s" % (i["rank"], i["name"]) for i in inds))
-        parts.append("1h热榜100只中属该主线%d只：%d席双榜前30、%d家涨停（最高%d板）" % (len(stocks), seats, limits, max_board))
+        parts.append("1h热榜100只中概念/涨停原因命中该题材组%d只：%d席双榜前30、%d家涨停（最高%d板）" % (len(stocks), seats, limits, max_board))
         parts.append("主力合计%s、%d/%d只净流入" % (fmt_amt(main_sum), inflow_cnt, len(stocks)))
         logic = "；".join(parts) + "。"
         if rating_v >= 45:
