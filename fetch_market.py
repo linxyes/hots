@@ -369,8 +369,7 @@ def compact_market(d):
         for r in lst or []:
             mv = r.get("main")
             out.append([r["name"], r2(r["chg"]), r.get("label") or "",
-                        1 if (mv is not None and mv > 0) else (0 if mv is not None else 2),
-                        1 if r.get("pick") else 0])
+                        1 if (mv is not None and mv > 0) else (0 if mv is not None else 2)])
         return out
     themes = []
     for t in d["themes"]:
@@ -403,12 +402,36 @@ def compact_market(d):
         return re.sub(r"\s*·\s*", " · ", s)
 
     ov = []
+    tmap = {t["name"]: t for t in d["themes"]}
+    groups = {}
     for o in d["overseas"]:
+        groups.setdefault(o["title"], []).append(o)
+    # 以海外方向为主语，同一海外方向只列一张卡，合并其对应的 A 股主线作参考
+    for title, items in groups.items():
+        o = items[0]
         sig = {"共振": 0, "背离": 1}.get(o["signal"], 2)
         chips = [[short(x["name"]), r2(x["pct"]), 1 if x.get("market") == "HK" else 0]
                  for x in o["overseas"][:4]]
-        ov.append([o["theme"], sig, r2(o["avg"]), chips, clean_a(o["a_detail"]),
-                   re.sub(r"\s+", " ", o["note"]).strip()])
+        avg = r2(o["avg"])
+        # 大涨利好在上、大跌利空在下
+        if avg >= 0.5:
+            dtag, dlab, hint = 0, "利好", "关注该方向映射承接"
+        elif avg <= -0.5:
+            dtag, dlab, hint = 1, "利空", "警惕该方向补跌与分歧"
+        else:
+            dtag, dlab, hint = 2, "中性", "以A股自身梯队为准"
+        refs = []
+        for it in items:
+            t = tmap.get(it["theme"], {})
+            refs.append("%s %d涨停·最高%d板" % (t.get("name", it["theme"]),
+                                               t.get("limits", 0), t.get("max_board", 0)))
+        ref = "、".join(refs) + " · " + hint
+        # 解读不再重复 A 股参考行已有的梯队数据
+        note = re.sub(r"\s+", " ", o["note"]).strip()
+        note = re.sub(r"，A股[^，]*", "", note)
+        note = re.sub(r"^海外均值[+-]?[\d.]+%，", "", note)
+        ov.append([o["theme"], sig, avg, chips, clean_a(o["a_detail"]),
+                   note, title, dtag, dlab, ref])
     warn = re.sub(r"\s+", " ", d.get("overseas_warn") or "").strip()
 
     def mkt_rows(lst):
@@ -787,13 +810,11 @@ def main(out_path="/workspace/market_latest.json"):
         inflow_rest = sorted([s for s in rest if not s["is_limit"]
                               and funds.get(s["code"]) and funds[s["code"]]["main"] > 0],
                              key=lambda s: (funds[s["code"]]["main"], s["chg"]), reverse=True)[:2]
-        inflow_codes = {s["code"] for s in inflow_rest}
         picks_view = []
         for s in limit_rest + inflow_rest:
             f = funds.get(s["code"])
             picks_view.append({"name": s["name"], "chg": s["chg"], "label": s["label"],
-                               "main": f["main"] if f else None,
-                               "pick": s["code"] in inflow_codes})
+                               "main": f["main"] if f else None})
         # 相关题材别名
         alias_cnt = {}
         for t in g["tags"]:
@@ -978,13 +999,13 @@ def main(out_path="/workspace/market_latest.json"):
     if store_warns:
         o = store_warns[0]
         parts = "、".join("%s %+.2f%%" % (x["name"], x["pct"]) for x in o["overseas"] if x["code"].replace(".HK", "") in ("MU", "SKHY", "SNDK"))
-        warn = "⚠ 重点背离 · 存储芯片：海外 %s 集体回调（均值 %+.2f%%），A股芯片链仍有涨停梯队，谨防外盘映射降温。" % (parts, o["focus_avg"])
+        warn = "⚠ 重点利空 · 存储芯片：海外 %s 集体回调（均值 %+.2f%%），A股芯片链仍有涨停梯队，谨防外盘映射降温。" % (parts, o["focus_avg"])
     elif divs:
         o = divs[0]
-        warn = "⚠ 背离信号 · %s：海外 %s 均值 %+.2f%%，与A股主线方向不一致，注意分歧。" % (
+        warn = "⚠ 利空信号 · %s：海外 %s 均值 %+.2f%%，与A股主线方向不一致，注意分歧。" % (
             o["theme"], "、".join(x["name"] for x in o["overseas"][:3]), o["avg"])
     else:
-        warn = "海外映射以共振/分化为主，暂无显著背离；继续跟踪外盘龙头对A股主线的映射强度。"
+        warn = "海外方向以利好/中性为主，暂无显著利空；继续跟踪外盘龙头对A股主线的映射强度。"
 
     # ---------- 港美股 TOP12 ----------
     def ov_top(lst):
