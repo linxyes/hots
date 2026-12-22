@@ -2,8 +2,11 @@ name: 更新盘面雷达快照
 
 on:
   schedule:
-    # 北京时间 08:00-22:55，作为保底唤醒；实际 5 分钟粒度由下方循环保证
-    - cron: '*/5 0-14 * * *'
+    # 交易时段：北京 周一~周五 08:00-15:55 每 5 分钟唤醒（UTC 00:00-07:55）
+    - cron: '*/5 0-7 * * 1-5'
+    # 非交易时段：全天每 30 分钟保底唤醒（循环内自动降为 30 分钟粒度）
+    - cron: '*/30 * * * *'
+  # 手动即时抓取：任意时间可用
   workflow_dispatch:
 
 permissions:
@@ -25,13 +28,13 @@ jobs:
           python-version: '3.11'
       - name: 安装依赖
         run: pip install requests
-      - name: 每 5 分钟循环抓取
+      - name: 抓取快照
+        env:
+          EVENT: ${{ github.event_name }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          END=$(( $(date +%s) + 3300 ))
-          while [ "$(date +%s)" -lt "$END" ]; do
-            T0=$(date +%s)
+          fetch_once() {
             if python3 fetch_market.py market_latest.json; then
               git add market_latest.json
               if ! git diff --staged --quiet; then
@@ -42,7 +45,20 @@ jobs:
             else
               echo "抓取失败，保留旧快照"
             fi
-            USED=$(( $(date +%s) - T0 ))
-            SLEEP=$(( 300 - USED ))
+          }
+          # 手动触发：抓一次即结束
+          if [ "$EVENT" = "workflow_dispatch" ]; then fetch_once; exit 0; fi
+          gap() {
+            local dow hm
+            dow=$(TZ=Asia/Shanghai date +%u)
+            hm=$((10#$(TZ=Asia/Shanghai date +%H%M)))
+            if [ "$dow" -le 5 ] && [ "$hm" -ge 800 ] && [ "$hm" -le 1555 ]; then echo 300; else echo 1800; fi
+          }
+          END=$(( $(date +%s) + 3300 ))
+          while [ "$(date +%s)" -lt "$END" ]; do
+            T0=$(date +%s)
+            fetch_once
+            G=$(gap)
+            SLEEP=$(( G - ( $(date +%s) - T0 ) ))
             [ "$SLEEP" -gt 0 ] && sleep "$SLEEP"
           done
