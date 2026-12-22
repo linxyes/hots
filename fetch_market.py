@@ -1,0 +1,963 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+盘面雷达数据抓取：重要指数 / 同花顺热榜 / 东财人气榜 / 资金流 -> market_latest.json
+数据源：新浪行情与资金流、腾讯行情、同花顺热榜、东方财富人气榜
+"""
+import requests, json, re, time, sys
+from datetime import datetime, timedelta, timezone
+from concurrent.futures import ThreadPoolExecutor
+
+UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"
+THS_HEAD = {"User-Agent": "Mozilla/5.0", "Referer": "https://eq.10jqka.com.cn/"}
+SINA_HEAD = {"User-Agent": UA, "Referer": "https://finance.sina.com.cn/"}
+NOW = lambda: datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def get(url, headers=None, retries=2, timeout=15, **kw):
+    last = None
+    for i in range(retries + 1):
+        try:
+            r = requests.get(url, headers=headers or SINA_HEAD, timeout=timeout, **kw)
+            if r.status_code == 200:
+                return r
+            last = RuntimeError("HTTP %s" % r.status_code)
+        except Exception as e:
+            last = e
+        time.sleep(0.4)
+    raise last
+
+
+def fmt_amt(v):
+    """元 -> 亿/万"""
+    if v is None:
+        return "--"
+    a = abs(v)
+    if a >= 1e8:
+        return ("+" if v > 0 else "-" if v < 0 else "") + ("%.2f亿" % (a / 1e8))
+    if a >= 1e4:
+        return ("+" if v > 0 else "-" if v < 0 else "") + ("%.0f万" % (a / 1e4))
+    return "%+.0f元" % v if v else "0"
+
+
+# ---------------- 1. 指数 ----------------
+def fetch_indices():
+    codes = ["s_sh000001", "s_sz399006", "s_sh000688", "sh000001",
+             "gb_ixic", "znb_KOSPI", "int_hangseng", "int_nikkei",
+             "hf_CHA50CFD", "hf_OIL", "hf_GC", "hf_SI", "hf_CAD"]
+    r = get("https://hq.sinajs.cn/list=" + ",".join(codes), headers=SINA_HEAD)
+    r.encoding = "gbk"
+    raw = {}
+    for line in r.text.split(";"):
+        m = re.match(r'var hq_str_(\w+)="(.*)"', line.strip())
+        if m:
+            raw[m.group(1)] = m.group(2).split(",")
+
+    def num(x):
+        try: return float(x)
+        except Exception: return 0.0
+
+    out = []
+    def add(key, name, sub, value, pct, unit="", digits=2, note=""):
+        out.append({"key": key, "group": "global", "name": name, "sub": sub, "value": value,
+                    "pct": round(pct, 2), "unit": unit, "digits": digits, "note": note})
+
+    # 美股/韩股/日股/港股
+    f = raw.get("gb_ixic", [])
+    if len(f) > 4:
+        price, chg, pct = num(f[1]), num(f[4]), num(f[2])
+        if pct == 0 and chg:
+            pct = chg / (price - chg) * 100 if price - chg else 0
+        add("ndx", "纳斯达克", "美股 · 综合指数", round(price, 2), pct)
+    f = raw.get("znb_KOSPI", [])
+    if len(f) > 3:
+        add("kospi", "韩国 KOSPI", "韩股 · 首尔综指", round(num(f[1]), 2), num(f[3]))
+    f = raw.get("int_nikkei", [])
+    if len(f) > 3:
+        add("nikkei", "日经 225", "日股 · 东京", round(num(f[1]), 2), num(f[3]))
+    f = raw.get("int_hangseng", [])
+    if len(f) > 3:
+        add("hsi", "恒生指数", "港股 · 主板", round(num(f[1]), 2), num(f[3]))
+    # 外盘期货/期指
+    specs = [("hf_CHA50CFD", "a50", "富时中国A50期指", "新加坡 · 夜盘", "", 2),
+             ("hf_OIL", "brent", "布伦特原油", "ICE · 美元/桶", "$", 2),
+             ("hf_GC", "gold", "COMEX黄金", "美元/盎司", "$", 2),
+             ("hf_SI", "silver", "COMEX白银", "美元/盎司", "$", 3),
+             ("hf_CAD", "copper", "伦铜", "LME · 美元/吨", "$", 1)]
+    for key, k, name, sub, unit, dg in specs:
+        f = raw.get(key, [])
+        if len(f) > 8:
+            price, prev = num(f[0]), num(f[7])
+            pct = (price / prev - 1) * 100 if prev else 0
+            add(k, name, sub, round(price, dg), pct, unit, dg)
+
+    # A 股指数
+    def add_cn(key, name, sub, price, pct, digits=2):
+        out.append({"key": key, "group": "cn", "name": name, "sub": sub, "value": round(price, digits),
+                    "pct": round(pct, 2), "unit": "", "digits": digits, "note": ""})
+
+    f = raw.get("s_sh000001", [])
+    trade_date = ""
+    if len(f) > 3:
+        add_cn("sh", "上证指数", "A股 · 沪市", num(f[1]), num(f[3]))
+    f = raw.get("s_sz399006", [])
+    if len(f) > 3:
+        add_cn("cyb", "创业板指", "A股 · 成长", num(f[1]), num(f[3]))
+    f = raw.get("s_sh000688", [])
+    if len(f) > 3 and f[1]:
+        add_cn("kcb", "科创 50", "A股 · 硬科技", num(f[1]), num(f[3]))
+    # 交易日取 sh000001 完整行情
+    f = raw.get("sh000001", [])
+    if len(f) > 31:
+        trade_date = f[30]
+    return out, trade_date, raw
+
+
+# ---------------- 2. 全市场统计 ----------------
+def fetch_market_stats():
+    base = ("https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/"
+            "Market_Center.getHQNodeData?page={}&num=100&sort=symbol&asc=1&node=hs_a&symbol=&_s_r_a=page")
+    try:
+        cnt = int(get("https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/"
+                      "Market_Center.getHQNodeStockCount?node=hs_a", headers=SINA_HEAD).text.strip().strip('"'))
+    except Exception:
+        cnt = 5600
+    pages = cnt // 100 + 2
+
+    def pg(i):
+        try:
+            r = get(base.format(i), headers=SINA_HEAD, timeout=15)
+            arr = r.json() or []
+            return arr
+        except Exception:
+            return []
+
+    rows = []
+    with ThreadPoolExecutor(8) as ex:
+        for arr in ex.map(pg, range(1, pages + 1)):
+            rows.extend(arr)
+    # 去重
+    seen, uniq = set(), []
+    for x in rows:
+        if x.get("symbol") and x["symbol"] not in seen:
+            seen.add(x["symbol"]); uniq.append(x)
+    valid = []
+    for x in uniq:
+        try:
+            if float(x.get("trade") or 0) > 0:
+                valid.append(x)
+        except Exception:
+            pass
+    up = sum(1 for x in valid if float(x.get("changepercent") or 0) > 0)
+    dn = sum(1 for x in valid if float(x.get("changepercent") or 0) < 0)
+    flat = len(valid) - up - dn
+    amount = sum(float(x.get("amount") or 0) for x in valid)
+    nmc = sum(float(x.get("nmc") or 0) for x in valid)
+    shares = 0.0
+    prev_mv = 0.0
+    for x in valid:
+        nm = float(x.get("nmc") or 0)
+        tr = float(x["trade"])
+        pc = float(x.get("pricechange") or 0)
+        sh = nm * 10000 / tr
+        shares += sh
+        prev_mv += sh * (tr - pc)
+    avg_px = (nmc * 10000 / shares) if shares else 0
+    avg_prev = (prev_mv / shares) if shares else 0
+    avg_pct = (avg_px / avg_prev - 1) * 100 if avg_prev else 0
+    return {
+        "total": len(valid), "up": up, "down": dn, "flat": flat,
+        "up_ratio": round(up / len(valid) * 100, 1) if valid else 0,
+        "amount": amount, "avg_price": round(avg_px, 2), "avg_pct": round(avg_pct, 2),
+    }
+
+
+# ---------------- 3. 同花顺热榜 ----------------
+def parse_pop(pop, chg):
+    """返回 (连板数, 是否涨停, 展示标签)"""
+    pop = (pop or "").strip()
+    if pop:
+        m = re.search(r"\d+天(\d+)板", pop)
+        if m:
+            return int(m.group(1)), True, pop
+        if "首板" in pop:
+            return 1, True, "首板涨停"
+        m = re.search(r"(\d+)连板", pop)
+        if m:
+            return int(m.group(1)), True, pop
+    if chg >= 9.8:
+        return 1, True, "涨停"
+    return 0, False, ""
+
+
+def fetch_ths():
+    base = "https://dq.10jqka.com.cn/fuyao/hot_list_data/out/hot_list/v1"
+    urls = {
+        "h1": base + "/stock?stock_type=a&type=hour&list_type=normal",
+        "d1": base + "/stock?stock_type=a&type=day&list_type=normal",
+        "concept": base + "/plate?type=concept",
+        "industry": base + "/plate?type=industry",
+        "hk": base + "/stock?stock_type=hk&type=day&list_type=normal",
+        "usa": base + "/stock?stock_type=usa&type=day&list_type=normal",
+    }
+    out = {}
+    with ThreadPoolExecutor(6) as ex:
+        futs = {k: ex.submit(get, u, THS_HEAD) for k, u in urls.items()}
+        for k, fu in futs.items():
+            j = fu.result().json()
+            out[k] = j.get("data", {})
+    def stock(x):
+        tag = x.get("tag") or {}
+        chg = round(float(x.get("rise_and_fall") or 0), 2)
+        pop = tag.get("popularity_tag") or ""
+        boards, islim, label = parse_pop(pop, chg)
+        return {"code": x.get("code", ""), "name": x.get("name", ""), "rank": int(x.get("order") or 0),
+                "chg": chg, "rate": x.get("rate") or "", "pop": pop, "label": label,
+                "boards": boards, "is_limit": islim, "concepts": tag.get("concept_tag") or []}
+    def plate(x):
+        zt_raw = x.get("tag") or ""
+        m = re.search(r"(\d+)家涨停", zt_raw)
+        return {"rank": int(x.get("order") or 0), "code": x.get("code", ""), "name": x.get("name", ""),
+                "chg": round(float(x.get("rise_and_fall") or 0), 2), "zt": int(m.group(1)) if m else 0,
+                "heat": float(x.get("rate") or 0), "hot": x.get("hot_tag") or "", "zt_raw": zt_raw,
+                "etf": x.get("etf_name") or ""}
+    def ov(x):
+        return {"rank": int(x.get("order") or 0), "code": x.get("code", ""), "name": x.get("name", ""),
+                "chg": round(float(x.get("rise_and_fall") or 0), 2)}
+    res = {
+        "h1": [stock(x) for x in out["h1"].get("stock_list", [])],
+        "d1": [stock(x) for x in out["d1"].get("stock_list", [])],
+        "concept": [plate(x) for x in out["concept"].get("plate_list", [])],
+        "industry": [plate(x) for x in out["industry"].get("plate_list", [])],
+        "hk": [ov(x) for x in out["hk"].get("stock_list", [])],
+        "usa": [ov(x) for x in out["usa"].get("stock_list", [])],
+    }
+    return res
+
+
+# ---------------- 4. 东财人气榜 ----------------
+def fetch_em():
+    r = requests.post("https://emappdata.eastmoney.com/stockrank/getAllCurrentList",
+                      json={"appId": "appId01", "globalId": "786e4c21-70dc-435a-93bb-38",
+                            "marketType": "", "pageNo": 1, "pageSize": 100},
+                      headers={"User-Agent": UA, "Content-Type": "application/json"}, timeout=15)
+    data = r.json().get("data") or []
+    out = []
+    for x in data:
+        sc = x.get("sc", "")
+        if len(sc) >= 8:
+            out.append({"code": sc[2:], "sc": sc, "rank": int(x.get("rk") or 0)})
+    out.sort(key=lambda z: z["rank"])
+    return out
+
+
+# ---------------- 5. 腾讯行情 ----------------
+def to_qq(code):
+    if code.startswith("6"):
+        return "sh" + code
+    if code.startswith("0") or code.startswith("3"):
+        return "sz" + code
+    return "bj" + code
+
+
+def fetch_tencent(qq_codes, batch=55):
+    qq_codes = list(dict.fromkeys(qq_codes))
+    out = {}
+    for i in range(0, len(qq_codes), batch):
+        chunk = qq_codes[i:i + batch]
+        try:
+            r = get("https://qt.gtimg.cn/q=" + ",".join(chunk), headers={"User-Agent": UA}, timeout=15)
+            r.encoding = "gbk"
+            for line in r.text.split(";"):
+                if "=" not in line or '="' not in line:
+                    continue
+                key = line.split("=")[0].strip().replace("v_", "")
+                body = line.split('="', 1)[1].rstrip('"\n')
+                f = body.split("~")
+                if len(f) < 35:
+                    continue
+                out[key] = {
+                    "name": f[1], "code_raw": f[2],
+                    "price": float(f[3] or 0), "prev": float(f[4] or 0),
+                    "chg": float(f[32] or 0), "open": float(f[5] or 0),
+                    "outer": float(f[7] or 0), "inner": float(f[8] or 0),
+                    "volume": float(f[6] or 0), "amount": float(f[37] or 0),  # A股:万元; 港美:元
+                    "time": f[30],
+                }
+        except Exception:
+            continue
+    return out
+
+
+# ---------------- 6. 新浪资金流 ----------------
+def fetch_one_fund(code):
+    prefix = "bj" if code[:1] in ("4", "8", "9") and not code.startswith("9") else ("sh" if code.startswith("6") else "sz")
+    if code.startswith("6"):
+        prefix = "sh"
+    elif code.startswith("0") or code.startswith("3"):
+        prefix = "sz"
+    else:
+        prefix = "bj"
+    try:
+        r = get("https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/"
+                "MoneyFlow.ssi_ssfx_flzjtj?daima=" + prefix + code, headers=SINA_HEAD, timeout=10)
+        j = json.loads(r.text)
+        def f(k):
+            try: return float(j.get(k) or 0)
+            except Exception: return 0.0
+        r0in, r0out = f("r0_in"), f("r0_out")
+        r1in, r1out = f("r1_in"), f("r1_out")
+        return code, {
+            "main": f("netamount"), "r0": r0in - r0out, "r1": r1in - r1out,
+            "r2": f("r2_in") - f("r2_out"), "r3": f("r3_in") - f("r3_out"),
+            "r0_ratio": f("r0x_ratio"),
+        }
+    except Exception:
+        return code, None
+
+
+def fetch_funds(codes):
+    out = {}
+    with ThreadPoolExecutor(6) as ex:
+        for code, v in ex.map(fetch_one_fund, list(dict.fromkeys(codes))):
+            if v:
+                out[code] = v
+    return out
+
+
+
+def compact_market(d):
+    """精简快照：短键 + 数组行。"""
+    def r2(v):
+        return round(float(v), 2)
+    ix = []
+    for x in d["indices"]:
+        g = 0 if x["group"] == "global" else 1
+        if x["key"] == "amount":
+            val = "%.2f万亿" % x["value"]
+        elif x["key"] == "avgprice":
+            val = "%.2f" % x["value"]
+        elif x["key"] == "breadth":
+            val = "%d/%d" % (x["breadth"]["up"], x["breadth"]["down"])
+        else:
+            val = ("%%.%df" % x["digits"]) % x["value"]
+        row = [g, x["name"], val, None if x["pct"] is None else r2(x["pct"])]
+        if x["key"] == "breadth":
+            row.append("占比 %.1f%%" % x["breadth"]["ratio"])
+        ix.append(row)
+
+    db = [[r["name"], r2(r["chg"]), r["ths"] or 0, r["em"] or 0, 1 if r["inter"] else 0, r["code"]]
+          for r in d["double"]["list"]]
+
+    sh = d["shift"]
+    grp = {k: [it for it in sh["items"] if it["type"] == k] for k in ("rise", "cool", "up", "down")}
+    picked = grp["rise"][:2] + grp["cool"][:2] + grp["up"][:1] + grp["down"][:1]
+    if len(picked) < 6:
+        seen = {id(x) for x in picked}
+        for it in sh["items"]:
+            if id(it) not in seen:
+                picked.append(it)
+            if len(picked) >= 6:
+                break
+    items = []
+    for it in picked:
+        items.append([it["type"], it["name"], r2(it["chg"]), it.get("label") or "",
+                      it["desc"], it.get("sector") or "", r2(it.get("sec_chg") or 0),
+                      int(it.get("sec_lvl", 2))])
+    shift = {"c": r2(sh["coverage_pct"]), "r": sh["rise_n"], "k": sh["cool_n"], "i": items}
+
+    themes = []
+    for t in d["themes"]:
+        rows = []
+        for r in t.get("seats_view") or []:
+            mv = r.get("main")
+            rows.append([r["name"], r2(r["chg"]), r.get("label") or "",
+                         1 if (mv is not None and mv > 0) else (0 if mv is not None else 2)])
+        themes.append([t["name"], t["score"], t["seats"], t["limits"], t["max_board"],
+                       t["main_txt"], t["inflow_cnt"], t["conclusion"], rows,
+                       t.get("sample_n") or 0])
+
+    def plate(lst):
+        out = []
+        for p in lst:
+            lab = 1 if p.get("label") == "真共振" else (2 if p.get("label") == "高关注分歧" else 0)
+            out.append([p["name"], r2(p["chg"]), p.get("zt") or 0, int(round(p.get("heat") or 0)), lab])
+        return out
+
+    sig_map = {"明暗双流入": 0, "明盘主导": 1, "暗盘承接": 2, "主力流出": 3}
+    funds = [[f["name"], r2(f["price"]), r2(f["chg"]), f["main_txt"], f["dark_txt"],
+              sig_map.get(f["signal"], 0), 1 if f.get("r0_ok") else 0, f["code"]] for f in d["funds"]]
+    fm = d.get("fund_meta") or {}
+    fund_meta = [fm.get("sample", 0), fm.get("inflow_n", 0), fm.get("ok_n", 0), fmt_amt(fm.get("main_sum"))]
+
+    def short(s):
+        return re.sub(r",?\s*(Inc\.?|Corp\.?|Corporation|Ltd\.?)$", "", str(s or "")).strip()
+
+    def clean_a(s):
+        s = re.sub(r"^A股\s*", "", str(s or ""))
+        s = s.replace("（样本）", "").replace(" 家", "家").replace(" 板", "板")
+        s = re.sub(r"\s*·\s*代表.*$", "", s)
+        return re.sub(r"\s*·\s*", " · ", s)
+
+    ov = []
+    for o in d["overseas"]:
+        sig = {"共振": 0, "背离": 1}.get(o["signal"], 2)
+        chips = [[short(x["name"]), r2(x["pct"]), 1 if x.get("market") == "HK" else 0]
+                 for x in o["overseas"][:4]]
+        ov.append([o["theme"], sig, r2(o["avg"]), chips, clean_a(o["a_detail"])])
+    warn = re.sub(r"\s+", " ", d.get("overseas_warn") or "").strip()
+
+    def mkt_rows(lst):
+        rows = []
+        for x in lst:
+            code = x["code"]
+            if code.endswith(".HK"):
+                code = "HK" + code[:-3].lstrip("0").zfill(4)
+            rows.append([x["name"], code, r2(x["chg"])])
+        return rows
+
+    return {
+        "u": d["updated"][5:16], "td": (d.get("trade_date") or "")[5:],
+        "ix": ix, "db": db, "sh": shift, "th": themes,
+        "cp": plate(d["concepts"]), "in": plate(d["industries"]),
+        "fn": funds, "fm": fund_meta, "ov": ov, "ow": warn,
+        "hk": mkt_rows(d["hk_top"]), "us": mkt_rows(d["us_top"]),
+    }
+
+def main(out_path="/workspace/market_latest.json"):
+    t0 = time.time()
+    indices, trade_date, _raw = fetch_indices()
+    stats = fetch_market_stats()
+    ths = fetch_ths()
+    em = fetch_em()
+    print("indices/market/ths/em %.1fs" % (time.time() - t0), trade_date, stats["up"], stats["down"])
+
+    # 行情补全：东财榜全部 + 热榜资金池 + 海外龙头池
+    h1, d1 = ths["h1"], ths["d1"]
+    h1_by = {x["code"]: x for x in h1}
+    d1_by = {x["code"]: x for x in d1}
+    em30 = em[:30]
+    pool_codes = []
+    for x in h1: pool_codes.append(x["code"])
+    for x in em30:
+        if x["code"] not in h1_by: pool_codes.append(x["code"])
+    for x in d1[:30]:
+        if x["code"] not in h1_by and x["code"] not in pool_codes: pool_codes.append(x["code"])
+    pool_codes = list(dict.fromkeys(pool_codes))
+
+    # 海外龙头池
+    US_POOL = ["NVDA", "AMD", "MU", "SKHY", "SNDK", "TSM", "INTC", "LITE", "GOOGL", "MSFT", "ORCL",
+               "CRWD", "PANW", "FTNT", "ZS", "IONQ", "RGTI", "IBM", "COIN", "HOOD", "TSLA", "ISRG",
+               "LLY", "NVO", "MRNA", "BABA", "RKLB", "ASTS", "LMT", "RTX"]
+    HK_POOL = ["00981", "01347", "00700", "09988", "01024", "03308", "06869", "09660", "02513", "00100",
+               "09880", "09868", "01810", "09992", "03690", "02269", "01801", "06160", "02228", "01211",
+               "03750", "00020"]
+    qq_codes = [to_qq(c) for c in pool_codes] + ["us" + c for c in US_POOL] + ["hk" + c for c in HK_POOL]
+    quotes = fetch_tencent(qq_codes)
+    print("quotes %d %.1fs" % (len(quotes), time.time() - t0))
+
+    # 资金流
+    fund_codes = pool_codes
+    funds_raw = fetch_funds(fund_codes)
+    print("funds %d/%d %.1fs" % (len(funds_raw), len(fund_codes), time.time() - t0))
+
+    # 统一行情信息（A股）
+    def stock_info(code):
+        if code in h1_by:
+            x = h1_by[code]
+            return {"name": x["name"], "chg": x["chg"]}
+        if code in d1_by:
+            x = d1_by[code]
+            return {"name": x["name"], "chg": x["chg"]}
+        q = quotes.get(to_qq(code))
+        if q:
+            return {"name": q["name"], "chg": round(q["chg"], 2)}
+        return {"name": code, "chg": 0.0}
+
+    # 资金明细（主力净额、明盘/暗盘近似、信号）
+    funds = {}
+    for code in pool_codes:
+        fr = funds_raw.get(code)
+        q = quotes.get(to_qq(code))
+        if not fr or not q or q["price"] <= 0:
+            continue
+        main_amt = fr["main"]
+        # 明盘净 = r0净 + r1净（超大单+大单）；暗盘净（近似）= r2净 + r3净（中单+小单）
+        ming = fr["r0"] + fr["r1"]
+        dark = fr["r2"] + fr["r3"]
+        if main_amt > 0 and dark > 0:
+            sig, cls = "明暗双流入", "in"
+        elif main_amt > 0:
+            sig, cls = "明盘主导", "in"
+        elif dark > 0:
+            sig, cls = "暗盘承接", "warn"
+        else:
+            sig, cls = "主力流出", "out"
+        info = stock_info(code)
+        hx = h1_by.get(code) or d1_by.get(code)
+        funds[code] = {
+            "code": code, "name": info["name"], "price": round(q["price"], 2),
+            "chg": round(q["chg"], 2), "main": main_amt, "dark": dark, "ming": ming,
+            "r0": fr["r0"], "r1": fr["r1"], "r2": fr["r2"], "r3": fr["r3"], "r0_ratio": round(fr["r0_ratio"], 1),
+            "r0_ok": (main_amt >= 0) == (fr["r0"] >= 0),
+            "signal": sig, "signal_cls": cls,
+            "boards": hx["boards"] if hx else 0, "label": hx["label"] if hx else "",
+        }
+
+    # ---------- 双榜整合 ----------
+    ths_rank = {x["code"]: x["rank"] for x in h1 if x["rank"] <= 30}
+    em_rank = {x["code"]: x["rank"] for x in em30}
+    union_codes = set(ths_rank) | set(em_rank)
+
+    def score(c):
+        return (ths_rank.get(c, 31) + em_rank.get(c, 31))
+
+    def best(c):
+        return min(ths_rank.get(c, 99), em_rank.get(c, 99))
+
+    union_sorted = sorted(union_codes, key=lambda c: (score(c), best(c), c))
+    union_list = []
+    for i, c in enumerate(union_sorted):
+        info = stock_info(c)
+        union_list.append({
+            "seq": i + 1, "code": c, "name": info["name"], "chg": round(info["chg"], 2),
+            "ths": ths_rank.get(c, 0), "em": em_rank.get(c, 0),
+            "score": score(c), "inter": c in ths_rank and c in em_rank,
+        })
+    overlap = sorted([r for r in union_list if r["inter"]],
+                     key=lambda r: (r["score"], best(r["code"])))
+    for i, r in enumerate(overlap):
+        r["seq"] = i + 1
+    union_top30_codes = {r["code"] for r in union_list[:30]}
+
+    # ---------- 24h -> 1h 变化 ----------
+    r1 = {x["code"]: x["rank"] for x in h1}
+    r24 = {x["code"]: x["rank"] for x in d1}
+    top1 = {x["code"] for x in h1 if x["rank"] <= 30}
+    top24 = {x["code"] for x in d1 if x["rank"] <= 30}
+
+    def chg_of(c):
+        return stock_info(c)["chg"]
+
+    def boards_of(c):
+        x = h1_by.get(c) or d1_by.get(c)
+        if x:
+            return x["boards"], x["label"]
+        ch = chg_of(c)
+        b, islim, label = parse_pop("", ch)
+        return b, label
+
+    concept_board = {p["name"]: p for p in ths["concept"]}
+
+    def sector_judge(code):
+        x = h1_by.get(code) or d1_by.get(code)
+        tags = (x or {}).get("concepts") or []
+        cands = [concept_board[t] for t in tags if t in concept_board]
+        if cands:
+            p = min(cands, key=lambda z: z["rank"])
+            chg, zt = p["chg"], p["zt"]
+            if chg >= 3 or zt >= 8 or (chg >= 2 and zt >= 5):
+                lvl = 0
+            elif chg >= 1 or zt >= 3:
+                lvl = 1
+            elif chg < 0 or zt == 0:
+                lvl = 3
+            else:
+                lvl = 2
+            return p["name"], round(chg, 2), lvl
+        if not tags:
+            return "", 0.0, 2
+        best = max(tags, key=lambda t: sum(1 for s in h1 if t in (s.get("concepts") or [])))
+        peers = [s for s in h1 if best in (s.get("concepts") or [])]
+        avg = round(sum(s["chg"] for s in peers) / len(peers), 2) if peers else 0.0
+        lim = sum(1 for s in peers if s["is_limit"])
+        if avg >= 3 or (lim >= 2 and avg >= 1):
+            lvl = 0
+        elif avg < 0:
+            lvl = 3
+        elif avg >= 1 or lim >= 1:
+            lvl = 1
+        else:
+            lvl = 2
+        return best, avg, lvl
+
+    def mk_item(c, typ):
+        info = stock_info(c)
+        b, label = boards_of(c)
+        a, d = r1.get(c), r24.get(c)
+        if typ == "rise":
+            desc = ("24h 第 %d 名 → 1h 第 %d 名（↑%d）" % (d, a, d - a)) if d else \
+                   ("24h 未进前100 → 1h 第 %d 名（新晋前30）" % a)
+            read = "热度升温叠加涨停，短线情绪标杆，次日看承接" if label else \
+                   "关注度快速升温，短线资金聚焦，留意放量后的分歧"
+        elif typ == "cool":
+            desc = ("24h 第 %d 名 → 1h 第 %d 名（↓%d）" % (d, a, a - d)) if a else \
+                   ("24h 第 %d 名 → 1h 跌出前100（退出前30）" % d)
+            read = "人气明显退潮，短线资金撤离，谨防高位回落"
+        elif typ == "up":
+            desc = "24h 第 %d 名 → 1h 第 %d 名，上升 %d 位" % (d, a, d - a)
+            read = "排名持续攀升，人气向头部集中，跟踪资金是否接力"
+        else:
+            desc = "24h 第 %d 名 → 1h 第 %d 名，下降 %d 位" % (d, a, a - d)
+            read = "排名快速下滑，关注度降温，注意兑现压力"
+        sec, sec_chg, sec_lvl = sector_judge(c)
+        return {"type": typ, "code": c, "name": info["name"], "chg": round(info["chg"], 2),
+                "label": label, "desc": desc, "read": read,
+                "sector": sec, "sec_chg": sec_chg, "sec_lvl": sec_lvl,
+                "r1": a or 0, "r24": d or 0, "delta": (d or 101) - (a or 101)}
+
+    common = set(r1) & set(r24)
+    ups = sorted([c for c in common if r24[c] > r1[c]], key=lambda c: r24[c] - r1[c], reverse=True)
+    downs = sorted([c for c in common if r24[c] < r1[c]], key=lambda c: r24[c] - r1[c])
+    rise_codes = sorted([c for c in top1 if c not in top24], key=lambda c: r1[c])[:3]
+    cool_codes = sorted([c for c in top24 if c not in top1], key=lambda c: r24[c])[:3]
+    up_codes = ups[:2]
+    down_codes = downs[:2]
+    shift_items = [mk_item(c, "rise") for c in rise_codes] + [mk_item(c, "cool") for c in cool_codes] + \
+                  [mk_item(c, "up") for c in up_codes] + [mk_item(c, "down") for c in down_codes]
+    up_max = max(common, key=lambda c: r24[c] - r1[c]) if common else None
+    down_max = min(common, key=lambda c: r24[c] - r1[c]) if common else None
+    shift = {
+        "coverage": len(top1 & top24), "coverage_pct": round(len(top1 & top24) / 30 * 100, 1),
+        "rise_n": len([c for c in top1 if c not in top24]),
+        "cool_n": len([c for c in top24 if c not in top1]),
+        "up_max": ({"name": stock_info(up_max)["name"], "code": up_max, "delta": r24[up_max] - r1[up_max]}
+                   if up_max else None),
+        "down_max": ({"name": stock_info(down_max)["name"], "code": down_max, "delta": r24[down_max] - r1[down_max]}
+                     if down_max else None),
+        "items": shift_items,
+    }
+
+    # ---------- 概念/行业 TOP10 ----------
+    def plate_label(p):
+        if p["zt"] >= 6 and p["chg"] >= 3:
+            return "真共振"
+        if p["rank"] <= 6 and p["chg"] < 2.0 and p["zt"] <= 4:
+            return "高关注分歧"
+        return ""
+
+    concepts = [{**p, "label": plate_label(p)} for p in ths["concept"][:10]]
+    industries = [{**p, "label": plate_label(p)} for p in ths["industry"][:10]]
+    res_names = [p["name"] + "(+%.2f%%,%d家涨停)" % (p["chg"], p["zt"]) for p in concepts + industries if p["label"] == "真共振"]
+    div_names = [p["name"] + "(%.2f%%,%d家涨停)" % (p["chg"], p["zt"]) for p in concepts + industries if p["label"] == "高关注分歧"]
+    plate_notes = []
+    if res_names:
+        plate_notes.append("真共振：" + "、".join(res_names) + " —— 涨停家数≥6 且 涨幅≥3%，量价与情绪同步，是主线成色的核心验证。")
+    if div_names:
+        plate_notes.append("高关注分歧：" + "、".join(div_names) + " —— 热度居前但涨幅或涨停未跟上，警惕高开分歧与资金兑现。")
+    plate_notes.append("涨停家数为概念/行业榜自带口径（全市场），作为主线权重因子：主线强度分中「涨停个股数×3」，席位与连板高度决定持续性。")
+
+    # ---------- 主线方向 ----------
+    GROUP_RULES = [
+        ("机器人", ["机器人", "人形机器人", "减速器", "灵巧手", "伺服", "机器视觉", "丝杠", "谐波"]),
+        ("AI应用", ["AI应用", "人工智能", "AIGC", "大模型", "MLOps", "ChatGPT", "智能体", "多模态", "Sora", "AI手机", "AI眼镜"]),
+        ("算力硬件", ["CPO", "光模块", "光通信", "光纤", "算力", "数据中心", "液冷", "服务器", "PCB", "铜连接", "交换机"]),
+        ("芯片存储", ["芯片", "半导体", "存储", "光刻", "先进封装", "HBM", "芯片概念", "晶圆", "第三代半导体"]),
+        ("网络安全", ["网络安全", "数据安全", "信创", "国产操作系统", "国产软件", "华为鲲鹏", "华为昇腾", "电子身份证", "密码", "财税数字化", "数据要素"]),
+        ("量子科技", ["量子科技", "量子计算", "量子通信"]),
+        ("数字货币", ["数字货币", "跨境支付", "稳定币", "移动支付", "区块链", "Web3.0"]),
+        ("创新药", ["创新药", "医药", "生物", "CXO", "医疗", "疫苗", "减肥药", "中药", "化学制药"]),
+        ("消费", ["消费", "旅游", "零售", "食品", "啤酒", "冰雪", "预制菜", "IP经济", "潮玩", "免税"]),
+        ("汽车", ["汽车", "新能源车", "锂电", "电池", "无人驾驶", "整车", "汽车零部件"]),
+        ("卫星军工", ["卫星导航", "卫星互联网", "商业航天", "军工", "低空经济", "无人机"]),
+        ("金融", ["券商", "银行", "保险", "多元金融", "房地产"]),
+    ]
+    all_tags = {}
+    for x in h1:
+        for t in x["concepts"]:
+            all_tags[t] = all_tags.get(t, 0) + 1
+    concept_board = {p["name"]: p for p in ths["concept"]}
+    industry_board = ths["industry"]
+
+    industry_hints = {
+        "机器人": ["专用设备", "通用设备", "自动化设备", "电机", "仪器仪表"],
+        "AI应用": ["软件开发", "IT服务", "文化传媒", "游戏", "互联网服务"],
+        "算力硬件": ["通信设备", "元件", "电子化学品", "半导体", "光学光电子"],
+        "芯片存储": ["半导体", "光学光电子", "元件", "消费电子", "电子化学品"],
+        "网络安全": ["软件开发", "IT服务", "计算机设备", "通信服务"],
+        "量子科技": ["通信设备", "软件开发", "光学光电子"],
+        "数字货币": ["软件开发", "IT服务", "多元金融", "计算机设备"],
+        "创新药": ["化学制药", "生物制品", "医疗服务", "中药", "医药商业"],
+        "消费": ["旅游及酒店", "零售", "食品加工", "饮料制造", "家居用品"],
+        "汽车": ["汽车整车", "汽车零部件", "电池", "能源金属"],
+        "卫星军工": ["航天航空", "军工电子", "通信设备", "船舶制造"],
+        "金融": ["证券", "银行", "保险", "多元金融", "房地产开发"],
+    }
+
+    groups = []
+    used_tags = set()
+    for key, kws in GROUP_RULES:
+        tags = {t for t in all_tags if any(k in t for k in kws)}
+        # 组内概念榜里的名字也纳入
+        for p in ths["concept"]:
+            if any(k in p["name"] for k in kws):
+                tags.add(p["name"])
+        if not tags:
+            continue
+        stocks = [x for x in h1 if set(x["concepts"]) & tags]
+        if not stocks:
+            continue
+        used_tags |= tags
+        # 展示名：组内概念榜排名最靠前；否则热股标签频次最高
+        GROUP_DISPLAY = {"机器人": "机器人", "AI应用": "AI应用", "算力硬件": "算力硬件", "芯片存储": "芯片链",
+                         "网络安全": "网络安全", "量子科技": "量子科技", "数字货币": "数字货币", "创新药": "创新药",
+                         "消费": "大消费", "汽车": "汽车链", "卫星军工": "军工/商业航天", "金融": "大金融"}
+        cand_names = [p for p in ths["concept"] if p["name"] in tags]
+        if cand_names:
+            disp = min(cand_names, key=lambda p: p["rank"])["name"]
+        else:
+            top_tag = max(tags, key=lambda t: all_tags.get(t, 0))
+            disp = top_tag if all_tags.get(top_tag, 0) >= 3 else GROUP_DISPLAY.get(key, key)
+        groups.append({"key": key, "name": disp, "tags": tags, "stocks": stocks})
+
+    # 未归类的概念榜前10 / 热榜高频标签，作为动态独立主线候选
+    extra_names = {p["name"] for p in ths["concept"][:10] if p["name"] not in used_tags}
+    extra_names |= {t for t, n in all_tags.items() if n >= 3 and t not in used_tags}
+    for nm in sorted(extra_names, key=lambda t: -(all_tags.get(t, 0))):
+        stocks = [x for x in h1 if nm in x["concepts"]]
+        if len(stocks) >= 2:
+            groups.append({"key": nm, "name": nm, "tags": {nm}, "stocks": stocks})
+
+    themes_all = []
+    for g in groups:
+        stocks = g["stocks"]
+        seats = sum(1 for s in stocks if s["code"] in union_top30_codes)
+        limits = sum(1 for s in stocks if s["is_limit"])
+        max_board = max([s["boards"] for s in stocks] or [0])
+        fs = [funds[s["code"]] for s in stocks if s["code"] in funds]
+        main_sum = sum(f["main"] for f in fs)
+        fund_dir = 2 if main_sum > 0 else 0
+        inflow_cnt = sum(1 for f in fs if f["main"] > 0)
+        score_v = seats * 2 + limits * 3 + max_board + fund_dir + inflow_cnt
+
+        # 代表股：双榜前30优先，其次连板/涨幅/主力
+        def rep_key(s):
+            f = funds.get(s["code"])
+            return (s["is_limit"], s["boards"], s["code"] in union_top30_codes, s["chg"], f["main"] if f else -1e18)
+        reps_sorted = sorted(stocks, key=rep_key, reverse=True)[:3]
+        reps = []
+        for s in reps_sorted:
+            f = funds.get(s["code"])
+            reps.append({"code": s["code"], "name": s["name"], "chg": s["chg"],
+                         "label": s["label"], "boards": s["boards"],
+                         "main": f["main"] if f else None, "dark": f["dark"] if f else None,
+                         "main_txt": fmt_amt(f["main"]) if f else "--",
+                         "in_seat": s["code"] in union_top30_codes})
+        rep_codes = {s["code"] for s in reps_sorted}
+        seat_rest = sorted([s for s in stocks if s["code"] in union_top30_codes and s["code"] not in rep_codes],
+                           key=rep_key, reverse=True)
+        seats_view = []
+        for s in reps_sorted + seat_rest:
+            f = funds.get(s["code"])
+            seats_view.append({"name": s["name"], "chg": s["chg"], "label": s["label"],
+                               "rep": s["code"] in rep_codes,
+                               "main": f["main"] if f else None})
+        # 相关题材别名
+        alias_cnt = {}
+        for t in g["tags"]:
+            if t in all_tags:
+                alias_cnt[t] = all_tags[t]
+        aliases = [t for t, _ in sorted(alias_cnt.items(), key=lambda kv: -kv[1]) if t != g["name"]][:3]
+        # 概念榜/行业榜共振
+        cb = concept_board.get(g["name"])
+        if not cb:
+            cbs = [p for p in ths["concept"] if p["name"] in g["tags"]]
+            cb = min(cbs, key=lambda p: p["rank"]) if cbs else None
+        inds = []
+        for p in industry_board:
+            if any(h in p["name"] for h in industry_hints.get(g["key"], [])):
+                inds.append({"rank": p["rank"], "name": p["name"], "chg": p["chg"], "zt": p["zt"]})
+        inds = inds[:2]
+
+        parts = []
+        if cb:
+            parts.append("概念榜第%d（%s %+.2f%%）" % (cb["rank"], cb["name"], cb["chg"]))
+        if inds:
+            parts.append("行业榜 %s" % "、".join("#%d %s" % (i["rank"], i["name"]) for i in inds))
+        parts.append("1h热榜100只中属该主线%d只：%d席双榜前30、%d家涨停（最高%d板）" % (len(stocks), seats, limits, max_board))
+        parts.append("主力合计%s、%d/%d只净流入" % (fmt_amt(main_sum), inflow_cnt, len(stocks)))
+        logic = "；".join(parts) + "。"
+        if score_v >= 55:
+            concl = "主线强度居前，席位、涨停与资金共振，重点跟踪分歧后的回流机会。"
+        elif score_v >= 38:
+            concl = "主线成色较足，涨停梯队完整，关注前排辨识度与资金承接。"
+        elif score_v >= 25:
+            concl = "次级主线，热度尚可但涨停/资金一般，等放量确认再跟。"
+        else:
+            concl = "题材轮动观察位，强度有限，谨慎追高。"
+        breakdown = "强度 %d = 席位 %d×2 + 涨停 %d×3 + 最高 %d板 + 资金方向 %d + 净流入 %d只" % (
+            score_v, seats, limits, max_board, fund_dir, inflow_cnt)
+        themes_all.append({
+            "key": g["key"], "name": g["name"], "aliases": aliases,
+            "score": score_v, "seats": seats, "limits": limits, "max_board": max_board,
+            "fund_dir": fund_dir, "inflow_cnt": inflow_cnt, "main_sum": main_sum, "sample_n": len(stocks),
+            "main_txt": fmt_amt(main_sum), "limit_badge": "%d家涨停" % limits,
+            "board_rank": cb["rank"] if cb else 0, "board_chg": cb["chg"] if cb else None,
+            "board_name": cb["name"] if cb else "",
+            "full_zt": cb["zt"] if cb else 0,
+            "inds": inds, "reps": reps, "seats_view": seats_view,
+            "logic": logic, "conclusion": concl,
+            "breakdown": breakdown, "_stocks": stocks,
+            "sample_chg": round(sum(s["chg"] for s in stocks) / len(stocks), 2) if stocks else 0,
+        })
+    themes_all.sort(key=lambda t: (-t["score"], -t["limits"], -t["seats"]))
+    themes = themes_all[:6]
+    # 补齐：若不足 6 条，从概念榜/全部热股里补一个宽泛主题
+    print("themes all:", [(t["key"], t["name"], t["score"], t["seats"], t["limits"], t["max_board"]) for t in themes_all[:9]])
+
+    # ---------- 资金透视 ----------
+    fund_rows = sorted(funds.values(), key=lambda f: -f["main"])
+    fund_view = [{
+        "rank": i + 1, "code": f["code"], "name": f["name"], "price": f["price"], "chg": f["chg"],
+        "main": f["main"], "main_txt": fmt_amt(f["main"]), "dark": f["dark"], "dark_txt": fmt_amt(f["dark"]),
+        "r0": f["r0"], "r0_ok": f["r0_ok"], "signal": f["signal"], "signal_cls": f["signal_cls"],
+        "label": f["label"], "boards": f["boards"],
+    } for i, f in enumerate(fund_rows[:12])]
+    fund_meta = {
+        "sample": len(funds),
+        "inflow_n": sum(1 for f in funds.values() if f["main"] > 0),
+        "ok_n": sum(1 for f in funds.values() if f["r0_ok"]),
+        "main_sum": sum(f["main"] for f in funds.values()),
+    }
+
+    # ---------- 海外映射 ----------
+    def q_us(code):
+        q = quotes.get("us" + code)
+        return {"code": code, "name": q["name"], "pct": round(q["chg"], 2), "market": "US"} if q and q["price"] > 0 else None
+    def q_hk(code5):
+        q = quotes.get("hk" + code5)
+        return {"code": code5 + ".HK", "name": q["name"], "pct": round(q["chg"], 2), "market": "HK"} if q and q["price"] > 0 else None
+
+    def oversea_group(t):
+        txt = t["name"] + " " + " ".join(t["aliases"])
+        key = t["key"]
+        if key == "芯片存储" or any(k in txt for k in ["芯片", "半导体", "存储", "光刻", "HBM", "封装"]):
+            us = ["MU", "SKHY", "SNDK", "NVDA", "AMD", "TSM", "INTC"]; hk = ["00981", "01347"]; focus = ["MU", "SKHY", "SNDK"]; title = "芯片 / 存储"
+        elif key in ("网络安全", "量子科技") or any(k in txt for k in ["网络安全", "数据安全", "信创", "量子"]):
+            if "量子" in txt:
+                us = ["IONQ", "RGTI", "IBM"]; hk = []; focus = []; title = "量子科技"
+            else:
+                us = ["CRWD", "PANW", "FTNT", "ZS"]; hk = []; focus = []; title = "网络安全"
+        elif key == "数字货币" or any(k in txt for k in ["数字货币", "跨境支付", "稳定币", "区块链", "Web3"]):
+            us = ["COIN", "HOOD", "GOOGL", "BABA"]; hk = ["09988", "00700"]; focus = []; title = "数字货币 / 金融科技"
+        elif key == "机器人" or any(k in txt for k in ["机器人", "减速器", "灵巧手"]):
+            us = ["TSLA", "ISRG"]; hk = ["09880", "09660", "09868", "01810"]; focus = []; title = "机器人 / 具身智能"
+        elif key == "创新药" or any(k in txt for k in ["创新药", "医药", "生物", "医疗", "CXO"]):
+            us = ["LLY", "NVO", "MRNA"]; hk = ["02269", "01801", "06160", "02228"]; focus = []; title = "创新药 / 医药"
+        elif key == "消费" or any(k in txt for k in ["消费", "旅游", "零售", "食品", "啤酒", "冰雪", "预制菜"]):
+            us = ["BABA"]; hk = ["09992", "03690", "01810"]; focus = []; title = "消费 / 新消费"
+        elif key == "汽车" or any(k in txt for k in ["汽车", "新能源车", "锂电", "电池", "无人驾驶"]):
+            us = ["TSLA"]; hk = ["09868", "01211", "01810", "03750"]; focus = []; title = "新能源车 / 智驾"
+        elif key == "卫星军工" or any(k in txt for k in ["卫星", "军工", "商业航天", "低空", "无人机"]):
+            us = ["RKLB", "ASTS", "LMT", "RTX"]; hk = []; focus = []; title = "商业航天 / 军工"
+        elif key in ("AI应用", "算力硬件") or any(k in txt for k in ["AI", "人工智能", "算力", "CPO", "光模块", "光通信", "光纤", "大模型", "传媒", "游戏"]):
+            us = ["NVDA", "AMD", "LITE", "TSM", "GOOGL", "MSFT", "ORCL"]; hk = ["00700", "09988", "03308", "06869", "09660"]; focus = []; title = "AI / 算力"
+        else:
+            us = ["NVDA", "GOOGL", "MSFT"]; hk = ["00700", "09988"]; focus = []; title = "科技宽基"
+        ov = [x for x in ([q_us(c) for c in us] + [q_hk(c) for c in hk]) if x]
+        return title, ov, focus
+
+    overseas = []
+    for t in themes:
+        title, ov, focus = oversea_group(t)
+        ov = ov[:6]
+        pcts = [o["pct"] for o in ov]
+        avg = round(sum(pcts) / len(pcts), 2) if pcts else 0
+        strong_a = t["limits"] >= 3 or t["seats"] >= 2
+        if avg >= 0.5 and strong_a:
+            sig, cls = "共振", "res"
+        elif avg <= -0.5 and strong_a:
+            sig, cls = "背离", "div"
+        elif avg >= 1.0 and not strong_a:
+            sig, cls = "背离", "div"
+        else:
+            sig, cls = "分化", "mix"
+        names_s = "、".join(o["name"] for o in ov[:4])
+        if sig == "共振":
+            note = "海外%s同步走强，与A股 %s 涨停梯队形成跨市场共振，映射有效。" % (names_s, t["name"])
+        elif sig == "背离" and avg < 0:
+            note = "海外%s集体回调，A股 %s 仍强，外盘映射背离，警惕次日补跌与分歧。" % (names_s, t["name"])
+        elif sig == "背离":
+            note = "海外%s走强，A股 %s 未同步，映射偏弱，留意补涨机会。" % (names_s, t["name"])
+        else:
+            note = "海外龙头涨跌分化，A股 %s 独立演绎，映射强度中性。" % t["name"]
+        focus_ov = [o for o in ov if o["code"].replace(".HK", "") in focus]
+        focus_avg = round(sum(o["pct"] for o in focus_ov) / len(focus_ov), 2) if focus_ov else None
+        is_store_warn = (t["key"] == "芯片存储" or "存储" in title) and focus_avg is not None and focus_avg <= -0.5 and strong_a
+        rep0 = t["reps"][0] if t["reps"] else None
+        a_detail = "A股 %s %+.2f%%（样本） · 涨停 %d 家 · 最高 %d 板%s" % (
+            t["name"], t["sample_chg"], t["limits"], t["max_board"],
+            (" · 代表 %s %+.2f%%" % (rep0["name"], rep0["chg"])) if rep0 else "")
+        overseas.append({
+            "theme": t["name"], "title": title, "signal": sig, "cls": cls,
+            "overseas": ov, "avg": avg, "focus_avg": focus_avg, "store_warn": is_store_warn,
+            "a_detail": a_detail, "note": note,
+        })
+
+    # 顶部重点提示
+    store_warns = [o for o in overseas if o["store_warn"]]
+    divs = [o for o in overseas if o["cls"] == "div"]
+    if store_warns:
+        o = store_warns[0]
+        parts = "、".join("%s %+.2f%%" % (x["name"], x["pct"]) for x in o["overseas"] if x["code"].replace(".HK", "") in ("MU", "SKHY", "SNDK"))
+        warn = "⚠ 重点背离 · 存储芯片：海外 %s 集体回调（均值 %+.2f%%），A股芯片链仍有涨停梯队，谨防外盘映射降温。" % (parts, o["focus_avg"])
+    elif divs:
+        o = divs[0]
+        warn = "⚠ 背离信号 · %s：海外 %s 均值 %+.2f%%，与A股主线方向不一致，注意分歧。" % (
+            o["theme"], "、".join(x["name"] for x in o["overseas"][:3]), o["avg"])
+    else:
+        warn = "海外映射以共振/分化为主，暂无显著背离；继续跟踪外盘龙头对A股主线的映射强度。"
+
+    # ---------- 港美股 TOP12 ----------
+    def ov_top(lst):
+        res = []
+        for x in sorted(lst, key=lambda z: z["rank"])[:12]:
+            code = x["code"]
+            if code.startswith("HK"):
+                code = code[2:].zfill(5) + ".HK"
+            res.append({"rank": x["rank"], "name": x["name"], "code": code, "chg": x["chg"]})
+        return res
+    hk_top, us_top = ov_top(ths["hk"]), ov_top(ths["usa"])
+
+    # ---------- 指数卡片补充 ----------
+    idx_cards = list(indices)
+    idx_cards.append({"key": "avgprice", "group": "cn", "name": "A股平均股价", "sub": "流通市值加权 · 元",
+                      "value": stats["avg_price"], "pct": stats["avg_pct"], "unit": "", "digits": 2,
+                      "note": "流通市值加权"})
+    idx_cards.append({"key": "amount", "group": "cn", "name": "两市成交额", "sub": "沪深京合计",
+                      "value": round(stats["amount"] / 1e12, 2), "pct": None, "unit": "万亿", "digits": 2,
+                      "note": "沪深京合计"})
+    idx_cards.append({"key": "breadth", "group": "cn", "name": "上涨 / 下跌家数", "sub": "全市场 A 股",
+                      "value": stats["up"], "pct": None, "unit": "", "digits": 0,
+                      "note": "平盘 %d 家 · 上涨占比 %s%%" % (stats["flat"], stats["up_ratio"]),
+                      "breadth": {"up": stats["up"], "down": stats["down"], "flat": stats["flat"],
+                                  "ratio": stats["up_ratio"]}})
+
+    # 去掉内部字段
+    for t in themes:
+        t.pop("_stocks", None)
+
+    data = {
+        "updated": NOW(), "trade_date": trade_date or "",
+        "refresh_minutes": 5,
+        "indices": idx_cards, "market": stats,
+        "double": {"total": len(union_list), "inter": len(overlap),
+                   "list": union_list, "overlap": overlap,
+                   "ths_n": len(ths_rank), "em_n": len(em_rank)},
+        "shift": shift,
+        "themes": themes,
+        "concepts": concepts, "industries": industries, "plate_notes": plate_notes,
+        "funds": fund_view, "fund_meta": fund_meta,
+        "overseas": overseas, "overseas_warn": warn,
+        "hk_top": hk_top, "us_top": us_top,
+        "formula": "强度分 = 席位(双榜前30个股数)×2 + 涨停个股数×3 + 最高连板数 + 资金方向(主力净流入合计>0记2) + 主力净流入个股数",
+    }
+    data = compact_market(data)
+    with open(out_path, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
+    print("saved", out_path, "%.1fs" % (time.time() - t0), "bytes", len(json.dumps(data, ensure_ascii=False)))
+    return data
+
+
+if __name__ == "__main__":
+    main(sys.argv[1] if len(sys.argv) > 1 else "/workspace/market_latest.json")
