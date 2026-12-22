@@ -738,8 +738,12 @@ def main(out_path="/workspace/market_latest.json"):
         rep_codes = {s["code"] for s in reps_sorted}
         seat_rest = sorted([s for s in stocks if s["code"] in union_top30_codes and s["code"] not in rep_codes],
                            key=rep_key, reverse=True)
+        # 样本内涨停票也补齐显示，让「涨停 N 家」有明细可查（带板数徽章）
+        shown_codes = {s["code"] for s in reps_sorted + seat_rest}
+        lim_rest = sorted([s for s in stocks if s["is_limit"] and s["code"] not in shown_codes],
+                          key=rep_key, reverse=True)
         seats_view = []
-        for s in reps_sorted + seat_rest:
+        for s in reps_sorted + seat_rest + lim_rest:
             f = funds.get(s["code"])
             seats_view.append({"name": s["name"], "chg": s["chg"], "label": s["label"],
                                "rep": s["code"] in rep_codes,
