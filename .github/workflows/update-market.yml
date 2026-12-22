@@ -4,8 +4,8 @@ on:
   schedule:
     # 交易时段：北京 周一~周五 08:00-15:55 每 5 分钟唤醒（UTC 00:00-07:55）
     - cron: '*/5 0-7 * * 1-5'
-    # 非交易时段：全天每 30 分钟保底唤醒（循环内自动降为 30 分钟粒度）
-    - cron: '*/30 * * * *'
+    # 非交易时段：全天每 15 分钟保底唤醒（循环内自动降为 15 分钟粒度）
+    - cron: '*/15 * * * *'
   # 手动即时抓取：任意时间可用
   workflow_dispatch:
 
@@ -52,7 +52,7 @@ jobs:
             local dow hm
             dow=$(TZ=Asia/Shanghai date +%u)
             hm=$((10#$(TZ=Asia/Shanghai date +%H%M)))
-            if [ "$dow" -le 5 ] && [ "$hm" -ge 800 ] && [ "$hm" -le 1555 ]; then echo 300; else echo 1800; fi
+            if [ "$dow" -le 5 ] && [ "$hm" -ge 800 ] && [ "$hm" -le 1555 ]; then echo 300; else echo 900; fi
           }
           END=$(( $(date +%s) + 3300 ))
           while [ "$(date +%s)" -lt "$END" ]; do
