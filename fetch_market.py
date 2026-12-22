@@ -769,23 +769,46 @@ def main(out_path="/workspace/market_latest.json"):
         parts.append("1h热榜100只中概念/涨停原因命中该题材组%d只：%d席双榜前30、%d家涨停（最高%d板）" % (len(stocks), seats, limits, max_board))
         parts.append("主力合计%s、%d/%d只净流入" % (fmt_amt(main_sum), inflow_cnt, len(stocks)))
         logic = "；".join(parts) + "。"
-        # 一句话解读：实际数据 + 判断（与热点变化卡片口径一致）
-        core = "评分%d，%d家涨停/%d席双榜/最高%d板" % (rating_v, limits, seats, max_board)
+        # 一句话分析解读：多因子交叉推理 + 板块环境 + 操作结论，不罗列上方已有指标
+        if limits >= 5 and main_sum > 0:
+            a1 = "涨停梯队与主力资金同向，主线确认度高"
+        elif limits >= 5:
+            a1 = "涨停梯队完整但主力未跟进，属情绪推动"
+        elif main_sum > 0:
+            a1 = "主力先于涨停流入，偏潜伏吸筹"
+        else:
+            a1 = "涨停与资金共振不足，题材以轮动为主"
+        if seats >= 5 and max_board >= 4:
+            a2 = "席位集中且连板高度打开，前排有辨识度"
+        elif seats >= 5:
+            a2 = "双榜席位集中，人气聚焦前排"
+        elif seats <= 2 and max_board <= 2:
+            a2 = "席位偏少、高度受限，缺龙头带动"
+        elif max_board >= 5:
+            a2 = "连板高度打开，接力看龙头"
+        else:
+            a2 = "席位与高度一般，看资金选择方向"
+        if cb:
+            if cb["chg"] >= 1:
+                env = "板块%s %+.2f%% 形成共振支撑" % (cb["name"], cb["chg"])
+            elif cb["chg"] < 0:
+                env = "板块%s %+.2f%% 同步走弱形成拖累" % (cb["name"], cb["chg"])
+            else:
+                env = "板块%s表现平淡" % cb["name"]
+        else:
+            env = "所属板块未上热榜，缺板块共振"
+        avg_chg = sum(s["chg"] for s in stocks) / len(stocks) if stocks else 0
+        if avg_chg < -1 and limits >= 3:
+            env += "，样本内多数个股调整、局部抱团"
         if rating_v >= 45:
-            judge = "强度居前，席位与涨停梯队共振，重点看分歧后回流"
+            tail = "重点看分歧后的回流机会"
         elif rating_v >= 32:
-            judge = "成色较足，梯队完整，关注前排辨识度与资金承接"
+            tail = "关注前排承接，等放量确认"
         elif rating_v >= 22:
-            judge = "次级主线，热度尚可但资金一般，等放量确认"
+            tail = "热度尚可，等确认再跟"
         else:
-            judge = "题材轮动观察位，强度有限，谨慎追高"
-        if fund_dir <= 0 and limits >= 3:
-            tail = "；主力%s净流出，谨防高位分歧" % fmt_amt(main_sum)
-        elif fund_dir > 0:
-            tail = "；主力%s净流入形成资金支撑" % fmt_amt(main_sum)
-        else:
-            tail = "；主力%s，资金承接一般" % fmt_amt(main_sum)
-        concl = core + "；" + judge + tail
+            tail = "强度有限，谨慎追高"
+        concl = a1 + "，" + a2 + "；" + env + "，" + tail
         breakdown = "强度评分 %d/100 = 席位 %d/10×30 + 涨停 %d/15×35 + 最高 %d/7板×10 + 资金方向 %d/5 + 净流入 %d/15×20" % (
             rating_v, seats, limits, max_board, 5 if fund_dir > 0 else 0, inflow_cnt)
         themes_all.append({
@@ -799,7 +822,7 @@ def main(out_path="/workspace/market_latest.json"):
             "inds": inds, "reps": reps, "seats_view": seats_view,
             "logic": logic, "conclusion": concl,
             "breakdown": breakdown, "_stocks": stocks,
-            "sample_chg": round(sum(s["chg"] for s in stocks) / len(stocks), 2) if stocks else 0,
+            "sample_chg": round(avg_chg, 2),
         })
     themes_all.sort(key=lambda t: (-t["rating"], -t["limits"], -t["seats"]))
     themes = themes_all[:6]
