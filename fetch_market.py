@@ -42,7 +42,7 @@ def fmt_amt(v):
 
 # ---------------- 1. 指数 ----------------
 def fetch_indices():
-    codes = ["s_sh000001", "s_sz399006", "s_sh000688", "sh000001",
+    codes = ["s_sh000001", "s_sz399006", "sh000001",
              "gb_ixic", "znb_KOSPI", "int_hangseng",
              "hf_CHA50CFD", "hf_OIL", "hf_GC", "hf_SI", "hf_CAD"]
     r = get("https://hq.sinajs.cn/list=" + ",".join(codes), headers=SINA_HEAD)
@@ -100,9 +100,6 @@ def fetch_indices():
     f = raw.get("s_sz399006", [])
     if len(f) > 3:
         add_cn("cyb", "创业板指", "A股 · 成长", num(f[1]), num(f[3]))
-    f = raw.get("s_sh000688", [])
-    if len(f) > 3 and f[1]:
-        add_cn("kcb", "科创 50", "A股 · 硬科技", num(f[1]), num(f[3]))
     # 交易日取 sh000001 完整行情
     f = raw.get("sh000001", [])
     if len(f) > 31:
@@ -324,9 +321,12 @@ def compact_market(d):
     """精简快照：短键 + 数组行。"""
     def r2(v):
         return round(float(v), 2)
-    ix = [[0 if x["group"] == "global" else 1, x["name"],
-           ("%%.%df" % x["digits"]) % x["value"],
-           None if x["pct"] is None else r2(x["pct"])] for x in d["indices"]]
+    # 重要指数：单一 2 排 × 5 列顺序，伦铜接在第一排 A50 期指后，无科创50
+    IX_ORDER = ["ndx", "kospi", "hsi", "a50", "copper", "sh", "cyb", "brent", "gold", "silver"]
+    imap = {x["key"]: x for x in d["indices"]}
+    ix = [[0, imap[k]["name"], ("%%.%df" % imap[k]["digits"]) % imap[k]["value"],
+           None if imap[k]["pct"] is None else r2(imap[k]["pct"])]
+          for k in IX_ORDER if k in imap]
 
     db = [[r["name"], r2(r["chg"]), r["ths"] or 0, r["em"] or 0, 1 if r["inter"] else 0, r["code"]]
           for r in d["double"]["list"]]
