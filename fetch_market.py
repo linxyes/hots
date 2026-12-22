@@ -379,7 +379,8 @@ def compact_market(d):
         sig = {"共振": 0, "背离": 1}.get(o["signal"], 2)
         chips = [[short(x["name"]), r2(x["pct"]), 1 if x.get("market") == "HK" else 0]
                  for x in o["overseas"][:4]]
-        ov.append([o["theme"], sig, r2(o["avg"]), chips, clean_a(o["a_detail"])])
+        ov.append([o["theme"], sig, r2(o["avg"]), chips, clean_a(o["a_detail"]),
+                   re.sub(r"\s+", " ", o["note"]).strip()])
     warn = re.sub(r"\s+", " ", d.get("overseas_warn") or "").strip()
 
     def mkt_rows(lst):
@@ -768,14 +769,23 @@ def main(out_path="/workspace/market_latest.json"):
         parts.append("1h热榜100只中概念/涨停原因命中该题材组%d只：%d席双榜前30、%d家涨停（最高%d板）" % (len(stocks), seats, limits, max_board))
         parts.append("主力合计%s、%d/%d只净流入" % (fmt_amt(main_sum), inflow_cnt, len(stocks)))
         logic = "；".join(parts) + "。"
+        # 一句话解读：实际数据 + 判断（与热点变化卡片口径一致）
+        core = "评分%d，%d家涨停/%d席双榜/最高%d板" % (rating_v, limits, seats, max_board)
         if rating_v >= 45:
-            concl = "主线强度居前，席位、涨停与资金共振，重点跟踪分歧后的回流机会。"
+            judge = "强度居前，席位与涨停梯队共振，重点看分歧后回流"
         elif rating_v >= 32:
-            concl = "主线成色较足，涨停梯队完整，关注前排辨识度与资金承接。"
+            judge = "成色较足，梯队完整，关注前排辨识度与资金承接"
         elif rating_v >= 22:
-            concl = "次级主线，热度尚可但涨停/资金一般，等放量确认再跟。"
+            judge = "次级主线，热度尚可但资金一般，等放量确认"
         else:
-            concl = "题材轮动观察位，强度有限，谨慎追高。"
+            judge = "题材轮动观察位，强度有限，谨慎追高"
+        if fund_dir <= 0 and limits >= 3:
+            tail = "；主力%s净流出，谨防高位分歧" % fmt_amt(main_sum)
+        elif fund_dir > 0:
+            tail = "；主力%s净流入形成资金支撑" % fmt_amt(main_sum)
+        else:
+            tail = "；主力%s，资金承接一般" % fmt_amt(main_sum)
+        concl = core + "；" + judge + tail
         breakdown = "强度评分 %d/100 = 席位 %d/10×30 + 涨停 %d/15×35 + 最高 %d/7板×10 + 资金方向 %d/5 + 净流入 %d/15×20" % (
             rating_v, seats, limits, max_board, 5 if fund_dir > 0 else 0, inflow_cnt)
         themes_all.append({
@@ -865,13 +875,17 @@ def main(out_path="/workspace/market_latest.json"):
             sig, cls = "分化", "mix"
         names_s = "、".join(o["name"] for o in ov[:4])
         if sig == "共振":
-            note = "海外%s同步走强，与A股 %s 涨停梯队形成跨市场共振，映射有效。" % (names_s, t["name"])
+            note = "海外均值%+.2f%%，%s同步走强，A股%s%d家涨停，跨市场共振，映射有效" % (
+                avg, names_s, t["name"], t["limits"])
         elif sig == "背离" and avg < 0:
-            note = "海外%s集体回调，A股 %s 仍强，外盘映射背离，警惕次日补跌与分歧。" % (names_s, t["name"])
+            note = "海外均值%+.2f%%，%s集体回调，A股%s仍有%d家涨停，映射背离，警惕次日补跌与分歧" % (
+                avg, names_s, t["name"], t["limits"])
         elif sig == "背离":
-            note = "海外%s走强，A股 %s 未同步，映射偏弱，留意补涨机会。" % (names_s, t["name"])
+            note = "海外均值%+.2f%%，%s走强，A股%s未同步，映射偏弱，留意补涨机会" % (
+                avg, names_s, t["name"])
         else:
-            note = "海外龙头涨跌分化，A股 %s 独立演绎，映射强度中性。" % t["name"]
+            note = "海外均值%+.2f%%，龙头涨跌分化，A股%s%d家涨停、独立演绎，映射强度中性" % (
+                avg, t["name"], t["limits"])
         focus_ov = [o for o in ov if o["code"].replace(".HK", "") in focus]
         focus_avg = round(sum(o["pct"] for o in focus_ov) / len(focus_ov), 2) if focus_ov else None
         is_store_warn = (t["key"] == "芯片存储" or "存储" in title) and focus_avg is not None and focus_avg <= -0.5 and strong_a
