@@ -193,9 +193,13 @@ def is_theme_tag(t, concept_board=None, industry_map=None):
     return bool((concept_board and t in concept_board) or (industry_map and t in industry_map))
 
 
-# ---------------- 3b. 涨停原因（同花顺涨停池 reason_type） ----------------
+# ---------------- 3b. 涨停池（同花顺 limit_up_pool：涨停原因 + 当日真实涨停） ----------------
 def fetch_limit_reasons(days=6):
-    """近若干自然日的涨停原因题材词，返回 {code: [题材词...]}；失败静默降级为空"""
+    """返回 (reason_map, limit_pool)
+    reason_map: 近若干自然日涨停原因题材词 {code: [题材词...]}，用于题材聚类
+    limit_pool: 最近一个有数据的交易日涨停池 {code: {"boards": int, "label": str}}，用于判定「今日真涨停」
+    失败静默降级为空，不影响其他模块
+    """
     base = "https://data.10jqka.com.cn/dataapi/limit_up/limit_up_pool"
     field = "199112,10,9001,330323,330324,330325,9002,330329,133971,133970,1968584,3475914,9003,9004"
     today = datetime.now(timezone(timedelta(hours=8))).date()
@@ -207,15 +211,24 @@ def fetch_limit_reasons(days=6):
             base, field, ds)
         try:
             j = get(u, headers=head, retries=1, timeout=12).json()
-            return [(x.get("code", ""), x.get("reason_type") or "")
-                    for x in ((j.get("data") or {}).get("info") or [])]
+            return ((j.get("data") or {}).get("info") or [])
         except Exception:
             return []
 
-    out = {}
+    out, pool = {}, {}
     with ThreadPoolExecutor(6) as ex:
+        # ex.map 按日期顺序返回，第一个非空即最近交易日（周末/节假日自动回退）
         for rows in ex.map(one, dates):
-            for code, reason in rows:
+            if rows and not pool:
+                for x in rows:
+                    code = x.get("code", "")
+                    if not code:
+                        continue
+                    b, islim, label = parse_pop(x.get("high_days") or "",
+                                                float(x.get("change_rate") or 0))
+                    pool[code] = {"boards": b if islim else 1, "label": label or "涨停"}
+            for x in rows:
+                code, reason = x.get("code", ""), x.get("reason_type") or ""
                 if not code or not reason:
                     continue
                 arr = out.setdefault(code, [])
@@ -223,7 +236,18 @@ def fetch_limit_reasons(days=6):
                     k = k.strip()
                     if k and k not in arr:
                         arr.append(k)
-    return out
+    return out, pool
+
+
+def apply_limit_state(ths, pool):
+    """涨停状态一律以同花顺当日涨停池为准；热度榜的 popularity_tag 是历史连板标签，不能当今日涨停"""
+    for key in ("h1", "d1"):
+        for x in ths[key]:
+            p = pool.get(x["code"])
+            if p:
+                x["is_limit"], x["boards"], x["label"] = True, p["boards"], p["label"]
+            else:
+                x["is_limit"], x["boards"], x["label"] = False, 0, ""
 
 
 # ---------------- 4. 东财人气榜 ----------------
@@ -409,10 +433,13 @@ def main(out_path="/workspace/market_latest.json"):
 
     # 行情补全：东财榜全部 + 热榜资金池 + 海外龙头池
     h1, d1 = ths["h1"], ths["d1"]
-    reason_map = fetch_limit_reasons()
+    reason_map, limit_pool = fetch_limit_reasons()
     for x in h1 + d1:
         x["reasons"] = reason_map.get(x["code"], [])
-    print("limit reasons %d codes %.1fs" % (len(reason_map), time.time() - t0))
+    apply_limit_state(ths, limit_pool)
+    h1_lim = sum(1 for x in h1 if x["is_limit"])
+    print("limit reasons %d codes, limit pool %d, h1 limit %d, %.1fs" % (
+        len(reason_map), len(limit_pool), h1_lim, time.time() - t0))
     h1_by = {x["code"]: x for x in h1}
     d1_by = {x["code"]: x for x in d1}
     em30 = em[:30]
@@ -522,9 +549,10 @@ def main(out_path="/workspace/market_latest.json"):
         x = h1_by.get(c) or d1_by.get(c)
         if x:
             return x["boards"], x["label"]
-        ch = chg_of(c)
-        b, islim, label = parse_pop("", ch)
-        return b, label
+        p = limit_pool.get(c)
+        if p:
+            return p["boards"], p["label"]
+        return 0, ""
 
     concept_board = {p["name"]: p for p in ths["concept"]}
     industry_board = {p["name"]: p for p in ths["industry"]}
