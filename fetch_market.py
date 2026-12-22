@@ -571,7 +571,7 @@ def main(out_path="/workspace/market_latest.json"):
         plate_notes.append("真共振：" + "、".join(res_names) + " —— 涨停家数≥6 且 涨幅≥3%，量价与情绪同步，是主线成色的核心验证。")
     if div_names:
         plate_notes.append("高关注分歧：" + "、".join(div_names) + " —— 热度居前但涨幅或涨停未跟上，警惕高开分歧与资金兑现。")
-    plate_notes.append("涨停家数为概念/行业榜自带口径（全市场），作为主线权重因子：主线强度分中「涨停个股数×3」，席位与连板高度决定持续性。")
+    plate_notes.append("涨停家数为概念/行业榜自带口径（全市场）；主线评分按样本内涨停数计入（15家封顶/35分），是权重最高因子，席位与连板高度决定持续性。")
 
     # ---------- 主线方向 ----------
     GROUP_RULES = [
@@ -655,6 +655,13 @@ def main(out_path="/workspace/market_latest.json"):
         fund_dir = 2 if main_sum > 0 else 0
         inflow_cnt = sum(1 for f in fs if f["main"] > 0)
         score_v = seats * 2 + limits * 3 + max_board + fund_dir + inflow_cnt
+        # 强度评分：5 个因子各有封顶上限与权重，权重合计 100，单条满分 100
+        # 席位10席/30分、涨停15家/35分、最高连板7板/10分、资金方向/5分、净流入15只/20分
+        def part(v, cap, w):
+            return w * min(v, cap) / cap
+        rating_v = min(100, int(round(
+            part(seats, 10, 30) + part(limits, 15, 35) + part(max_board, 7, 10)
+            + (5 if fund_dir > 0 else 0) + part(inflow_cnt, 15, 20))))
 
         # 代表股：双榜前30优先，其次连板/涨幅/主力
         def rep_key(s):
@@ -703,19 +710,19 @@ def main(out_path="/workspace/market_latest.json"):
         parts.append("1h热榜100只中属该主线%d只：%d席双榜前30、%d家涨停（最高%d板）" % (len(stocks), seats, limits, max_board))
         parts.append("主力合计%s、%d/%d只净流入" % (fmt_amt(main_sum), inflow_cnt, len(stocks)))
         logic = "；".join(parts) + "。"
-        if score_v >= 55:
+        if rating_v >= 45:
             concl = "主线强度居前，席位、涨停与资金共振，重点跟踪分歧后的回流机会。"
-        elif score_v >= 38:
+        elif rating_v >= 32:
             concl = "主线成色较足，涨停梯队完整，关注前排辨识度与资金承接。"
-        elif score_v >= 25:
+        elif rating_v >= 22:
             concl = "次级主线，热度尚可但涨停/资金一般，等放量确认再跟。"
         else:
             concl = "题材轮动观察位，强度有限，谨慎追高。"
-        breakdown = "强度 %d = 席位 %d×2 + 涨停 %d×3 + 最高 %d板 + 资金方向 %d + 净流入 %d只" % (
-            score_v, seats, limits, max_board, fund_dir, inflow_cnt)
+        breakdown = "强度评分 %d/100 = 席位 %d/10×30 + 涨停 %d/15×35 + 最高 %d/7板×10 + 资金方向 %d/5 + 净流入 %d/15×20" % (
+            rating_v, seats, limits, max_board, 5 if fund_dir > 0 else 0, inflow_cnt)
         themes_all.append({
             "key": g["key"], "name": g["name"], "aliases": aliases,
-            "score": score_v, "seats": seats, "limits": limits, "max_board": max_board,
+            "score": score_v, "rating": rating_v, "seats": seats, "limits": limits, "max_board": max_board,
             "fund_dir": fund_dir, "inflow_cnt": inflow_cnt, "main_sum": main_sum, "sample_n": len(stocks),
             "main_txt": fmt_amt(main_sum), "limit_badge": "%d家涨停" % limits,
             "board_rank": cb["rank"] if cb else 0, "board_chg": cb["chg"] if cb else None,
@@ -726,14 +733,9 @@ def main(out_path="/workspace/market_latest.json"):
             "breakdown": breakdown, "_stocks": stocks,
             "sample_chg": round(sum(s["chg"] for s in stocks) / len(stocks), 2) if stocks else 0,
         })
-    themes_all.sort(key=lambda t: (-t["score"], -t["limits"], -t["seats"]))
+    themes_all.sort(key=lambda t: (-t["rating"], -t["limits"], -t["seats"]))
     themes = themes_all[:6]
-
-    # 强度评分：每条主线独立按百分制打分，单条满分 100（原始强度点数封顶）
-    for t in themes:
-        t["rating"] = min(100, max(0, int(round(t["score"]))))
-    # 补齐：若不足 6 条，从概念榜/全部热股里补一个宽泛主题
-    print("themes all:", [(t["key"], t["name"], t["score"], t["seats"], t["limits"], t["max_board"]) for t in themes_all[:9]])
+    print("themes all:", [(t["key"], t["name"], t["rating"], t["seats"], t["limits"], t["max_board"]) for t in themes_all[:9]])
 
     # ---------- 资金透视 ----------
     fund_rows = sorted(funds.values(), key=lambda f: -f["main"])
@@ -869,7 +871,7 @@ def main(out_path="/workspace/market_latest.json"):
         "funds": fund_view, "fund_meta": fund_meta,
         "overseas": overseas, "overseas_warn": warn,
         "hk_top": hk_top, "us_top": us_top,
-        "formula": "强度评分(单条满分100，超过封顶) = 席位(双榜前30个股数)×2 + 涨停个股数×3 + 最高连板数 + 资金方向(主力净流入合计>0记2) + 主力净流入个股数；各主线独立计分",
+        "formula": "强度评分(单条满分100) = 席位(10席封顶/30分) + 涨停(15家封顶/35分) + 最高连板(7板封顶/10分) + 资金方向(主力净额>0得5分) + 净流入只数(15只封顶/20分)，5因子权重合计100",
     }
     data = compact_market(data)
     with open(out_path, "w", encoding="utf-8") as f:
