@@ -312,7 +312,8 @@ def compact_market(d):
 
     sig_map = {"明暗双流入": 0, "明盘主导": 1, "暗盘承接": 2, "主力流出": 3}
     funds = [[f["name"], r2(f["price"]), r2(f["chg"]), f["main_txt"], f["dark_txt"],
-              sig_map.get(f["signal"], 0), 1 if f.get("r0_ok") else 0, f["code"]] for f in d["funds"]]
+              sig_map.get(f["signal"], 0), 1 if f.get("r0_ok") else 0, f["code"],
+              f.get("ming_txt") or "--"] for f in d["funds"]]
     fm = d.get("fund_meta") or {}
     fund_meta = [fm.get("sample", 0), fm.get("inflow_n", 0), fm.get("ok_n", 0), fmt_amt(fm.get("main_sum"))]
 
@@ -734,7 +735,8 @@ def main(out_path="/workspace/market_latest.json"):
     fund_rows = sorted(funds.values(), key=lambda f: -f["main"])
     fund_view = [{
         "rank": i + 1, "code": f["code"], "name": f["name"], "price": f["price"], "chg": f["chg"],
-        "main": f["main"], "main_txt": fmt_amt(f["main"]), "dark": f["dark"], "dark_txt": fmt_amt(f["dark"]),
+        "main": f["main"], "main_txt": fmt_amt(f["main"]), "ming_txt": fmt_amt(f["ming"]),
+        "dark": f["dark"], "dark_txt": fmt_amt(f["dark"]),
         "r0": f["r0"], "r0_ok": f["r0_ok"], "signal": f["signal"], "signal_cls": f["signal_cls"],
         "label": f["label"], "boards": f["boards"],
     } for i, f in enumerate(fund_rows[:12])]
