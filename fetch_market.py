@@ -276,20 +276,12 @@ def compact_market(d):
           for r in d["double"]["list"]]
 
     sh = d["shift"]
-    grp = {k: [it for it in sh["items"] if it["type"] == k] for k in ("rise", "cool", "up", "down")}
-    picked = grp["rise"][:2] + grp["cool"][:2] + grp["up"][:1] + grp["down"][:1]
-    if len(picked) < 6:
-        seen = {id(x) for x in picked}
-        for it in sh["items"]:
-            if id(it) not in seen:
-                picked.append(it)
-            if len(picked) >= 6:
-                break
-    items = []
-    for it in picked:
-        items.append([it["type"], it["name"], r2(it["chg"]), it.get("label") or "",
-                      it["desc"], it.get("sector") or "", r2(it.get("sec_chg") or 0),
-                      int(it.get("sec_lvl", 2))])
+    # 不再截断 6 条，按实际条目全量输出
+    items = [[it["type"], it["name"], r2(it["chg"]), it.get("label") or "",
+              it["desc"], it.get("sector") or "",
+              None if it.get("sec_chg") is None else r2(it["sec_chg"]),
+              int(it.get("sec_lvl", 2)), it.get("read") or ""]
+             for it in sh["items"]]
     shift = {"c": r2(sh["coverage_pct"]), "r": sh["rise_n"], "k": sh["cool_n"], "i": items}
 
     themes = []
@@ -474,38 +466,39 @@ def main(out_path="/workspace/market_latest.json"):
         return b, label
 
     concept_board = {p["name"]: p for p in ths["concept"]}
+    industry_board = {p["name"]: p for p in ths["industry"]}
+
+    def sec_lvl(chg, zt=0):
+        if chg >= 3 or zt >= 8 or (chg >= 2 and zt >= 5):
+            return 0
+        if chg >= 1 or zt >= 3:
+            return 1
+        if chg < 0 or zt == 0:
+            return 3
+        return 2
 
     def sector_judge(code):
+        # 板块涨跌幅只取同花顺概念/行业热榜自带的真实涨跌幅，不用个股均值冒充
         x = h1_by.get(code) or d1_by.get(code)
         tags = (x or {}).get("concepts") or []
-        cands = [concept_board[t] for t in tags if t in concept_board]
-        if cands:
-            p = min(cands, key=lambda z: z["rank"])
-            chg, zt = p["chg"], p["zt"]
-            if chg >= 3 or zt >= 8 or (chg >= 2 and zt >= 5):
-                lvl = 0
-            elif chg >= 1 or zt >= 3:
-                lvl = 1
-            elif chg < 0 or zt == 0:
-                lvl = 3
-            else:
-                lvl = 2
-            return p["name"], round(chg, 2), lvl
+        hit = None
+        for t in tags:
+            hit = concept_board.get(t) or industry_board.get(t)
+            if hit:
+                break
+        if not hit:
+            boards = list(concept_board.values()) + list(industry_board.values())
+            for t in tags:
+                cand = [p for p in boards if t in p["name"] or p["name"] in t]
+                if cand:
+                    hit = min(cand, key=lambda z: z["rank"])
+                    break
+        if hit:
+            return hit["name"], round(hit["chg"], 2), sec_lvl(hit["chg"], hit["zt"]), True
         if not tags:
-            return "", 0.0, 2
+            return "", None, 2, False
         best = max(tags, key=lambda t: sum(1 for s in h1 if t in (s.get("concepts") or [])))
-        peers = [s for s in h1 if best in (s.get("concepts") or [])]
-        avg = round(sum(s["chg"] for s in peers) / len(peers), 2) if peers else 0.0
-        lim = sum(1 for s in peers if s["is_limit"])
-        if avg >= 3 or (lim >= 2 and avg >= 1):
-            lvl = 0
-        elif avg < 0:
-            lvl = 3
-        elif avg >= 1 or lim >= 1:
-            lvl = 1
-        else:
-            lvl = 2
-        return best, avg, lvl
+        return best, None, 2, False
 
     def mk_item(c, typ):
         info = stock_info(c)
@@ -514,19 +507,25 @@ def main(out_path="/workspace/market_latest.json"):
         if typ == "rise":
             desc = ("24h 第 %d 名 → 1h 第 %d 名（↑%d）" % (d, a, d - a)) if d else \
                    ("24h 未进前100 → 1h 第 %d 名（新晋前30）" % a)
-            read = "热度升温叠加涨停，短线情绪标杆，次日看承接" if label else \
+            base = "热度升温叠加涨停，短线情绪标杆，次日看承接" if label else \
                    "关注度快速升温，短线资金聚焦，留意放量后的分歧"
         elif typ == "cool":
             desc = ("24h 第 %d 名 → 1h 第 %d 名（↓%d）" % (d, a, a - d)) if a else \
                    ("24h 第 %d 名 → 1h 跌出前100（退出前30）" % d)
-            read = "人气明显退潮，短线资金撤离，谨防高位回落"
+            base = "人气明显退潮，短线资金撤离，谨防高位回落"
         elif typ == "up":
             desc = "24h 第 %d 名 → 1h 第 %d 名，上升 %d 位" % (d, a, d - a)
-            read = "排名持续攀升，人气向头部集中，跟踪资金是否接力"
+            base = "排名持续攀升，人气向头部集中，跟踪资金是否接力"
         else:
             desc = "24h 第 %d 名 → 1h 第 %d 名，下降 %d 位" % (d, a, a - d)
-            read = "排名快速下滑，关注度降温，注意兑现压力"
-        sec, sec_chg, sec_lvl = sector_judge(c)
+            base = "排名快速下滑，关注度降温，注意兑现压力"
+        sec, sec_chg, sec_lvl, sec_ok = sector_judge(c)
+        if sec_ok:
+            env = "板块%s %+.2f%% %s" % (sec, sec_chg,
+                  "形成共振支撑" if sec_chg >= 1 else ("同步走弱形成拖累" if sec_chg < 0 else "表现平淡"))
+        else:
+            env = "%s未上板块热榜，无板块涨跌幅" % (sec or "所属板块")
+        read = "%+.2f%% %s；%s" % (round(info["chg"], 2), base, env)
         return {"type": typ, "code": c, "name": info["name"], "chg": round(info["chg"], 2),
                 "label": label, "desc": desc, "read": read,
                 "sector": sec, "sec_chg": sec_chg, "sec_lvl": sec_lvl,
@@ -535,10 +534,11 @@ def main(out_path="/workspace/market_latest.json"):
     common = set(r1) & set(r24)
     ups = sorted([c for c in common if r24[c] > r1[c]], key=lambda c: r24[c] - r1[c], reverse=True)
     downs = sorted([c for c in common if r24[c] < r1[c]], key=lambda c: r24[c] - r1[c])
-    rise_codes = sorted([c for c in top1 if c not in top24], key=lambda c: r1[c])[:3]
-    cool_codes = sorted([c for c in top24 if c not in top1], key=lambda c: r24[c])[:3]
-    up_codes = ups[:2]
-    down_codes = downs[:2]
+    # 不固定条数：各类按当日实际数量取前若干，左右列随行情自动增减
+    rise_codes = sorted([c for c in top1 if c not in top24], key=lambda c: r1[c])[:4]
+    cool_codes = sorted([c for c in top24 if c not in top1], key=lambda c: r24[c])[:4]
+    up_codes = ups[:3]
+    down_codes = downs[:3]
     shift_items = [mk_item(c, "rise") for c in rise_codes] + [mk_item(c, "cool") for c in cool_codes] + \
                   [mk_item(c, "up") for c in up_codes] + [mk_item(c, "down") for c in down_codes]
     up_max = max(common, key=lambda c: r24[c] - r1[c]) if common else None
