@@ -233,7 +233,7 @@ def fetch_limit_reasons(days=6):
                         k = k.strip()
                         if k and k not in reasons:
                             reasons.append(k)
-                    rows_today[code] = {"name": x.get("name") or "", "chg": float(x.get("change_rate") or 0),
+                    rows_today[code] = {"code": code, "name": x.get("name") or "", "chg": float(x.get("change_rate") or 0),
                                         "boards": b if islim else 1, "label": label or "涨停",
                                         "reasons": reasons}
             for x in rows:
@@ -246,6 +246,35 @@ def fetch_limit_reasons(days=6):
                     if k and k not in arr:
                         arr.append(k)
     return out, pool, rows_today
+
+
+def fetch_block_limit_stocks():
+    """涨停板块成分股：{板块名: [{"code","name","chg","boards","label"}]}
+    来自同花顺涨停板块榜 block_top，与概念/行业榜的「涨停家数」同源，精确对齐板块涨停名单。
+    失败静默降级为空。
+    """
+    u = "https://data.10jqka.com.cn/dataapi/limit_up/block_top?filter=HS,GEM2STAR&page=1&limit=100"
+    head = {"User-Agent": "Mozilla/5.0", "Referer": "https://q.10jqka.com.cn/"}
+    try:
+        j = get(u, headers=head, retries=1, timeout=12).json()
+        out = {}
+        for p in (j.get("data") or []):
+            nm = p.get("name")
+            if not nm:
+                continue
+            arr = []
+            for s in (p.get("stock_list") or []):
+                code = s.get("code", "")
+                if not code:
+                    continue
+                hd = s.get("high") or ""
+                b, islim, label = parse_pop(hd, float(s.get("change_rate") or 0))
+                arr.append({"code": code, "name": s.get("name") or "", "chg": round(float(s.get("change_rate") or 0), 2),
+                            "boards": b if islim else 1, "label": label or "涨停"})
+            out[nm] = arr
+        return out
+    except Exception:
+        return {}
 
 
 def apply_limit_state(ths, pool):
@@ -470,6 +499,7 @@ def main(out_path="/workspace/market_latest.json"):
     # 行情补全：东财榜全部 + 热榜资金池 + 海外龙头池
     h1, d1 = ths["h1"], ths["d1"]
     reason_map, limit_pool, limit_rows = fetch_limit_reasons()
+    block_limit_stocks = fetch_block_limit_stocks()
     for x in h1 + d1:
         x["reasons"] = reason_map.get(x["code"], [])
     apply_limit_state(ths, limit_pool)
@@ -830,6 +860,15 @@ def main(out_path="/workspace/market_latest.json"):
         start_v = 5 if (chg >= 1.5 and zt <= 3) else (2.5 if (chg >= 1.0 and zt <= 2) else 0.0)
         return max(0.0, min(25.0, rank_v + chg_v + zt_v + start_v))
 
+    # 全局去重：精确板块成分股优先占用涨停票，回退卡（原因词匹配）不再重复并入这些票
+    claimed_exact = set()
+    for g in groups:
+        ci = [p for p in industry_board if any(h in p["name"] for h in industry_hints.get(g["key"], []))][:2]
+        cc = [p for p in ths["concept"] if p["name"] in g["tags"]] or ci
+        cpb = max(cc, key=lambda p: (p["chg"] >= 1.0, p["zt"], p["chg"], -p["rank"])) if cc else None
+        if cpb and cpb["name"] in block_limit_stocks:
+            claimed_exact |= {r["code"] for r in block_limit_stocks[cpb["name"]]}
+
     themes_all = []
     for g in groups:
         stocks = g["stocks"]
@@ -896,11 +935,21 @@ def main(out_path="/workspace/market_latest.json"):
         inflow_rest = sorted([s for s in rest if not s["is_limit"]
                               and funds.get(s["code"]) and funds[s["code"]]["main"] > 0],
                              key=lambda s: (funds[s["code"]]["main"], s["chg"]), reverse=True)[:2]
-        # 并入全市场涨停池里命中该题材组、但不在 1h 热榜 100 内的涨停票（榜外票无资金数据，不标主力）
-        ext_list = sorted(ext_by_key.get(g["key"], []), key=lambda r: (-r["boards"], -r["chg"]))
-        ext_n = len(ext_list)
+        # 涨停名单与板块榜「全市场N家」精确对齐：代表板块有精确成分股时，直接以板块成分股为准
+        # （排除上方已显示的票，避免与样本内涨停重复计数）；未覆盖的板块回退「样本内涨停 + 原因词匹配」
+        board_zt = block_limit_stocks.get(pb["name"]) if pb else None
+        if board_zt:
+            ext_list = sorted([r for r in board_zt if r["code"] not in shown_codes],
+                              key=lambda r: (-r["boards"], -r["chg"]))
+            zt_show = len(board_zt)
+            base_limit = []  # 板块成分股已覆盖样本内涨停，不再单列
+        else:
+            ext_list = sorted([r for r in ext_by_key.get(g["key"], []) if r["code"] not in claimed_exact],
+                              key=lambda r: (-r["boards"], -r["chg"]))
+            zt_show = limits + len(ext_list)
+            base_limit = limit_rest
         picks_view = []
-        for s in limit_rest:
+        for s in base_limit:
             f = funds.get(s["code"])
             picks_view.append({"name": s["name"], "chg": s["chg"], "label": s["label"],
                                "main": f["main"] if f else None})
@@ -975,7 +1024,7 @@ def main(out_path="/workspace/market_latest.json"):
             rating_v, seats, limits, max_board, 5 if fund_dir > 0 else 0, inflow_cnt, board_v)
         themes_all.append({
             "key": g["key"], "name": g["name"], "aliases": aliases,
-            "score": score_v, "rating": rating_v, "seats": seats, "limits": limits, "ext_limits": ext_n,
+            "score": score_v, "rating": rating_v, "seats": seats, "limits": limits, "ext_limits": zt_show,
             "max_board": max_board,
             "fund_dir": fund_dir, "inflow_cnt": inflow_cnt, "main_sum": main_sum, "sample_n": len(stocks),
             "main_txt": fmt_amt(main_sum), "limit_badge": "%d家涨停" % limits,
