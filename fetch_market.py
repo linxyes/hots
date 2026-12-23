@@ -376,7 +376,7 @@ def compact_market(d):
         themes.append([t["name"], t["rating"], t["seats"], t["limits"], t["max_board"],
                        t["main_txt"], t["inflow_cnt"], t["conclusion"],
                        chip_rows(t.get("seats_view")), t.get("sample_n") or 0,
-                       chip_rows(t.get("picks_view"))])
+                       chip_rows(t.get("picks_view")), t.get("board_view")])
 
     def plate(lst):
         out = []
@@ -781,9 +781,31 @@ def main(out_path="/workspace/market_latest.json"):
         if len(stocks) >= 2:
             groups.append({"key": nm, "name": nm, "tags": {nm}, "stocks": stocks})
 
+    def board_resonance(pb):
+        """独立板块共振因子（满分15）：只取组内排名最靠前的单个板块，避免一票多概念重复计数
+        榜单排名 6 分 + 板块涨跌幅 5 分（≥3%封顶）+ 板块全市场涨停 4 分（≥8家封顶）
+        """
+        if not pb:
+            return 0.0
+        return (6 * max(0, 11 - (pb.get("rank") or 11)) / 10
+                + 5 * min(max(pb.get("chg") or 0, 0), 3) / 3
+                + 4 * min(pb.get("zt") or 0, 8) / 8)
+
     themes_all = []
     for g in groups:
         stocks = g["stocks"]
+        # 代表板块：概念榜优先（组内排名最靠前），否则行业榜兜底；只用一个板块，不与样本内涨停混算
+        cb = concept_board.get(g["name"])
+        if not cb:
+            cbs = [p for p in ths["concept"] if p["name"] in g["tags"]]
+            cb = min(cbs, key=lambda p: p["rank"]) if cbs else None
+        inds = []
+        for p in industry_board:
+            if any(h in p["name"] for h in industry_hints.get(g["key"], [])):
+                inds.append({"rank": p["rank"], "name": p["name"], "chg": p["chg"], "zt": p["zt"]})
+        inds = inds[:2]
+        pb = cb or (min(inds, key=lambda p: p["rank"]) if inds else None)
+
         seats = sum(1 for s in stocks if s["code"] in union_top30_codes)
         limits = sum(1 for s in stocks if s["is_limit"])
         max_board = max([s["boards"] for s in stocks] or [0])
@@ -792,13 +814,15 @@ def main(out_path="/workspace/market_latest.json"):
         fund_dir = 2 if main_sum > 0 else 0
         inflow_cnt = sum(1 for f in fs if f["main"] > 0)
         score_v = seats * 2 + limits * 3 + max_board + fund_dir + inflow_cnt
-        # 强度评分：5 个因子各有封顶上限与权重，权重合计 100，单条满分 100
-        # 席位10席/30分、涨停15家/35分、最高连板7板/10分、资金方向/5分、净流入15只/20分
+        # 强度评分：6 个因子各有封顶上限与权重，权重合计 100，单条满分 100
+        # 前5因子沿用 1h 热榜样本内口径；第6因子「板块共振」取概念/行业榜真实数据，独立计分不混入样本
+        # 席位10席/25分、样本内涨停15家/30分、最高连板7板/10分、资金方向/5分、净流入15只/15分、板块共振/15分
+        board_v = board_resonance(pb)
         def part(v, cap, w):
             return w * min(v, cap) / cap
         rating_v = min(100, int(round(
-            part(seats, 10, 30) + part(limits, 15, 35) + part(max_board, 7, 10)
-            + (5 if fund_dir > 0 else 0) + part(inflow_cnt, 15, 20))))
+            part(seats, 10, 25) + part(limits, 15, 30) + part(max_board, 7, 10)
+            + (5 if fund_dir > 0 else 0) + part(inflow_cnt, 15, 15) + board_v)))
 
         # 代表股：双榜前30优先，其次连板/涨幅/主力
         def rep_key(s):
@@ -844,16 +868,6 @@ def main(out_path="/workspace/market_latest.json"):
             if t in all_tags:
                 alias_cnt[t] = all_tags[t]
         aliases = [t for t, _ in sorted(alias_cnt.items(), key=lambda kv: -kv[1]) if t != g["name"]][:3]
-        # 概念榜/行业榜共振
-        cb = concept_board.get(g["name"])
-        if not cb:
-            cbs = [p for p in ths["concept"] if p["name"] in g["tags"]]
-            cb = min(cbs, key=lambda p: p["rank"]) if cbs else None
-        inds = []
-        for p in industry_board:
-            if any(h in p["name"] for h in industry_hints.get(g["key"], [])):
-                inds.append({"rank": p["rank"], "name": p["name"], "chg": p["chg"], "zt": p["zt"]})
-        inds = inds[:2]
 
         parts = []
         if cb:
@@ -882,29 +896,29 @@ def main(out_path="/workspace/market_latest.json"):
             a2 = "连板高度打开，接力看龙头"
         else:
             a2 = "席位与高度一般，看资金选择方向"
-        if cb:
-            if cb["chg"] >= 1:
-                env = "板块%s %+.2f%% 形成共振支撑" % (cb["name"], cb["chg"])
-            elif cb["chg"] < 0:
-                env = "板块%s %+.2f%% 同步走弱形成拖累" % (cb["name"], cb["chg"])
+        if pb:
+            if pb["chg"] >= 1:
+                env = "板块%s %+.2f%% 形成共振支撑" % (pb["name"], pb["chg"])
+            elif pb["chg"] < 0:
+                env = "板块%s %+.2f%% 同步走弱形成拖累" % (pb["name"], pb["chg"])
             else:
-                env = "板块%s表现平淡" % cb["name"]
+                env = "板块%s表现平淡" % pb["name"]
         else:
             env = "所属板块未上热榜，缺板块共振"
         avg_chg = sum(s["chg"] for s in stocks) / len(stocks) if stocks else 0
         if avg_chg < -1 and limits >= 3:
             env += "，样本内多数个股调整、局部抱团"
-        if rating_v >= 45:
+        if rating_v >= 42:
             tail = "重点看分歧后的回流机会"
-        elif rating_v >= 32:
+        elif rating_v >= 30:
             tail = "关注前排承接，等放量确认"
-        elif rating_v >= 22:
+        elif rating_v >= 20:
             tail = "热度尚可，等确认再跟"
         else:
             tail = "强度有限，谨慎追高"
         concl = a1 + "，" + a2 + "；" + env + "，" + tail
-        breakdown = "强度评分 %d/100 = 席位 %d/10×30 + 涨停 %d/15×35 + 最高 %d/7板×10 + 资金方向 %d/5 + 净流入 %d/15×20" % (
-            rating_v, seats, limits, max_board, 5 if fund_dir > 0 else 0, inflow_cnt)
+        breakdown = "强度评分 %d/100 = 席位 %d/10×25 + 涨停 %d/15×30 + 最高 %d/7板×10 + 资金方向 %d/5 + 净流入 %d/15×15 + 板块共振 %.1f/15" % (
+            rating_v, seats, limits, max_board, 5 if fund_dir > 0 else 0, inflow_cnt, board_v)
         themes_all.append({
             "key": g["key"], "name": g["name"], "aliases": aliases,
             "score": score_v, "rating": rating_v, "seats": seats, "limits": limits, "max_board": max_board,
@@ -913,6 +927,7 @@ def main(out_path="/workspace/market_latest.json"):
             "board_rank": cb["rank"] if cb else 0, "board_chg": cb["chg"] if cb else None,
             "board_name": cb["name"] if cb else "",
             "full_zt": cb["zt"] if cb else 0,
+            "board_view": ([pb["rank"], pb["chg"], pb["zt"], pb["name"], 1 if pb is cb else 0] if pb else None),
             "inds": inds, "reps": reps, "seats_view": seats_view, "picks_view": picks_view,
             "logic": logic, "conclusion": concl,
             "breakdown": breakdown, "_stocks": stocks,
@@ -1060,7 +1075,7 @@ def main(out_path="/workspace/market_latest.json"):
         "funds": fund_view, "fund_meta": fund_meta,
         "overseas": overseas, "overseas_warn": warn,
         "hk_top": hk_top, "us_top": us_top,
-        "formula": "强度评分(单条满分100) = 席位(10席封顶/30分) + 涨停(15家封顶/35分) + 最高连板(7板封顶/10分) + 资金方向(主力净额>0得5分) + 净流入只数(15只封顶/20分)，5因子权重合计100",
+        "formula": "强度评分(单条满分100) = 席位(10席封顶/25分) + 样本内涨停(15家封顶/30分) + 最高连板(7板封顶/10分) + 资金方向(主力净额>0得5分) + 净流入只数(15只封顶/15分) + 板块共振(榜单排名6分+板块涨跌幅5分+全市场涨停4分，满分15分)，6因子权重合计100",
     }
     data = compact_market(data)
     with open(out_path, "w", encoding="utf-8") as f:
