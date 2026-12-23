@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"
 THS_HEAD = {"User-Agent": "Mozilla/5.0", "Referer": "https://eq.10jqka.com.cn/"}
-SINA_HEAD = {"User-Agent": UA, "Referer": "https://finance.sina.com.cn/"}
+SINA_HEAD = {"User-Agent": "Mozilla/5.0", "Referer": "https://finance.sina.com.cn/"}
 NOW = lambda: datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M:%S")
 
 
@@ -701,12 +701,15 @@ def main(out_path="/workspace/market_latest.json"):
     industry_board = ths["industry"]
     industry_map = {p["name"]: p for p in ths["industry"]}
 
+    # 涨停原因词只取「板块榜名 / 题材组精确关键词」参与聚类；
+    # 「算力服务」「存储设备集采」这类描述词不再被子串匹配串到其他题材组
+    exact_kws = {k for _k, kws in GROUP_RULES for k in kws}
     all_tags = {}
     for x in h1:
         for t in x["concepts"]:
             all_tags[t] = all_tags.get(t, 0) + 1
         for t in x["reasons"]:
-            if is_theme_tag(t, concept_board, industry_map):
+            if t in concept_board or t in industry_map or t in exact_kws:
                 all_tags[t] = all_tags.get(t, 0) + 1
 
     industry_hints = {
@@ -724,17 +727,34 @@ def main(out_path="/workspace/market_latest.json"):
         "金融": ["证券", "银行", "保险", "多元金融", "房地产开发"],
     }
 
-    groups = []
-    used_tags = set()
+    group_defs = []
     for key, kws in GROUP_RULES:
         tags = {t for t in all_tags if any(k in t for k in kws)}
         # 组内概念榜里的名字也纳入
         for p in ths["concept"]:
             if any(k in p["name"] for k in kws):
                 tags.add(p["name"])
-        if not tags:
-            continue
-        stocks = [x for x in h1 if (set(x["concepts"]) | set(x["reasons"])) & tags]
+        if tags:
+            group_defs.append((key, kws, tags))
+
+    # 单一归属：每只热股只进最贴合的一条主线，避免多概念票在各卡重复出现
+    # 权重：静态概念标签 > 涨停原因 > 概念榜名加成
+    owner = {}
+    for x in h1:
+        ct, rt = set(x["concepts"]), set(x["reasons"])
+        best, best_sc = None, 0
+        for key, kws, tags in group_defs:
+            c_hit, r_hit = ct & tags, rt & tags
+            sc = 3 * len(c_hit) + 2 * len(r_hit) + 2 * sum(1 for t in c_hit | r_hit if t in concept_board)
+            if sc > best_sc:
+                best_sc, best = sc, key
+        if best:
+            owner[x["code"]] = best
+
+    groups = []
+    used_tags = set()
+    for key, kws, tags in group_defs:
+        stocks = [x for x in h1 if owner.get(x["code"]) == key]
         if not stocks:
             continue
         used_tags |= tags
@@ -750,11 +770,12 @@ def main(out_path="/workspace/market_latest.json"):
             disp = top_tag if all_tags.get(top_tag, 0) >= 3 else GROUP_DISPLAY.get(key, key)
         groups.append({"key": key, "name": disp, "tags": tags, "stocks": stocks})
 
-    # 未归类的概念榜前10 / 热榜高频标签，作为动态独立主线候选
+    # 未归类的概念榜前10 / 热榜高频标签，作为动态独立主线候选（只从未归属票里取）
     extra_names = {p["name"] for p in ths["concept"][:10] if p["name"] not in used_tags}
     extra_names |= {t for t, n in all_tags.items() if n >= 3 and t not in used_tags}
     for nm in sorted(extra_names, key=lambda t: -(all_tags.get(t, 0))):
-        stocks = [x for x in h1 if nm in x["concepts"] or nm in x["reasons"]]
+        stocks = [x for x in h1 if owner.get(x["code"]) is None
+                  and (nm in x["concepts"] or nm in x["reasons"])]
         if len(stocks) >= 2:
             groups.append({"key": nm, "name": nm, "tags": {nm}, "stocks": stocks})
 
