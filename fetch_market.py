@@ -902,11 +902,34 @@ def main(out_path="/workspace/market_latest.json"):
             part(seats, 10, 20) + part(limits, 15, 25) + part(max_board, 7, 10)
             + (5 if fund_dir > 0 else 0) + part(inflow_cnt, 15, 15) + board_v)))
 
-        # 代表股：双榜前30优先，其次连板/涨幅/主力
+        # 先确定并入涨停候选（板块精确成分股优先，回退原因词匹配），让 2 板以上高连板票也能上到横线上方
+        board_zt = block_limit_stocks.get(pb["name"]) if pb else None
+        if board_zt:
+            ext_pool = board_zt
+            zt_show = len(board_zt)
+            use_exact = True
+        else:
+            ext_pool = [r for r in ext_by_key.get(g["key"], []) if r["code"] not in claimed_exact]
+            zt_show = limits + len(ext_pool)
+            use_exact = False
+        # 把并入票规整成与样本票同构的候选（统一 code/name/chg/boards/label/is_limit）
+        # 排除已在样本内的票，避免同一只票在横线上方重复出现
+        stock_codes = {s["code"] for s in stocks}
+        ext_cands = []
+        for r in ext_pool:
+            code = r.get("code") or ""
+            if not code or code in stock_codes:
+                continue
+            ext_cands.append({"code": code, "name": r.get("name") or "",
+                              "chg": r.get("chg") or 0, "boards": r.get("boards") or 1,
+                              "label": r.get("label") or "涨停", "is_limit": True})
+        all_cands = stocks + ext_cands  # 横线上方候选（样本内 + 并入涨停票）
+
+        # 代表股：涨停/连板优先，其次双榜前30、涨幅、主力；纳入并入的高连板票
         def rep_key(s):
             f = funds.get(s["code"])
             return (s["is_limit"], s["boards"], s["code"] in union_top30_codes, s["chg"], f["main"] if f else -1e18)
-        reps_sorted = sorted(stocks, key=rep_key, reverse=True)[:3]
+        reps_sorted = sorted(all_cands, key=rep_key, reverse=True)[:3]
         reps = []
         for s in reps_sorted:
             f = funds.get(s["code"])
@@ -916,12 +939,15 @@ def main(out_path="/workspace/market_latest.json"):
                          "main_txt": fmt_amt(f["main"]) if f else "--",
                          "in_seat": s["code"] in union_top30_codes})
         rep_codes = {s["code"] for s in reps_sorted}
+        # 横线上方其余：样本内双榜前30席位票 + 所有 2 板以上高连板票（含并入成分股）
         seat_rest = sorted([s for s in stocks if s["code"] in union_top30_codes and s["code"] not in rep_codes],
                            key=rep_key, reverse=True)
-        # 卡片个股分三段：3 只代表 → 样本内双榜前30席位票 → 分隔线下：全部涨停票 + 末尾推荐
-        shown_codes = {s["code"] for s in reps_sorted + seat_rest}
+        hi_board = sorted([s for s in ext_cands if s["boards"] >= 2 and s["code"] not in rep_codes],
+                          key=rep_key, reverse=True)
+        # 卡片个股分三段：3 代表 → 双榜前30席位 + 2板以上高连板 → 分隔线下：其余涨停票 + 末尾推荐
+        shown_codes = {s["code"] for s in reps_sorted + seat_rest + hi_board}
         seats_view = []
-        for s in reps_sorted + seat_rest:
+        for s in reps_sorted + seat_rest + hi_board:
             f = funds.get(s["code"])
             seats_view.append({"name": s["name"], "chg": s["chg"], "label": s["label"],
                                "rep": s["code"] in rep_codes,
@@ -935,19 +961,10 @@ def main(out_path="/workspace/market_latest.json"):
         inflow_rest = sorted([s for s in rest if not s["is_limit"]
                               and funds.get(s["code"]) and funds[s["code"]]["main"] > 0],
                              key=lambda s: (funds[s["code"]]["main"], s["chg"]), reverse=True)[:2]
-        # 涨停名单与板块榜「全市场N家」精确对齐：代表板块有精确成分股时，直接以板块成分股为准
-        # （排除上方已显示的票，避免与样本内涨停重复计数）；未覆盖的板块回退「样本内涨停 + 原因词匹配」
-        board_zt = block_limit_stocks.get(pb["name"]) if pb else None
-        if board_zt:
-            ext_list = sorted([r for r in board_zt if r["code"] not in shown_codes],
-                              key=lambda r: (-r["boards"], -r["chg"]))
-            zt_show = len(board_zt)
-            base_limit = []  # 板块成分股已覆盖样本内涨停，不再单列
-        else:
-            ext_list = sorted([r for r in ext_by_key.get(g["key"], []) if r["code"] not in claimed_exact],
-                              key=lambda r: (-r["boards"], -r["chg"]))
-            zt_show = limits + len(ext_list)
-            base_limit = limit_rest
+        # 涨停名单与板块榜「全市场N家」精确对齐：排除上方已显示的票，避免重复计数
+        ext_list = sorted([r for r in ext_cands if r["code"] not in shown_codes],
+                          key=lambda r: (-r["boards"], -r["chg"]))
+        base_limit = [] if use_exact else limit_rest
         picks_view = []
         for s in base_limit:
             f = funds.get(s["code"])
