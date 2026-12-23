@@ -794,17 +794,16 @@ def main(out_path="/workspace/market_latest.json"):
     themes_all = []
     for g in groups:
         stocks = g["stocks"]
-        # 代表板块：概念榜优先（组内排名最靠前），否则行业榜兜底；只用一个板块，不与样本内涨停混算
-        cb = concept_board.get(g["name"])
-        if not cb:
-            cbs = [p for p in ths["concept"] if p["name"] in g["tags"]]
-            cb = min(cbs, key=lambda p: p["rank"]) if cbs else None
+        # 代表板块：组内命中的概念/行业榜板块里取「共振分最高」的单个板块（涨停+涨幅+排名综合），
+        # 不再按热度排名取第一，避免机器人组只看到涨停1家而漏掉涨停8家的机器人概念；
+        # 始终只用一个板块，不与样本内涨停混算
         inds = []
         for p in industry_board:
             if any(h in p["name"] for h in industry_hints.get(g["key"], [])):
                 inds.append({"rank": p["rank"], "name": p["name"], "chg": p["chg"], "zt": p["zt"]})
         inds = inds[:2]
-        pb = cb or (min(inds, key=lambda p: p["rank"]) if inds else None)
+        cands = [p for p in ths["concept"] if p["name"] in g["tags"]] or inds
+        pb = max(cands, key=board_resonance) if cands else None
 
         seats = sum(1 for s in stocks if s["code"] in union_top30_codes)
         limits = sum(1 for s in stocks if s["is_limit"])
@@ -869,9 +868,11 @@ def main(out_path="/workspace/market_latest.json"):
                 alias_cnt[t] = all_tags[t]
         aliases = [t for t, _ in sorted(alias_cnt.items(), key=lambda kv: -kv[1]) if t != g["name"]][:3]
 
+        from_concept = pb in concept_board.values() if pb else False
         parts = []
-        if cb:
-            parts.append("概念榜第%d（%s %+.2f%%）" % (cb["rank"], cb["name"], cb["chg"]))
+        if pb:
+            parts.append("%s第%d（%s %+.2f%%，涨停%d家）" % (
+                "概念榜" if from_concept else "行业榜", pb["rank"], pb["name"], pb["chg"], pb["zt"]))
         if inds:
             parts.append("行业榜 %s" % "、".join("#%d %s" % (i["rank"], i["name"]) for i in inds))
         parts.append("1h热榜100只中概念/涨停原因命中该题材组%d只：%d席双榜前30、%d家涨停（最高%d板）" % (len(stocks), seats, limits, max_board))
@@ -924,10 +925,10 @@ def main(out_path="/workspace/market_latest.json"):
             "score": score_v, "rating": rating_v, "seats": seats, "limits": limits, "max_board": max_board,
             "fund_dir": fund_dir, "inflow_cnt": inflow_cnt, "main_sum": main_sum, "sample_n": len(stocks),
             "main_txt": fmt_amt(main_sum), "limit_badge": "%d家涨停" % limits,
-            "board_rank": cb["rank"] if cb else 0, "board_chg": cb["chg"] if cb else None,
-            "board_name": cb["name"] if cb else "",
-            "full_zt": cb["zt"] if cb else 0,
-            "board_view": ([pb["rank"], pb["chg"], pb["zt"], pb["name"], 1 if pb is cb else 0] if pb else None),
+            "board_rank": pb["rank"] if pb else 0, "board_chg": pb["chg"] if pb else None,
+            "board_name": pb["name"] if pb else "",
+            "full_zt": pb["zt"] if pb else 0,
+            "board_view": ([pb["rank"], pb["chg"], pb["zt"], pb["name"], 1 if from_concept else 0] if pb else None),
             "inds": inds, "reps": reps, "seats_view": seats_view, "picks_view": picks_view,
             "logic": logic, "conclusion": concl,
             "breakdown": breakdown, "_stocks": stocks,
