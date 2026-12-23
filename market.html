@@ -17,7 +17,7 @@ const scl=s=>String(s||'').charAt(0)==='-'?'dn':String(s||'').charAt(0)==='+'?'u
 function btag(l){
 if(!l)return '';
 var s=String(l);
-if(s.indexOf('首板')>=0)return '首板';
+if(s.indexOf('首板')>=0)return '首';
 var m=s.match(/(\d+)\s*板/);
 return m?m[1]+'板':(s.indexOf('涨停')>=0?'涨停':'');
 }
@@ -32,7 +32,7 @@ $('td').textContent=d.td+' 收盘';
 }
 function renderDb(d){
 const half=Math.ceil(d.db.length/2);
-const row=(r,i)=>`<tr><td class="mut c-rk">${i+1}</td><td><span class="nm">${esc(r[0])}</span>${r[4]?'<span class="bt bt2">双榜</span>':''}</td><td class="c-code">${esc(r[5]||'')}</td><td class="r ${cl(r[1])}">${pc(r[1])}</td><td class="r">${r[2]?r[2]:'<span class="mut">—</span>'}</td><td class="r">${r[3]?r[3]:'<span class="mut">—</span>'}</td></tr>`;
+const row=(r,i)=>`<tr><td class="mut c-rk">${i+1}</td><td><span class="nm">${esc(r[0])}</span>${r[4]?'<span class="bt bt2">双</span>':''}</td><td class="c-code">${esc(r[5]||'')}</td><td class="r ${cl(r[1])}">${pc(r[1])}</td><td class="r">${r[2]?r[2]:'<span class="mut">—</span>'}</td><td class="r">${r[3]?r[3]:'<span class="mut">—</span>'}</td></tr>`;
 $('dl').innerHTML=d.db.slice(0,half).map((r,i)=>row(r,i)).join('');
 $('dr').innerHTML=d.db.slice(half).map((r,i)=>row(r,i+half)).join('');
 const n=d.db.filter(r=>r[4]).length;
