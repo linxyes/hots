@@ -195,9 +195,10 @@ def is_theme_tag(t, concept_board=None, industry_map=None):
 
 # ---------------- 3b. 涨停池（同花顺 limit_up_pool：涨停原因 + 当日真实涨停） ----------------
 def fetch_limit_reasons(days=6):
-    """返回 (reason_map, limit_pool)
+    """返回 (reason_map, limit_pool, limit_rows)
     reason_map: 近若干自然日涨停原因题材词 {code: [题材词...]}，用于题材聚类
     limit_pool: 最近一个有数据的交易日涨停池 {code: {"boards": int, "label": str}}，用于判定「今日真涨停」
+    limit_rows: 当日涨停池完整信息 {code: {"name","chg","boards","label","reasons"}}，供主线并入榜外涨停票
     失败静默降级为空，不影响其他模块
     """
     base = "https://data.10jqka.com.cn/dataapi/limit_up/limit_up_pool"
@@ -215,7 +216,7 @@ def fetch_limit_reasons(days=6):
         except Exception:
             return []
 
-    out, pool = {}, {}
+    out, pool, rows_today = {}, {}, {}
     with ThreadPoolExecutor(6) as ex:
         # ex.map 按日期顺序返回，第一个非空即最近交易日（周末/节假日自动回退）
         for rows in ex.map(one, dates):
@@ -227,6 +228,14 @@ def fetch_limit_reasons(days=6):
                     b, islim, label = parse_pop(x.get("high_days") or "",
                                                 float(x.get("change_rate") or 0))
                     pool[code] = {"boards": b if islim else 1, "label": label or "涨停"}
+                    reasons = []
+                    for k in re.split(r"[+＋、,，/]", x.get("reason_type") or ""):
+                        k = k.strip()
+                        if k and k not in reasons:
+                            reasons.append(k)
+                    rows_today[code] = {"name": x.get("name") or "", "chg": float(x.get("change_rate") or 0),
+                                        "boards": b if islim else 1, "label": label or "涨停",
+                                        "reasons": reasons}
             for x in rows:
                 code, reason = x.get("code", ""), x.get("reason_type") or ""
                 if not code or not reason:
@@ -236,7 +245,7 @@ def fetch_limit_reasons(days=6):
                     k = k.strip()
                     if k and k not in arr:
                         arr.append(k)
-    return out, pool
+    return out, pool, rows_today
 
 
 def apply_limit_state(ths, pool):
@@ -376,7 +385,7 @@ def compact_market(d):
         themes.append([t["name"], t["rating"], t["seats"], t["limits"], t["max_board"],
                        t["main_txt"], t["inflow_cnt"], t["conclusion"],
                        chip_rows(t.get("seats_view")), t.get("sample_n") or 0,
-                       chip_rows(t.get("picks_view")), t.get("board_view")])
+                       chip_rows(t.get("picks_view")), t.get("board_view"), t.get("ext_limits") or 0])
 
     def plate(lst):
         out = []
@@ -460,7 +469,7 @@ def main(out_path="/workspace/market_latest.json"):
 
     # 行情补全：东财榜全部 + 热榜资金池 + 海外龙头池
     h1, d1 = ths["h1"], ths["d1"]
-    reason_map, limit_pool = fetch_limit_reasons()
+    reason_map, limit_pool, limit_rows = fetch_limit_reasons()
     for x in h1 + d1:
         x["reasons"] = reason_map.get(x["code"], [])
     apply_limit_state(ths, limit_pool)
@@ -781,6 +790,28 @@ def main(out_path="/workspace/market_latest.json"):
         if len(stocks) >= 2:
             groups.append({"key": nm, "name": nm, "tags": {nm}, "stocks": stocks})
 
+    # 全市场涨停票并入：当日涨停池里不在 1h 热榜 100 样本内的票，按涨停原因词命中「真实板块名」单一归属到题材组，
+    # 补进对应主线卡横线下的涨停名单（只用概念/行业榜真实板块名匹配，避免「存储测试」这类子串串味；不与样本内涨停混算评分）
+    h1_codes = {x["code"] for x in h1}
+    kw_by_key = dict(GROUP_RULES)
+    board_names_by_key = {
+        key: {p["name"] for p in ths["concept"] + ths["industry"] if any(k in p["name"] for k in kws)}
+        for key, kws in GROUP_RULES
+    }
+    ext_by_key = {}
+    for code, row in limit_rows.items():
+        if code in h1_codes or not row.get("name"):
+            continue
+        rs = row.get("reasons") or []
+        best, best_sc = None, 0
+        for g in groups:
+            bns = board_names_by_key.get(g["key"], set()) | ({g["name"]} if g["key"] not in board_names_by_key else set())
+            hit = sum(1 for r in rs if any(bn in r for bn in bns) or r in g["tags"])
+            if hit > best_sc:
+                best_sc, best = hit, g["key"]
+        if best:
+            ext_by_key.setdefault(best, []).append(row)
+
     def board_resonance(pb):
         """独立板块共振因子（满分25）：涨幅主导、涨停为辅，识别「才启动的新方向」、压制「下跌的后期热度」
         只取组内共振分最高的单个板块，避免一票多概念重复计数。
@@ -865,8 +896,17 @@ def main(out_path="/workspace/market_latest.json"):
         inflow_rest = sorted([s for s in rest if not s["is_limit"]
                               and funds.get(s["code"]) and funds[s["code"]]["main"] > 0],
                              key=lambda s: (funds[s["code"]]["main"], s["chg"]), reverse=True)[:2]
+        # 并入全市场涨停池里命中该题材组、但不在 1h 热榜 100 内的涨停票（榜外票无资金数据，不标主力）
+        ext_list = sorted(ext_by_key.get(g["key"], []), key=lambda r: (-r["boards"], -r["chg"]))
+        ext_n = len(ext_list)
         picks_view = []
-        for s in limit_rest + inflow_rest:
+        for s in limit_rest:
+            f = funds.get(s["code"])
+            picks_view.append({"name": s["name"], "chg": s["chg"], "label": s["label"],
+                               "main": f["main"] if f else None})
+        for r in ext_list:
+            picks_view.append({"name": r["name"], "chg": r["chg"], "label": r["label"], "main": None})
+        for s in inflow_rest:
             f = funds.get(s["code"])
             picks_view.append({"name": s["name"], "chg": s["chg"], "label": s["label"],
                                "main": f["main"] if f else None})
@@ -935,7 +975,8 @@ def main(out_path="/workspace/market_latest.json"):
             rating_v, seats, limits, max_board, 5 if fund_dir > 0 else 0, inflow_cnt, board_v)
         themes_all.append({
             "key": g["key"], "name": g["name"], "aliases": aliases,
-            "score": score_v, "rating": rating_v, "seats": seats, "limits": limits, "max_board": max_board,
+            "score": score_v, "rating": rating_v, "seats": seats, "limits": limits, "ext_limits": ext_n,
+            "max_board": max_board,
             "fund_dir": fund_dir, "inflow_cnt": inflow_cnt, "main_sum": main_sum, "sample_n": len(stocks),
             "main_txt": fmt_amt(main_sum), "limit_badge": "%d家涨停" % limits,
             "board_rank": pb["rank"] if pb else 0, "board_chg": pb["chg"] if pb else None,
