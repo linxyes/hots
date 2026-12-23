@@ -660,12 +660,14 @@ def main(out_path="/workspace/market_latest.json"):
     # 不固定条数：各类按当日实际数量取前若干，左右列随行情自动增减
     rise_codes = sorted([c for c in top1 if c not in top24], key=lambda c: r1[c])[:4]
     cool_codes = sorted([c for c in top24 if c not in top1], key=lambda c: r24[c])[:4]
-    up_codes = ups[:3]
-    down_codes = downs[:3]
+    # 四类严格互斥：前30进出（升温/退潮）已选中的票，不再进入排名变化（上升/下降）
+    picked = set(rise_codes) | set(cool_codes)
+    up_codes = [c for c in ups if c not in picked][:3]
+    down_codes = [c for c in downs if c not in picked][:3]
     shift_items = [mk_item(c, "rise") for c in rise_codes] + [mk_item(c, "cool") for c in cool_codes] + \
                   [mk_item(c, "up") for c in up_codes] + [mk_item(c, "down") for c in down_codes]
-    up_max = max(common, key=lambda c: r24[c] - r1[c]) if common else None
-    down_max = min(common, key=lambda c: r24[c] - r1[c]) if common else None
+    up_max = up_codes[0] if up_codes else None
+    down_max = down_codes[0] if down_codes else None
     shift = {
         "coverage": len(top1 & top24), "coverage_pct": round(len(top1 & top24) / 30 * 100, 1),
         "rise_n": len([c for c in top1 if c not in top24]),
