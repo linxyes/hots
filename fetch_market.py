@@ -109,12 +109,15 @@ def fetch_indices():
 
 # ---------------- 3. 同花顺热榜 ----------------
 def parse_pop(pop, chg):
-    """返回 (连板数, 是否涨停, 展示标签)"""
+    """返回 (连板数, 是否涨停, 展示标签)；仅「N天N板」/「N连板」算真连板，N天M板(N≠M)为区间累计涨停按首板计"""
     pop = (pop or "").strip()
     if pop:
-        m = re.search(r"\d+天(\d+)板", pop)
+        m = re.search(r"(\d+)天(\d+)板", pop)
         if m:
-            return int(m.group(1)), True, pop
+            d, b = int(m.group(1)), int(m.group(2))
+            if d == b:
+                return b, True, pop
+            return 1, True, "首板涨停"
         if "首板" in pop:
             return 1, True, "首板涨停"
         m = re.search(r"(\d+)连板", pop)
