@@ -4,15 +4,15 @@ on:
   schedule:
     # 交易时段：北京 周一~周五 08:00-15:55 每 5 分钟唤醒（UTC 00:00-07:55）
     - cron: '*/5 0-7 * * 1-5'
-    # 非交易时段：全天每 15 分钟保底唤醒（循环内自动降为 15 分钟粒度）
+    # 全天每 15 分钟保底唤醒；循环内按交易窗口降为 5 分钟粒度
     - cron: '*/15 * * * *'
-  # 手动即时抓取：任意时间可用
+  # 手动即时抓取：任意时间可用，首次立即抓取后接管长循环
   workflow_dispatch:
 
 permissions:
   contents: write
 
-# 同一时刻只保留一个循环：新运行接管旧循环
+# 同一时刻只保留一个循环：新运行接管旧循环；单次循环覆盖整个交易时段，扛住 cron 调度延迟
 concurrency:
   group: market-fetch
   cancel-in-progress: true
@@ -20,7 +20,7 @@ concurrency:
 jobs:
   fetch:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 350
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -29,8 +29,6 @@ jobs:
       - name: 安装依赖
         run: pip install requests
       - name: 抓取快照
-        env:
-          EVENT: ${{ github.event_name }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
@@ -46,15 +44,14 @@ jobs:
               echo "抓取失败，保留旧快照"
             fi
           }
-          # 手动触发：抓一次即结束
-          if [ "$EVENT" = "workflow_dispatch" ]; then fetch_once; exit 0; fi
+          # 定时 / 手动触发均进入同一长循环：交易窗口内 5 分钟抓取，其余时段 15 分钟
           gap() {
             local dow hm
             dow=$(TZ=Asia/Shanghai date +%u)
             hm=$((10#$(TZ=Asia/Shanghai date +%H%M)))
             if [ "$dow" -le 5 ] && [ "$hm" -ge 800 ] && [ "$hm" -le 1555 ]; then echo 300; else echo 900; fi
           }
-          END=$(( $(date +%s) + 3300 ))
+          END=$(( $(date +%s) + 19800 ))
           while [ "$(date +%s)" -lt "$END" ]; do
             T0=$(date +%s)
             fetch_once
