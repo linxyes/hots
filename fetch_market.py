@@ -846,11 +846,11 @@ def main(out_path="/workspace/market_latest.json"):
             ext_by_key.setdefault(best, []).append(row)
 
     def board_resonance(pb):
-        """独立板块共振因子（满分25）：涨幅主导、涨停为辅，识别「才启动的新方向」、压制「下跌的后期热度」
+        """独立板块共振因子（满分25）：涨幅主导、涨停为辅，识别「才启动的新方向」、压制「下跌板块」
         只取组内共振分最高的单个板块，避免一票多概念重复计数。
         - 榜单排名 5 分（第1名满分、第10名0.5分、未上榜0）
         - 板块涨跌幅 15 分（≥+3%满分；下跌按跌幅扣分，最多 -8 分）
-        - 全市场涨停 5 分（仅板块不跌时计入；板块下跌时涨停多视为热度后期，不加分）
+        - 全市场涨停 5 分（仅板块不跌时计入；板块下跌但涨停多属分歧，不加分）
         - 启动加成 5 分（板块涨≥+1.5% 且涨停≤3家，涨幅先行、涨停未扩散＝新方向启动）
         """
         if not pb:
@@ -1021,7 +1021,7 @@ def main(out_path="/workspace/market_latest.json"):
             elif pb["chg"] >= 1:
                 env = "板块%s %+.2f%% 形成共振支撑" % (pb["name"], pb["chg"])
             elif pb["chg"] < 0 and pb["zt"] >= 3:
-                env = "板块%s %+.2f%% 走弱、涨停%d家，疑为热度后期" % (pb["name"], pb["chg"], pb["zt"])
+                env = "板块%s %+.2f%% 下跌仍有%d家涨停，属板块与个股分歧" % (pb["name"], pb["chg"], pb["zt"])
             elif pb["chg"] < 0:
                 env = "板块%s %+.2f%% 同步走弱形成拖累" % (pb["name"], pb["chg"])
             else:
