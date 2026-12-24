@@ -454,6 +454,12 @@ def compact_market(d):
     fm = d.get("fund_meta") or {}
     fund_meta = [fm.get("sample", 0), fm.get("inflow_n", 0), fm.get("ok_n", 0), fmt_amt(fm.get("main_sum"))]
 
+    # 全市场「N天N板」热门股：热榜 1h/24h 中所有带天数板位标签的票，保留原始标签
+    hot_seen = {}
+    for x in d.get("hot_board", []):
+        hot_seen[x["code"]] = [x["name"], r2(x["chg"]), x["pop"]]
+    hn = list(hot_seen.values())
+
     def clean_a(s):
         s = re.sub(r"^A股\s*", "", str(s or ""))
         s = s.replace("（样本）", "").replace(" 家", "家").replace(" 板", "板")
@@ -499,7 +505,7 @@ def compact_market(d):
     return {
         "u": d["updated"][5:16], "td": (d.get("trade_date") or "")[5:],
         "iv": d.get("refresh_minutes", 5),
-        "ix": ix, "db": db, "sh": shift, "th": themes,
+        "ix": ix, "db": db, "sh": shift, "th": themes, "hn": hn,
         "cp": plate(d["concepts"]), "in": plate(d["industries"]), "pn": d.get("plate_notes") or [],
         "fn": funds, "fm": fund_meta, "ov": ov, "ow": warn,
         "hk": mkt_rows(d["hk_top"]), "us": mkt_rows(d["us_top"]),
@@ -1212,6 +1218,27 @@ def main(out_path="market_latest.json"):
 
     idx_cards = list(indices)
 
+    # 全市场「N天N板」热门股：1h+24h 热榜中所有带天数板位标签的票，保留原始标签
+    hot_map = {}
+    for x in h1 + d1:
+        pop = (x.get("pop") or "").strip()
+        m = re.search(r"(\d+)天(\d+)板", pop)
+        if not m:
+            m2 = re.search(r"(\d+)连板", pop)
+            if not m2:
+                continue
+            days, boards = int(m2.group(1)), int(m2.group(1))
+        else:
+            days, boards = int(m.group(1)), int(m.group(2))
+        if boards < 2:
+            continue
+        code = x["code"]
+        cur = hot_map.get(code)
+        if not cur or boards > cur["boards"] or (boards == cur["boards"] and days > cur["days"]):
+            hot_map[code] = {"code": code, "name": x["name"], "chg": x["chg"],
+                             "pop": pop, "days": days, "boards": boards}
+    hot_board = sorted(hot_map.values(), key=lambda z: (-z["boards"], -z["days"], -z["chg"]))
+
     # 去掉内部字段
     for t in themes:
         t.pop("_stocks", None)
@@ -1225,6 +1252,7 @@ def main(out_path="market_latest.json"):
                    "ths_n": len(ths_rank), "em_n": len(em_rank)},
         "shift": shift,
         "themes": themes,
+        "hot_board": hot_board,
         "concepts": concepts, "industries": industries, "plate_notes": plate_notes,
         "funds": fund_view, "fund_meta": fund_meta,
         "overseas": overseas, "overseas_warn": warn,
