@@ -166,17 +166,8 @@ def fetch_ths():
         chg = round(float(x.get("rise_and_fall") or 0), 2)
         pop = tag.get("popularity_tag") or ""
         boards, islim, label = parse_pop(pop, chg)
-        # 原始板位标签（如 14天7板 / 4天3板 / 2连板），保留给连板热门股展示；为空表示非多板
-        raw = ""
-        m = re.search(r"(\d+)天(\d+)板", pop)
-        if m and int(m.group(2)) >= 2:
-            raw = pop
-        else:
-            m2 = re.search(r"(\d+)连板", pop)
-            if m2 and int(m2.group(1)) >= 2:
-                raw = pop
         return {"code": x.get("code", ""), "name": x.get("name", ""), "rank": int(x.get("order") or 0),
-                "chg": chg, "rate": x.get("rate") or "", "pop": pop, "label": label, "raw": raw,
+                "chg": chg, "rate": x.get("rate") or "", "pop": pop, "label": label,
                 "boards": boards, "is_limit": islim, "concepts": tag.get("concept_tag") or []}
     def plate(x):
         zt_raw = x.get("tag") or ""
@@ -466,11 +457,9 @@ def compact_market(d):
     # 全市场「N天N板」热门股：热榜 1h/24h 中所有带天数板位标签的票，保留原始标签
     hot_seen = {}
     for x in d.get("hot_board", []):
-        hot_seen[x["code"]] = [x["name"], r2(x["chg"]), x["pop"]]
+        hot_seen[x["code"]] = [x["name"], r2(x["chg"]), x["pop"],
+                               1 if x.get("fd") == 1 else (0 if x.get("fd") == 0 else 2)]
     hn = list(hot_seen.values())
-    # 实际市场连板票：N天N板 / N连板（天数=板数）才是真实连续涨停，单独置顶展示
-    lb = [[x["name"], r2(x["chg"]), x["pop"]] for x in d.get("hot_board", [])
-          if x["days"] == x["boards"] and x["boards"] >= 2]
 
     def clean_a(s):
         s = re.sub(r"^A股\s*", "", str(s or ""))
@@ -517,7 +506,7 @@ def compact_market(d):
     return {
         "u": d["updated"][5:16], "td": (d.get("trade_date") or "")[5:],
         "iv": d.get("refresh_minutes", 5),
-        "ix": ix, "db": db, "sh": shift, "th": themes, "hn": hn, "lb": lb,
+        "ix": ix, "db": db, "sh": shift, "th": themes, "hn": hn,
         "cp": plate(d["concepts"]), "in": plate(d["industries"]), "pn": d.get("plate_notes") or [],
         "fn": funds, "fm": fund_meta, "ov": ov, "ow": warn,
         "hk": mkt_rows(d["hk_top"]), "us": mkt_rows(d["us_top"]),
@@ -1093,105 +1082,8 @@ def main(out_path="market_latest.json"):
             "breakdown": breakdown, "_stocks": stocks,
             "sample_chg": round(avg_chg, 2),
         })
-    # ---------- 连板热门股按概念归到对应方向卡片 ----------
-    # 取 1h+24h 热榜中带多板标签（raw，如「14天7板」「4天3板」）的票，按真实概念标签/精确原因词
-    # 单一归属到题材组，以原始板位标签注入对应卡片的高连板区，不再顶部单独平铺
-    hot_map = {}
-    for x in h1 + d1:
-        if not x.get("raw"):
-            continue
-        code = x["code"]
-        cur = hot_map.get(code)
-        if not cur or x["boards"] > cur["boards"]:
-            hot_map[code] = x
-
-    tag_by_key = {g["key"]: g["tags"] for g in groups}
-    def hot_owner(x):
-        if x["code"] in owner:
-            return owner[x["code"]]
-        ct, rt = set(x["concepts"]), set(x["reasons"])
-        best, bs = None, 0
-        for key, tags in tag_by_key.items():
-            ch, rh = ct & tags, rt & tags
-            sc = 3 * len(ch) + 2 * len(rh) + 2 * sum(1 for z in ch | rh if z in concept_board)
-            if sc > bs:
-                bs, best = sc, key
-        return best
-
-    hot_by_group = {}
-    hot_left = []
-    for code, x in hot_map.items():
-        gk = hot_owner(x)
-        if gk:
-            hot_by_group.setdefault(gk, []).append(x)
-        else:
-            hot_left.append(x)
-    # 未命中的连板股：按真实概念标签聚成补充组（同概念>=2只），其余归入「情绪高标」
-    if hot_left:
-        ct_by_tag = {}
-        for x in hot_left:
-            tag = next((c for c in x["concepts"] if c in concept_board), None) or (x["concepts"] or ["其他"])[0]
-            ct_by_tag.setdefault(tag, []).append(x)
-        for tag, xs in ct_by_tag.items():
-            if len(xs) >= 2:
-                hot_by_group[tag] = xs
-            else:
-                hot_by_group.setdefault("情绪高标", []).extend(xs)
-
-    def hot_inject(xs):
-        out = []
-        for x in sorted(xs, key=lambda z: -z["boards"]):
-            f = funds.get(x["code"])
-            out.append({"name": x["name"], "chg": x["chg"], "label": x["raw"],
-                        "rep": False, "main": f["main"] if f else None})
-        return out
-
-    raw_global = {x["name"]: x["raw"] for x in hot_map.values()}
-    for t in themes_all:
-        hs = hot_by_group.get(t["key"])
-        if not hs and t["name"] in hot_by_group:
-            hs = hot_by_group[t["name"]]
-        # 全局用原始板位标签覆盖（parse_pop 曾把 N天M板 压成首板/空）
-        for r in t["seats_view"] + t["picks_view"]:
-            if r["name"] in raw_global:
-                r["label"] = raw_global[r["name"]]
-        if not hs:
-            continue
-        existing = {r["name"] for r in t["seats_view"] + t["picks_view"]}
-        inject = [r for r in hot_inject(hs) if r["name"] not in existing]
-        if inject:
-            t["seats_view"] = inject + t["seats_view"]
-
-    # 连板股未匹配的补充概念（如「情绪高标」/真实概念组）单独建卡片
-    theme_keys = {t["key"] for t in themes_all} | {t["name"] for t in themes_all}
-    for gk, xs in hot_by_group.items():
-        if gk in theme_keys:
-            continue
-        fs = [funds[x["code"]] for x in xs if x["code"] in funds]
-        main_sum = sum(f["main"] for f in fs)
-        inflow_cnt = sum(1 for f in fs if f["main"] > 0)
-        labs = "、".join("%s %s" % (x["name"], x["raw"]) for x in xs[:4])
-        themes_all.append({
-            "key": gk, "name": gk, "aliases": [], "score": 0,
-            "rating": min(100, 12 + 6 * max(x["boards"] for x in xs)),
-            "seats": 0, "limits": len(xs), "ext_limits": len(xs),
-            "max_board": max(x["boards"] for x in xs),
-            "fund_dir": 2 if main_sum > 0 else 0, "inflow_cnt": inflow_cnt,
-            "main_sum": main_sum, "sample_n": len(xs),
-            "main_txt": fmt_amt(main_sum), "limit_badge": "%d家涨停" % len(xs),
-            "board_rank": 0, "board_chg": None, "board_name": "",
-            "full_zt": 0, "board_view": None, "inds": [], "reps": [],
-            "seats_view": hot_inject(xs), "picks_view": [],
-            "logic": "全市场连板热门股按概念归属汇总。",
-            "conclusion": "连板梯队 %s，属高标情绪焦点，注意分歧与承接。" % labs,
-            "breakdown": "情绪高标补充卡，按原始板位标签展示",
-            "_stocks": [], "sample_chg": 0,
-        })
-
     themes_all.sort(key=lambda t: (-t["rating"], -t["limits"], -t["seats"]))
-    base = themes_all[:6]
-    extra = [t for t in themes_all[6:] if t["key"] in hot_by_group or t["name"] in hot_by_group][:4]
-    themes = sorted(base + extra, key=lambda t: (-t["rating"], -t["limits"], -t["seats"]))
+    themes = themes_all[:6]
     print("themes all:", [(t["key"], t["name"], t["rating"], t["seats"], t["limits"], t["max_board"]) for t in themes_all[:9]])
 
     # ---------- 资金透视 ----------
@@ -1344,8 +1236,10 @@ def main(out_path="market_latest.json"):
         code = x["code"]
         cur = hot_map.get(code)
         if not cur or boards > cur["boards"] or (boards == cur["boards"] and days > cur["days"]):
+            fr = funds_raw.get(code)
+            fd = 1 if (fr and fr["main"] > 0) else (0 if fr else 2)
             hot_map[code] = {"code": code, "name": x["name"], "chg": x["chg"],
-                             "pop": pop, "days": days, "boards": boards}
+                             "pop": pop, "days": days, "boards": boards, "fd": fd}
     hot_board = sorted(hot_map.values(), key=lambda z: (-z["boards"], -z["days"], -z["chg"]))
 
     # 去掉内部字段
