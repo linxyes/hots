@@ -255,7 +255,7 @@ def fetch_limit_reasons(days=6):
                             reasons.append(k)
                     rows_today[code] = {"code": code, "name": x.get("name") or "", "chg": float(x.get("change_rate") or 0),
                                         "boards": b if islim else 1, "label": label or "涨停",
-                                        "reasons": reasons}
+                                        "high_days": x.get("high_days") or "", "reasons": reasons}
             for x in rows:
                 code, reason = x.get("code", ""), x.get("reason_type") or ""
                 if not code or not reason:
@@ -458,7 +458,8 @@ def compact_market(d):
         for r in lst or []:
             mv = r.get("main")
             out.append([r["name"], r2(r["chg"]), r.get("label") or "",
-                        1 if (mv is not None and mv > 0) else (0 if mv is not None else 2)])
+                        1 if (mv is not None and mv > 0) else (0 if mv is not None else 2),
+                        r.get("orig") or ""])
         return out
     themes = []
     for t in d["themes"]:
@@ -563,6 +564,18 @@ def main(out_path="market_latest.json"):
     for x in h1 + d1:
         x["reasons"] = reason_map.get(x["code"], [])
     apply_limit_state(ths, limit_pool)
+    # 原始板位标签：涨停池 high_days 优先（覆盖全部涨停票），热榜 popularity_tag 补充区间票
+    orig_tag = {}
+    for code, r in limit_rows.items():
+        hd = (r.get("high_days") or "").strip()
+        if re.search(r"(\d+)天(\d+)板|(\d+)连板", hd):
+            orig_tag[code] = hd
+    for x in h1 + d1:
+        p = (x.get("pop") or "").strip()
+        if x["code"] not in orig_tag and re.search(r"(\d+)天(\d+)板|(\d+)连板", p):
+            orig_tag[x["code"]] = p
+    def orig_of(code):
+        return orig_tag.get(code, "")
     h1_lim = sum(1 for x in h1 if x["is_limit"])
     print("limit reasons %d codes, limit pool %d, h1 limit %d, %.1fs" % (
         len(reason_map), len(limit_pool), h1_lim, time.time() - t0))
@@ -987,7 +1000,8 @@ def main(out_path="market_latest.json"):
                 continue
             ext_cands.append({"code": code, "name": r.get("name") or "",
                               "chg": r.get("chg") or 0, "boards": r.get("boards") or 1,
-                              "label": r.get("label") or "涨停", "is_limit": True})
+                              "label": r.get("label") or "涨停", "is_limit": True,
+                              "orig": orig_of(code)})
         all_cands = stocks + ext_cands  # 横线上方候选（样本内 + 并入涨停票）
 
         # 代表股：涨停/连板优先，其次双榜前30、涨幅、主力；纳入并入的高连板票
@@ -1015,6 +1029,7 @@ def main(out_path="market_latest.json"):
         for s in reps_sorted + seat_rest + hi_board:
             f = funds.get(s["code"])
             seats_view.append({"name": s["name"], "chg": s["chg"], "label": s["label"],
+                               "orig": orig_of(s["code"]),
                                "rep": s["code"] in rep_codes,
                                "main": f["main"] if f else None})
         # 横线下：未显示的样本票里先列全部今日涨停票，最下面再放 1-2 只主力净流入居前的推荐；排除大跌/跌停票
@@ -1034,12 +1049,15 @@ def main(out_path="market_latest.json"):
         for s in base_limit:
             f = funds.get(s["code"])
             picks_view.append({"name": s["name"], "chg": s["chg"], "label": s["label"],
+                               "orig": orig_of(s["code"]),
                                "main": f["main"] if f else None})
         for r in ext_list:
-            picks_view.append({"name": r["name"], "chg": r["chg"], "label": r["label"], "main": None})
+            picks_view.append({"name": r["name"], "chg": r["chg"], "label": r["label"],
+                               "orig": orig_of(r["code"]), "main": None})
         for s in inflow_rest:
             f = funds.get(s["code"])
             picks_view.append({"name": s["name"], "chg": s["chg"], "label": s["label"],
+                               "orig": orig_of(s["code"]),
                                "main": f["main"] if f else None})
         # 相关题材别名
         alias_cnt = {}
