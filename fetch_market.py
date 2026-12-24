@@ -468,6 +468,9 @@ def compact_market(d):
     for x in d.get("hot_board", []):
         hot_seen[x["code"]] = [x["name"], r2(x["chg"]), x["pop"]]
     hn = list(hot_seen.values())
+    # 实际市场连板票：N天N板 / N连板（天数=板数）才是真实连续涨停，单独置顶展示
+    lb = [[x["name"], r2(x["chg"]), x["pop"]] for x in d.get("hot_board", [])
+          if x["days"] == x["boards"] and x["boards"] >= 2]
 
     def clean_a(s):
         s = re.sub(r"^A股\s*", "", str(s or ""))
@@ -514,7 +517,7 @@ def compact_market(d):
     return {
         "u": d["updated"][5:16], "td": (d.get("trade_date") or "")[5:],
         "iv": d.get("refresh_minutes", 5),
-        "ix": ix, "db": db, "sh": shift, "th": themes, "hn": hn,
+        "ix": ix, "db": db, "sh": shift, "th": themes, "hn": hn, "lb": lb,
         "cp": plate(d["concepts"]), "in": plate(d["industries"]), "pn": d.get("plate_notes") or [],
         "fn": funds, "fm": fund_meta, "ov": ov, "ow": warn,
         "hk": mkt_rows(d["hk_top"]), "us": mkt_rows(d["us_top"]),
@@ -1123,7 +1126,7 @@ def main(out_path="market_latest.json"):
             hot_by_group.setdefault(gk, []).append(x)
         else:
             hot_left.append(x)
-    # 未命中的连板股：按真实概念标签聚成补充组（同概念>=2只），其余归入「其他连板高标」
+    # 未命中的连板股：按真实概念标签聚成补充组（同概念>=2只），其余归入「情绪高标」
     if hot_left:
         ct_by_tag = {}
         for x in hot_left:
@@ -1133,7 +1136,7 @@ def main(out_path="market_latest.json"):
             if len(xs) >= 2:
                 hot_by_group[tag] = xs
             else:
-                hot_by_group.setdefault("其他连板高标", []).extend(xs)
+                hot_by_group.setdefault("情绪高标", []).extend(xs)
 
     def hot_inject(xs):
         out = []
@@ -1159,7 +1162,7 @@ def main(out_path="market_latest.json"):
         if inject:
             t["seats_view"] = inject + t["seats_view"]
 
-    # 连板股未匹配的补充概念（如「其他连板高标」/真实概念组）单独建卡片
+    # 连板股未匹配的补充概念（如「情绪高标」/真实概念组）单独建卡片
     theme_keys = {t["key"] for t in themes_all} | {t["name"] for t in themes_all}
     for gk, xs in hot_by_group.items():
         if gk in theme_keys:
@@ -1181,7 +1184,7 @@ def main(out_path="market_latest.json"):
             "seats_view": hot_inject(xs), "picks_view": [],
             "logic": "全市场连板热门股按概念归属汇总。",
             "conclusion": "连板梯队 %s，属高标情绪焦点，注意分歧与承接。" % labs,
-            "breakdown": "连板高标补充卡，按原始板位标签展示",
+            "breakdown": "情绪高标补充卡，按原始板位标签展示",
             "_stocks": [], "sample_chg": 0,
         })
 
