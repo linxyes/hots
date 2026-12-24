@@ -192,7 +192,7 @@ def fetch_ths():
 
 # ---------------- 主线题材关键词组（聚类与涨停原因题材判定共用） ----------------
 GROUP_RULES = [
-    ("机器人", ["机器人", "人形机器人", "减速器", "灵巧手", "伺服", "机器视觉", "丝杠", "谐波"]),
+    ("机器人", ["机器人", "人形机器人", "减速器", "灵巧手", "伺服", "机器视觉", "丝杠", "谐波", "宇树"]),
     ("AI应用", ["AI应用", "人工智能", "AIGC", "大模型", "MLOps", "ChatGPT", "智能体", "多模态", "Sora", "AI手机", "AI眼镜"]),
     ("算力硬件", ["CPO", "光模块", "光通信", "光纤", "算力", "数据中心", "液冷", "服务器", "PCB", "铜连接", "交换机"]),
     ("芯片存储", ["芯片", "半导体", "存储", "光刻", "先进封装", "HBM", "芯片概念", "晶圆", "第三代半导体"]),
@@ -1329,7 +1329,8 @@ def main(out_path="market_latest.json"):
         for key, kws, tags in group_defs:
             if key not in shown_keys:
                 continue
-            sc = 3 * len(ct & tags) + 2 * len(rt & tags) + 2 * sum(1 for t in ct & rt if t in concept_board)
+            kw_hit = {t for t in rt if any(k in t for k in kws)} - (rt & tags)
+            sc = 3 * len(ct & tags) + 2 * len(rt & tags) + 2 * len(kw_hit)
             if sc > best_sc:
                 best_sc, best = sc, key
         return best
