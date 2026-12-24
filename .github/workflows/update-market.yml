@@ -2,25 +2,22 @@ name: 更新盘面雷达快照
 
 on:
   schedule:
-    # 交易时段：北京 周一~周五 08:00-15:55 每 5 分钟唤醒（UTC 00:00-07:55）
+    # 交易时段：北京 周一~周五 08:00-15:55 每 5 分钟（UTC 00:00-07:55）
     - cron: '*/5 0-7 * * 1-5'
-    # 全天每 15 分钟保底唤醒；循环内按交易窗口降为 5 分钟粒度
-    - cron: '*/15 * * * *'
-  # 手动即时抓取：任意时间可用，首次立即抓取后接管长循环
   workflow_dispatch:
 
 permissions:
   contents: write
 
-# 同一时刻只保留一个循环：新运行接管旧循环；单次循环覆盖整个交易时段，扛住 cron 调度延迟
+# 单次运行只抓一次，不互相取消，避免 cron 在长循环中误杀上一轮
 concurrency:
   group: market-fetch
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   fetch:
     runs-on: ubuntu-latest
-    timeout-minutes: 350
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -28,34 +25,18 @@ jobs:
           python-version: '3.11'
       - name: 安装依赖
         run: pip install requests
-      - name: 抓取快照
+      - name: 抓取并推送快照
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          fetch_once() {
-            if python3 fetch_market.py market_latest.json; then
-              git add market_latest.json
-              if ! git diff --staged --quiet; then
-                git commit -m "chore: 更新盘面雷达快照 $(TZ=Asia/Shanghai date +%Y%m%d%H%M)"
-                git pull --rebase origin main || git reset --hard origin/main
-                git push || git reset --hard origin/main
-              fi
-            else
-              echo "抓取失败，保留旧快照"
-            fi
-          }
-          # 定时 / 手动触发均进入同一长循环：交易窗口内 5 分钟抓取，其余时段 15 分钟
-          gap() {
-            local dow hm
-            dow=$(TZ=Asia/Shanghai date +%u)
-            hm=$((10#$(TZ=Asia/Shanghai date +%H%M)))
-            if [ "$dow" -le 5 ] && [ "$hm" -ge 800 ] && [ "$hm" -le 1555 ]; then echo 300; else echo 900; fi
-          }
-          END=$(( $(date +%s) + 19800 ))
-          while [ "$(date +%s)" -lt "$END" ]; do
-            T0=$(date +%s)
-            fetch_once
-            G=$(gap)
-            SLEEP=$(( G - ( $(date +%s) - T0 ) ))
-            [ "$SLEEP" -gt 0 ] && sleep "$SLEEP"
+          python3 fetch_market.py market_latest.json || { echo "抓取失败，保留旧快照"; exit 0; }
+          git add market_latest.json
+          if git diff --staged --quiet; then echo "快照无变化"; exit 0; fi
+          git commit -m "chore: 更新盘面雷达快照 $(TZ=Asia/Shanghai date +%Y%m%d%H%M) [skip ci]"
+          for i in 1 2 3; do
+            git fetch origin main
+            git rebase origin/main || { git rebase --abort; continue; }
+            git push origin HEAD:main && exit 0
+            sleep 2
           done
+          echo "推送冲突，保留旧快照"

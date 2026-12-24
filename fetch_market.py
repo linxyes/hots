@@ -28,6 +28,24 @@ def get(url, headers=None, retries=2, timeout=15, **kw):
     raise last
 
 
+def post(url, headers=None, retries=2, timeout=15, **kw):
+    last = None
+    for i in range(retries + 1):
+        try:
+            r = requests.post(url, headers=headers or SINA_HEAD, timeout=timeout, **kw)
+            if r.status_code == 200:
+                return r
+            last = RuntimeError("HTTP %s" % r.status_code)
+        except Exception as e:
+            last = e
+        time.sleep(0.4)
+    raise last
+
+
+def short(s):
+    return re.sub(r",?\s*(Inc\.?|Corp\.?|Corporation|Ltd\.?)$", "", str(s or "")).strip()
+
+
 def fmt_amt(v):
     """元 -> 亿/万"""
     if v is None:
@@ -89,17 +107,13 @@ def fetch_indices():
             add(k, name, sub, round(price, dg), pct, unit, dg)
 
     # A 股指数
-    def add_cn(key, name, sub, price, pct, digits=2):
-        out.append({"key": key, "group": "cn", "name": name, "sub": sub, "value": round(price, digits),
-                    "pct": round(pct, 2), "unit": "", "digits": digits, "note": ""})
-
     f = raw.get("s_sh000001", [])
     trade_date = ""
     if len(f) > 3:
-        add_cn("sh", "上证指数", "A股 · 沪市", num(f[1]), num(f[3]))
+        add("sh", "上证指数", "A股 · 沪市", num(f[1]), num(f[3]))
     f = raw.get("s_sz399006", [])
     if len(f) > 3:
-        add_cn("cyb", "创业板指", "A股 · 成长", num(f[1]), num(f[3]))
+        add("cyb", "创业板指", "A股 · 成长", num(f[1]), num(f[3]))
     # 交易日取 sh000001 完整行情
     f = raw.get("sh000001", [])
     if len(f) > 31:
@@ -142,8 +156,11 @@ def fetch_ths():
     with ThreadPoolExecutor(6) as ex:
         futs = {k: ex.submit(get, u, THS_HEAD) for k, u in urls.items()}
         for k, fu in futs.items():
-            j = fu.result().json()
-            out[k] = j.get("data", {})
+            try:
+                out[k] = fu.result().json().get("data", {}) or {}
+            except Exception as e:
+                print("ths %s 失败: %s" % (k, e), flush=True)
+                out[k] = {}
     def stock(x):
         tag = x.get("tag") or {}
         chg = round(float(x.get("rise_and_fall") or 0), 2)
@@ -293,11 +310,15 @@ def apply_limit_state(ths, pool):
 
 # ---------------- 4. 东财人气榜 ----------------
 def fetch_em():
-    r = requests.post("https://emappdata.eastmoney.com/stockrank/getAllCurrentList",
-                      json={"appId": "appId01", "globalId": "786e4c21-70dc-435a-93bb-38",
-                            "marketType": "", "pageNo": 1, "pageSize": 100},
-                      headers={"User-Agent": UA, "Content-Type": "application/json"}, timeout=15)
-    data = r.json().get("data") or []
+    try:
+        r = post("https://emappdata.eastmoney.com/stockrank/getAllCurrentList",
+                 json={"appId": "appId01", "globalId": "786e4c21-70dc-435a-93bb-38",
+                       "marketType": "", "pageNo": 1, "pageSize": 100},
+                 headers={"User-Agent": UA, "Content-Type": "application/json"}, timeout=15)
+        data = r.json().get("data") or []
+    except Exception as e:
+        print("东财人气榜失败: %s" % e, flush=True)
+        return []
     out = []
     for x in data:
         sc = x.get("sc", "")
@@ -347,7 +368,6 @@ def fetch_tencent(qq_codes, batch=55):
 
 # ---------------- 6. 新浪资金流 ----------------
 def fetch_one_fund(code):
-    prefix = "bj" if code[:1] in ("4", "8", "9") and not code.startswith("9") else ("sh" if code.startswith("6") else "sz")
     if code.startswith("6"):
         prefix = "sh"
     elif code.startswith("0") or code.startswith("3"):
@@ -417,7 +437,8 @@ def compact_market(d):
         themes.append([t["name"], t["rating"], t["seats"], t["limits"], t["max_board"],
                        t["main_txt"], t["inflow_cnt"], t["conclusion"],
                        chip_rows(t.get("seats_view")), t.get("sample_n") or 0,
-                       chip_rows(t.get("picks_view")), t.get("board_view"), t.get("ext_limits") or 0])
+                       chip_rows(t.get("picks_view")), t.get("board_view"),
+                       t.get("breakdown") or "", t.get("logic") or ""])
 
     def plate(lst):
         out = []
@@ -426,15 +447,12 @@ def compact_market(d):
             out.append([p["name"], r2(p["chg"]), p.get("zt") or 0, int(round(p.get("heat") or 0)), lab])
         return out
 
-    sig_map = {"明暗双流入": 0, "明盘主导": 1, "暗盘承接": 2, "主力流出": 3}
+    sig_map = {"大小双流入": 0, "大单主导": 1, "小单承接": 2, "主力流出": 3}
     funds = [[f["name"], r2(f["price"]), r2(f["chg"]), f["main_txt"], f["dark_txt"],
               sig_map.get(f["signal"], 0), 1 if f.get("r0_ok") else 0, f["code"],
               f.get("ming_txt") or "--"] for f in d["funds"]]
     fm = d.get("fund_meta") or {}
     fund_meta = [fm.get("sample", 0), fm.get("inflow_n", 0), fm.get("ok_n", 0), fmt_amt(fm.get("main_sum"))]
-
-    def short(s):
-        return re.sub(r",?\s*(Inc\.?|Corp\.?|Corporation|Ltd\.?)$", "", str(s or "")).strip()
 
     def clean_a(s):
         s = re.sub(r"^A股\s*", "", str(s or ""))
@@ -452,25 +470,19 @@ def compact_market(d):
         o = items[0]
         sig = {"共振": 0, "背离": 1}.get(o["signal"], 2)
         chips = [[short(x["name"]), r2(x["pct"]), 1 if x.get("market") == "HK" else 0]
-                 for x in o["overseas"][:4]]
+                 for x in o["overseas"]]
         avg = r2(o["avg"])
-        # 大涨利好在上、大跌利空在下
-        if avg >= 0.5:
-            dtag, dlab, hint = 0, "利好", "关注该方向映射承接"
-        elif avg <= -0.5:
-            dtag, dlab, hint = 1, "利空", "警惕该方向补跌与分歧"
-        else:
-            dtag, dlab, hint = 2, "中性", "以A股自身梯队为准"
+        # 利好/利空/中性标签直接由上游共振/背离/分化派生，避免两套判定打架
+        dtag, dlab, hint = [(0, "利好", "关注该方向映射承接"),
+                            (1, "利空", "警惕该方向补跌与分歧"),
+                            (2, "中性", "以A股自身梯队为准")][sig]
         refs = []
         for it in items:
             t = tmap.get(it["theme"], {})
-            refs.append("%s %d涨停·最高%d板" % (t.get("name", it["theme"]),
-                                               t.get("limits", 0), t.get("max_board", 0)))
+            refs.append("%s 样本内%d涨停·最高%d板" % (t.get("name", it["theme"]),
+                                                 t.get("limits", 0), t.get("max_board", 0)))
         ref = "、".join(refs) + " · " + hint
-        # 解读不再重复 A 股参考行已有的梯队数据
         note = re.sub(r"\s+", " ", o["note"]).strip()
-        note = re.sub(r"，A股[^，]*", "", note)
-        note = re.sub(r"^海外均值[+-]?[\d.]+%，", "", note)
         ov.append([o["theme"], sig, avg, chips, clean_a(o["a_detail"]),
                    note, title, dtag, dlab, ref])
     warn = re.sub(r"\s+", " ", d.get("overseas_warn") or "").strip()
@@ -486,16 +498,21 @@ def compact_market(d):
 
     return {
         "u": d["updated"][5:16], "td": (d.get("trade_date") or "")[5:],
+        "iv": d.get("refresh_minutes", 5),
         "ix": ix, "db": db, "sh": shift, "th": themes,
-        "cp": plate(d["concepts"]), "in": plate(d["industries"]),
+        "cp": plate(d["concepts"]), "in": plate(d["industries"]), "pn": d.get("plate_notes") or [],
         "fn": funds, "fm": fund_meta, "ov": ov, "ow": warn,
         "hk": mkt_rows(d["hk_top"]), "us": mkt_rows(d["us_top"]),
+        "fx": d.get("formula") or "",
     }
 
-def main(out_path="/workspace/market_latest.json"):
+def main(out_path="market_latest.json"):
     t0 = time.time()
     indices, trade_date, _raw = fetch_indices()
     ths = fetch_ths()
+    if not ths["h1"] or not ths["concept"]:
+        print("同花顺核心榜单为空，保留旧快照", flush=True)
+        sys.exit(1)
     em = fetch_em()
     print("indices/ths/em %.1fs" % (time.time() - t0), trade_date)
 
@@ -560,12 +577,13 @@ def main(out_path="/workspace/market_latest.json"):
         # 明盘净 = r0净 + r1净（超大单+大单）；暗盘净（近似）= r2净 + r3净（中单+小单）
         ming = fr["r0"] + fr["r1"]
         dark = fr["r2"] + fr["r3"]
+        # 大单净 = 超大单+大单(ming)；小单净 = 中单+小单(dark)；主力净额 = 两者之和
         if main_amt > 0 and dark > 0:
-            sig, cls = "明暗双流入", "in"
+            sig, cls = "大小双流入", "in"
         elif main_amt > 0:
-            sig, cls = "明盘主导", "in"
+            sig, cls = "大单主导", "in"
         elif dark > 0:
-            sig, cls = "暗盘承接", "warn"
+            sig, cls = "小单承接", "warn"
         else:
             sig, cls = "主力流出", "out"
         info = stock_info(code)
@@ -625,6 +643,7 @@ def main(out_path="/workspace/market_latest.json"):
 
     concept_board = {p["name"]: p for p in ths["concept"]}
     industry_board = {p["name"]: p for p in ths["industry"]}
+    all_boards = list(concept_board.values()) + list(industry_board.values())
 
     def sec_lvl(chg, zt=0):
         if chg >= 3 or zt >= 8 or (chg >= 2 and zt >= 5):
@@ -650,9 +669,8 @@ def main(out_path="/workspace/market_latest.json"):
                 hit_tag = t
                 break
         if not hit:
-            boards = list(concept_board.values()) + list(industry_board.values())
             for t in tags:
-                cand = [p for p in boards if t in p["name"] or p["name"] in t]
+                cand = [p for p in all_boards if t in p["name"] or p["name"] in t]
                 if cand:
                     hit, hit_tag = min(cand, key=lambda z: z["rank"]), t
                     break
@@ -738,7 +756,7 @@ def main(out_path="/workspace/market_latest.json"):
         plate_notes.append("真共振：" + "、".join(res_names) + " —— 涨停家数≥6 且 涨幅≥3%，量价与情绪同步，是主线成色的核心验证。")
     if div_names:
         plate_notes.append("高关注分歧：" + "、".join(div_names) + " —— 热度居前但涨幅或涨停未跟上，警惕高开分歧与资金兑现。")
-    plate_notes.append("涨停家数为概念/行业榜自带口径（全市场）；主线评分按样本内涨停数计入（15家封顶/35分），是权重最高因子，席位与连板高度决定持续性。")
+    plate_notes.append("概念/行业榜涨停家数为全市场口径；主线卡片标题「N涨停」与评分均采用 1h 热榜 100 只样本内口径（15 家封顶/25 分），板块全市场涨停通过独立「板块共振」因子计入（满分 25 分），二者不混算。")
 
     # ---------- 主线方向 ----------
     concept_board = {p["name"]: p for p in ths["concept"]}
@@ -1117,31 +1135,43 @@ def main(out_path="/workspace/market_latest.json"):
     overseas = []
     for t in themes:
         title, ov, focus = oversea_group(t)
-        ov = ov[:6]
+        # 展示、均值、文案统一取前 4 只，避免均值与所列个股口径不一致
+        ov = ov[:4]
         pcts = [o["pct"] for o in ov]
         avg = round(sum(pcts) / len(pcts), 2) if pcts else 0
+        up_n = sum(1 for p in pcts if p > 0)
+        dn_n = sum(1 for p in pcts if p < 0)
         strong_a = t["limits"] >= 3 or t["seats"] >= 2
-        if avg >= 0.5 and strong_a:
+        if avg >= 0.5 and strong_a and dn_n == 0:
             sig, cls = "共振", "res"
-        elif avg <= -0.5 and strong_a:
+        elif avg <= -0.5 and strong_a and up_n == 0:
             sig, cls = "背离", "div"
-        elif avg >= 1.0 and not strong_a:
+        elif avg >= 1.0 and not strong_a and up_n >= len(ov) - 1:
             sig, cls = "背离", "div"
         else:
             sig, cls = "分化", "mix"
-        names_s = "、".join(o["name"] for o in ov[:4])
-        if sig == "共振":
-            note = "海外均值%+.2f%%，%s同步走强，A股%s%d家涨停，跨市场共振，映射有效" % (
-                avg, names_s, t["name"], t["limits"])
-        elif sig == "背离" and avg < 0:
-            note = "海外均值%+.2f%%，%s集体回调，A股%s仍有%d家涨停，映射背离，警惕次日补跌与分歧" % (
-                avg, names_s, t["name"], t["limits"])
-        elif sig == "背离":
-            note = "海外均值%+.2f%%，%s走强，A股%s未同步，映射偏弱，留意补涨机会" % (
-                avg, names_s, t["name"])
+        names_s = "、".join(short(o["name"]) for o in ov)
+        if up_n == len(ov) and ov:
+            trend = "同步走强"
+        elif dn_n == len(ov) and ov:
+            trend = "集体回调"
+        elif up_n > dn_n:
+            trend = "多数走强但内部分化"
+        elif dn_n > up_n:
+            trend = "多数走弱但内部分化"
         else:
-            note = "海外均值%+.2f%%，龙头涨跌分化，A股%s%d家涨停、独立演绎，映射强度中性" % (
-                avg, t["name"], t["limits"])
+            trend = "涨跌分化"
+        if sig == "共振":
+            note = "海外 %d 只全部上涨，均值%+.2f%%，%s，跨市场映射有效" % (len(ov), avg, names_s)
+        elif sig == "背离" and avg < 0:
+            note = "海外 %d 只全部下跌，均值%+.2f%%，%s，与A股主线背离，警惕补跌与分歧" % (
+                len(ov), avg, names_s)
+        elif sig == "背离":
+            note = "海外 %d 只中 %d 涨 %d 跌，均值%+.2f%%，%s多数走强，A股未同步，留意补涨机会" % (
+                len(ov), up_n, dn_n, avg, names_s)
+        else:
+            note = "海外 %d 只中 %d 涨 %d 跌，均值%+.2f%%，%s，%s，映射强度中性" % (
+                len(ov), up_n, dn_n, avg, names_s, trend)
         focus_ov = [o for o in ov if o["code"].replace(".HK", "") in focus]
         focus_avg = round(sum(o["pct"] for o in focus_ov) / len(focus_ov), 2) if focus_ov else None
         is_store_warn = (t["key"] == "芯片存储" or "存储" in title) and focus_avg is not None and focus_avg <= -0.5 and strong_a
@@ -1209,4 +1239,4 @@ def main(out_path="/workspace/market_latest.json"):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1] if len(sys.argv) > 1 else "/workspace/market_latest.json")
+    main(sys.argv[1] if len(sys.argv) > 1 else "market_latest.json")
