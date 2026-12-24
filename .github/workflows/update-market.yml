@@ -2,22 +2,22 @@ name: 更新盘面雷达快照
 
 on:
   schedule:
-    # 交易时段：北京 周一~周五 08:00-15:55 每 5 分钟（UTC 00:00-07:55）
+    # 交易时段：北京 周一~周五 08:00-15:55 每 5 分钟（UTC 00:00-07:55），仅作长循环启动/衔接兜底
     - cron: '*/5 0-7 * * 1-5'
   workflow_dispatch:
 
 permissions:
   contents: write
 
-# 不取消进行中的运行：新 run 排队衔接，避免 GitHub schedule 抖动时把 5 分钟周期拦腰砍断
+# 手动触发与自动循环分组：手动点不再排在长循环后面被取消
 concurrency:
-  group: market-fetch
+  group: market-fetch-${{ github.event_name }}
   cancel-in-progress: false
 
 jobs:
   fetch:
     runs-on: ubuntu-latest
-    timeout-minutes: 55
+    timeout-minutes: 350
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -26,6 +26,8 @@ jobs:
       - name: 安装依赖
         run: pip install requests
       - name: 抓取并推送快照
+        env:
+          EVENT: ${{ github.event_name }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
@@ -46,11 +48,26 @@ jobs:
               echo "抓取失败，保留旧快照"
             fi
           }
-          # 单次运行最多 10 轮（约 50 分钟），扛住 GitHub schedule 延迟；不无限空转
-          for i in $(seq 1 10); do
+          # 手动触发：只抓一轮立即返回，不进入长循环
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            fetch_once
+            exit 0
+          fi
+          # 自动长循环：自持运行，不依赖 GitHub cron 是否准时；收盘（北京15:10=UTC07:10）后自然退出
+          END=$(( $(date +%s) + 19800 ))
+          CLOSE=$(date -u -d "today 07:10:00" +%s)
+          [ "$CLOSE" -lt "$END" ] && END="$CLOSE"
+          while [ "$(date +%s)" -lt "$END" ]; do
             T0=$(date +%s)
             fetch_once
-            [ "$i" -lt 10 ] || break
-            S=$(( 300 - ( $(date +%s) - T0 ) ))
+            HM=$((10#$(TZ=Asia/Shanghai date +%H%M)))
+            DOW=$(TZ=Asia/Shanghai date +%u)
+            # 盘中（含午后）每 3 分钟抓一次；其余时段 15 分钟
+            if [ "$DOW" -le 5 ] && { [ "$HM" -ge 915 ] && [ "$HM" -le 1135 ] || [ "$HM" -ge 1255 ] && [ "$HM" -le 1505 ]; }; then
+              GAP=180
+            else
+              GAP=900
+            fi
+            S=$(( GAP - ( $(date +%s) - T0 ) ))
             [ "$S" -gt 0 ] && sleep "$S"
           done

@@ -139,17 +139,16 @@ $('ub').innerHTML=mktRows(d.us);
 }
 function renderAll(d){
 curU=d.u;
-MS=(d.iv||5)*60000;
-next=Date.now()+MS;
+MS=(d.iv||3)*60000;
 $('upd').textContent='快照 '+d.u;
 renderIx(d);renderDb(d);renderTh(d);renderSh(d);renderPl(d);renderFn(d);renderOv(d);renderMkt(d);
 }
-var busy=false,next=0,MS=300000;
+var busy=false,next=0,MS=180000;
 function tick(){
 var left=Math.max(0,next-Date.now());
 var m=Math.floor(left/60000),s=Math.floor(left%60000/1000);
 $('next').textContent=('0'+m).slice(-2)+':'+('0'+s).slice(-2)+' 后自动刷新';
-if(left<=0&&!busy&&!polling)load(false);
+if(left<=0&&!busy&&!polling){next=Date.now()+MS;load(false);}
 }
 var curU='',polling=0;
 function note(t){$('msg').textContent=t;$('msg').hidden=false;}
@@ -160,9 +159,9 @@ var n=0,old=curU;clearInterval(polling);
 polling=setInterval(function(){
 n++;
 fetch('market_latest.json?ts='+Date.now(),{cache:'no-store'}).then(function(r){return r.json()}).then(function(j){
-if(j&&j.u!==old){renderAll(j);note('已抓取到最新数据 '+j.u);clearInterval(polling);}
+if(j&&j.u!==old){renderAll(j);next=Date.now()+MS;note('已抓取到最新数据 '+j.u);clearInterval(polling);polling=0;}
 }).catch(function(){});
-if(n>=12)clearInterval(polling);
+if(n>=12){clearInterval(polling);polling=0;}
 },10000);
 }
 function dispatch(){
@@ -176,6 +175,16 @@ else if(r.status===401){note('令牌无效或已过期，请重新设置');$('cf
 else note('触发失败 HTTP '+r.status+'，已保留上次数据');
 }).catch(function(e){note('触发失败：'+e.message);});
 }
+var lastAuto=0;
+function maybeAutoFetch(d){
+if(sessionOf(d)!=='盘中'||!pat())return;
+var hm=d.u.slice(6),m=+hm.slice(0,2)*60+(+hm.slice(3,5));
+var t=new Date(),cur=t.getHours()*60+t.getMinutes();
+if(cur-m<6)return;
+if(Date.now()-lastAuto<180000)return;
+lastAuto=Date.now();
+dispatch();
+}
 function load(manual){
 if(busy)return;
 clearInterval(polling);polling=0;
@@ -188,12 +197,13 @@ if(!r.ok)throw new Error('HTTP '+r.status);
 return r.json();
 }).then(function(j){
 if(!j||!Array.isArray(j.ix)||!Array.isArray(j.th))throw new Error('数据格式异常');
-renderAll(j);
 $('msg').hidden=true;
+if(j.u!==curU){renderAll(j);next=Date.now()+MS;}
+maybeAutoFetch(j);
 }).catch(function(e){
 if(manual){$('msg').textContent='刷新失败：'+e.message+'，已保留上次数据';$('msg').hidden=false;}
 }).then(function(){
-busy=false;b.disabled=false;b.textContent='刷新';next=Date.now()+MS;
+busy=false;b.disabled=false;b.textContent='刷新';
 });
 }
 $('rb').addEventListener('click',function(){load(true);dispatch();});
@@ -201,6 +211,7 @@ $('cfg').addEventListener('click',function(){var on=$('cf').classList.toggle('on
 $('ts').addEventListener('click',function(){var v=$('tk').value.trim();if(!v){note('请输入令牌');return;}try{localStorage.setItem('mk_pat',v)}catch(e){note('浏览器不允许保存');return;}$('tk').value='';$('cf').classList.remove('on');note('已保存到本机，点「刷新」即可重新抓取');});
 $('tc').addEventListener('click',function(){try{localStorage.removeItem('mk_pat')}catch(e){}$('tk').value='';note('已清除本机令牌');});
 load(false);
-setInterval(tick,1000);</script>
+setInterval(tick,1000);
+setInterval(function(){if(!busy&&!polling)load(false);},60000);</script>
 </body>
 </html>

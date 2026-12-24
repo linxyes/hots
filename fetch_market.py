@@ -1218,7 +1218,7 @@ def main(out_path="market_latest.json"):
 
     data = {
         "updated": NOW(), "trade_date": trade_date or "",
-        "refresh_minutes": 5,
+        "refresh_minutes": 3,
         "indices": idx_cards,
         "double": {"total": len(union_list), "inter": len(overlap),
                    "list": union_list, "overlap": overlap,
