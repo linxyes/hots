@@ -153,20 +153,29 @@ function renderMkt(d){
 $('hb').innerHTML=mktRows(d.hk);
 $('ub').innerHTML=mktRows(d.us);
 }
+function refreshMs(){
+var t=new Date(),p=function(n){return ('0'+n).slice(-2)};
+var hm=t.getHours()*60+t.getMinutes();
+var trade=!!(curD&&curD.td===p(t.getMonth()+1)+'-'+p(t.getDate())&&hm>=480&&hm<=955);
+return trade?330000:900000;
+}
 function renderAll(d){
 curU=d.u;
-MS=(d.iv||3)*60000;
+curD=d;
+MS=refreshMs();
+next=Date.now()+MS;
 $('upd').textContent='快照 '+d.u;
 renderIx(d);renderDb(d);renderHn(d);renderTh(d);renderSh(d);renderPl(d);renderFn(d);renderOv(d);renderMkt(d);
 }
-var busy=false,next=0,MS=180000;
+var busy=false,next=0,MS=900000;
 function tick(){
+MS=refreshMs();
 var left=Math.max(0,next-Date.now());
 var m=Math.floor(left/60000),s=Math.floor(left%60000/1000);
 $('next').textContent=('0'+m).slice(-2)+':'+('0'+s).slice(-2)+' 后自动刷新';
 if(left<=0&&!busy&&!polling){next=Date.now()+MS;load(false);}
 }
-var curU='',polling=0;
+var curU='',curD=null,polling=0;
 function note(t){$('msg').textContent=t;$('msg').hidden=false;}
 function pat(){try{return localStorage.getItem('mk_pat')||''}catch(e){return ''}}
 function poll(){
@@ -214,7 +223,8 @@ return r.json();
 }).then(function(j){
 if(!j||!Array.isArray(j.ix)||!Array.isArray(j.th))throw new Error('数据格式异常');
 $('msg').hidden=true;
-if(j.u!==curU){renderAll(j);next=Date.now()+MS;}
+if(j.u!==curU){renderAll(j);}
+next=Date.now()+MS;
 maybeAutoFetch(j);
 }).catch(function(e){
 if(manual){$('msg').textContent='刷新失败：'+e.message+'，已保留上次数据';$('msg').hidden=false;}
@@ -227,7 +237,6 @@ $('cfg').addEventListener('click',function(){var on=$('cf').classList.toggle('on
 $('ts').addEventListener('click',function(){var v=$('tk').value.trim();if(!v){note('请输入令牌');return;}try{localStorage.setItem('mk_pat',v)}catch(e){note('浏览器不允许保存');return;}$('tk').value='';$('cf').classList.remove('on');note('已保存到本机，点「刷新」即可重新抓取');});
 $('tc').addEventListener('click',function(){try{localStorage.removeItem('mk_pat')}catch(e){}$('tk').value='';note('已清除本机令牌');});
 load(false);
-setInterval(tick,1000);
-setInterval(function(){if(!busy&&!polling)load(false);},60000);</script>
+setInterval(tick,1000);</script>
 </body>
 </html>
