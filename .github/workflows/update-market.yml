@@ -9,7 +9,7 @@ on:
 permissions:
   contents: write
 
-# 单次运行只抓一次，不互相取消，避免 cron 在长循环中误杀上一轮
+# 不取消进行中的运行：新 run 排队衔接，避免 GitHub schedule 抖动时把 5 分钟周期拦腰砍断
 concurrency:
   group: market-fetch
   cancel-in-progress: false
@@ -17,7 +17,7 @@ concurrency:
 jobs:
   fetch:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 55
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -29,14 +29,28 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          python3 fetch_market.py market_latest.json || { echo "抓取失败，保留旧快照"; exit 0; }
-          git add market_latest.json
-          if git diff --staged --quiet; then echo "快照无变化"; exit 0; fi
-          git commit -m "chore: 更新盘面雷达快照 $(TZ=Asia/Shanghai date +%Y%m%d%H%M) [skip ci]"
-          for i in 1 2 3; do
-            git fetch origin main
-            git rebase origin/main || { git rebase --abort; continue; }
-            git push origin HEAD:main && exit 0
-            sleep 2
+          fetch_once() {
+            if python3 fetch_market.py market_latest.json; then
+              git add market_latest.json
+              if ! git diff --staged --quiet; then
+                git commit -m "chore: 更新盘面雷达快照 $(TZ=Asia/Shanghai date +%Y%m%d%H%M) [skip ci]"
+                for i in 1 2 3; do
+                  git fetch origin main
+                  git rebase origin/main || { git rebase --abort; continue; }
+                  git push origin HEAD:main && return 0
+                  sleep 2
+                done
+                echo "推送冲突，保留旧快照"
+              fi
+            else
+              echo "抓取失败，保留旧快照"
+            fi
+          }
+          # 单次运行最多 10 轮（约 50 分钟），扛住 GitHub schedule 延迟；不无限空转
+          for i in $(seq 1 10); do
+            T0=$(date +%s)
+            fetch_once
+            [ "$i" -lt 10 ] || break
+            S=$(( 300 - ( $(date +%s) - T0 ) ))
+            [ "$S" -gt 0 ] && sleep "$S"
           done
-          echo "推送冲突，保留旧快照"
