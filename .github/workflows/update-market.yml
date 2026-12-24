@@ -2,6 +2,8 @@ name: 更新盘面雷达快照
 
 on:
   schedule:
+    # 全天每 15 分钟：非交易时段单次抓取；交易时段由长循环自持
+    - cron: '*/15 * * * *'
     # 交易时段：北京 周一~周五 08:00-15:55 每 5 分钟（UTC 00:00-07:55），仅作长循环启动/衔接兜底
     - cron: '*/5 0-7 * * 1-5'
   workflow_dispatch:
@@ -46,22 +48,20 @@ jobs:
               echo "抓取失败，保留旧快照"
             fi
           }
-          # 自持长循环：任何 run 都先抓一轮再自持到收盘，不依赖 GitHub cron 是否准时
+          # 交易日 08:00-15:55（北京）每 5分30秒一轮自持长循环；其他时间每 15 分钟单次抓取后退出
           # 手动触发通过 cancel-in-progress 抢占后立即接管，schedule 排队兜底衔接
-          END=$(( $(date +%s) + 19800 ))
-          CLOSE=$(date -u -d "today 07:10:00" +%s)
-          [ "$CLOSE" -lt "$END" ] && END="$CLOSE"
-          while [ "$(date +%s)" -lt "$END" ]; do
-            T0=$(date +%s)
+          HM0=$((10#$(TZ=Asia/Shanghai date +%H%M)))
+          DOW0=$(TZ=Asia/Shanghai date +%u)
+          if [ "$DOW0" -le 5 ] && [ "$HM0" -ge 800 ] && [ "$HM0" -le 1555 ]; then
+            END=$(( $(date +%s) + 19800 ))
+            CLOSE=$(date -u -d "today 07:56:00" +%s)
+            [ "$CLOSE" -lt "$END" ] && END="$CLOSE"
+            while [ "$(date +%s)" -lt "$END" ]; do
+              T0=$(date +%s)
+              fetch_once
+              S=$(( 330 - ( $(date +%s) - T0 ) ))
+              [ "$S" -gt 0 ] && sleep "$S"
+            done
+          else
             fetch_once
-            HM=$((10#$(TZ=Asia/Shanghai date +%H%M)))
-            DOW=$(TZ=Asia/Shanghai date +%u)
-            # 连续竞价时段 3 分钟；集合竞价/午休 5 分钟；非交易时段 15 分钟
-            GAP=900
-            if [ "$DOW" -le 5 ] && [ "$HM" -ge 915 ] && [ "$HM" -le 1505 ]; then
-              GAP=300
-              if { [ "$HM" -ge 930 ] && [ "$HM" -le 1130 ]; } || { [ "$HM" -ge 1300 ] && [ "$HM" -le 1500 ]; }; then GAP=180; fi
-            fi
-            S=$(( GAP - ( $(date +%s) - T0 ) ))
-            [ "$S" -gt 0 ] && sleep "$S"
-          done
+          fi
