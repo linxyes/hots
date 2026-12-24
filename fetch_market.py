@@ -297,6 +297,34 @@ def fetch_block_limit_stocks():
         return {}
 
 
+def fetch_continuous(days=6):
+    """同花顺连板天梯 continuous_limit_up：{code: {"height": int, "name": str}}，真实连续涨停高度
+    按最近一个有数据的交易日回退；失败静默降级为空。
+    """
+    base = "https://data.10jqka.com.cn/dataapi/limit_up/continuous_limit_up"
+    head = {"User-Agent": "Mozilla/5.0", "Referer": "https://data.10jqka.com.cn/"}
+    today = datetime.now(timezone(timedelta(hours=8))).date()
+    dates = [(today - timedelta(days=i)).strftime("%Y%m%d") for i in range(days)]
+    def one(ds):
+        try:
+            j = get("%s?date=%s" % (base, ds), headers=head, retries=1, timeout=10).json()
+            return j.get("data") or []
+        except Exception:
+            return []
+    with ThreadPoolExecutor(6) as ex:
+        for rows in ex.map(one, dates):
+            if rows:
+                out = {}
+                for g in rows:
+                    h = int(g.get("height") or 0)
+                    for x in (g.get("code_list") or []):
+                        c = x.get("code", "")
+                        if c and h >= 2:
+                            out[c] = {"height": h, "name": x.get("name") or ""}
+                return out
+    return {}
+
+
 def apply_limit_state(ths, pool):
     """涨停状态一律以同花顺当日涨停池为准；热度榜的 popularity_tag 是历史连板标签，不能当今日涨停"""
     for key in ("h1", "d1"):
@@ -438,7 +466,8 @@ def compact_market(d):
                        t["main_txt"], t["inflow_cnt"], t["conclusion"],
                        chip_rows(t.get("seats_view")), t.get("sample_n") or 0,
                        chip_rows(t.get("picks_view")), t.get("board_view"),
-                       t.get("breakdown") or "", t.get("logic") or ""])
+                       t.get("breakdown") or "", t.get("logic") or "",
+                       chip_rows(t.get("hot_view"))])
 
     def plate(lst):
         out = []
@@ -454,12 +483,15 @@ def compact_market(d):
     fm = d.get("fund_meta") or {}
     fund_meta = [fm.get("sample", 0), fm.get("inflow_n", 0), fm.get("ok_n", 0), fmt_amt(fm.get("main_sum"))]
 
-    # 全市场「N天N板」热门股：热榜 1h/24h 中所有带天数板位标签的票，保留原始标签
-    hot_seen = {}
-    for x in d.get("hot_board", []):
-        hot_seen[x["code"]] = [x["name"], r2(x["chg"]), x["pop"],
-                               1 if x.get("fd") == 1 else (0 if x.get("fd") == 0 else 2)]
-    hn = list(hot_seen.values())
+    # 顶部连板天梯：真实连续涨停（continuous_limit_up），[名称, 涨幅, 连板数, 资金方向]
+    hn = [[x["name"], r2(x["chg"]), x["boards"],
+           1 if x.get("fd") == 1 else (0 if x.get("fd") == 0 else 2)]
+          for x in d.get("ladder", [])]
+
+    # 未归入任何板块卡片的「N天M板」热门股：保留原始标签，不称连板
+    ho = [[x["name"], r2(x["chg"]), x["pop"],
+           1 if x.get("fd") == 1 else (0 if x.get("fd") == 0 else 2)]
+          for x in d.get("other_hot", [])]
 
     def clean_a(s):
         s = re.sub(r"^A股\s*", "", str(s or ""))
@@ -506,7 +538,7 @@ def compact_market(d):
     return {
         "u": d["updated"][5:16], "td": (d.get("trade_date") or "")[5:],
         "iv": d.get("refresh_minutes", 5),
-        "ix": ix, "db": db, "sh": shift, "th": themes, "hn": hn,
+        "ix": ix, "db": db, "sh": shift, "th": themes, "hn": hn, "ho": ho,
         "cp": plate(d["concepts"]), "in": plate(d["industries"]), "pn": d.get("plate_notes") or [],
         "fn": funds, "fm": fund_meta, "ov": ov, "ow": warn,
         "hk": mkt_rows(d["hk_top"]), "us": mkt_rows(d["us_top"]),
@@ -527,6 +559,7 @@ def main(out_path="market_latest.json"):
     h1, d1 = ths["h1"], ths["d1"]
     reason_map, limit_pool, limit_rows = fetch_limit_reasons()
     block_limit_stocks = fetch_block_limit_stocks()
+    continuous = fetch_continuous()
     for x in h1 + d1:
         x["reasons"] = reason_map.get(x["code"], [])
     apply_limit_state(ths, limit_pool)
@@ -542,6 +575,10 @@ def main(out_path="market_latest.json"):
         if x["code"] not in h1_by: pool_codes.append(x["code"])
     for x in d1[:30]:
         if x["code"] not in h1_by and x["code"] not in pool_codes: pool_codes.append(x["code"])
+    # 连板天梯全部个股纳入行情与资金池，保证连板股都有涨幅和主力入/出标签
+    for c in continuous:
+        if c not in h1_by and c not in pool_codes:
+            pool_codes.append(c)
     pool_codes = list(dict.fromkeys(pool_codes))
 
     # 海外龙头池
@@ -1219,7 +1256,21 @@ def main(out_path="market_latest.json"):
 
     idx_cards = list(indices)
 
-    # 全市场「N天N板」热门股：1h+24h 热榜中所有带天数板位标签的票，保留原始标签
+    # ---------- 连板天梯（真实连续涨停）+ 热榜「N天M板」热门股按概念归卡 ----------
+    # 连板天梯：只认 continuous_limit_up 的真实连续涨停高度，按板高降序、同高按热榜人气升序
+    hot_rank = {x["code"]: x["rank"] for x in h1}
+    hot_rank.update({x["code"]: x["rank"] + 100 for x in d1 if x["code"] not in hot_rank})
+    ladder = []
+    for code, lb in continuous.items():
+        fr = funds_raw.get(code)
+        fd = 1 if (fr and fr["main"] > 0) else (0 if fr else 2)
+        info = stock_info(code)
+        ladder.append({"code": code, "name": lb["name"] or info["name"],
+                       "chg": round(info["chg"], 2), "boards": lb["height"],
+                       "rank": hot_rank.get(code, 999), "fd": fd})
+    ladder.sort(key=lambda z: (-z["boards"], z["rank"], -z["chg"]))
+
+    # 热榜 1h+24h 中所有带天数板位标签的票（区间累计，不称连板），保留原始标签
     hot_map = {}
     for x in h1 + d1:
         pop = (x.get("pop") or "").strip()
@@ -1242,6 +1293,43 @@ def main(out_path="market_latest.json"):
                              "pop": pop, "days": days, "boards": boards, "fd": fd}
     hot_board = sorted(hot_map.values(), key=lambda z: (-z["boards"], -z["days"], -z["chg"]))
 
+    # 按概念归到下方 6 张板块卡片；已在卡片展示的不重复，归不到板块的进「其他热门股」栏
+    shown_keys = {t["key"] for t in themes}
+    by_key = {t["key"]: t for t in themes}
+    all_card_names = set()
+    for t in themes:
+        all_card_names |= ({r["name"] for r in t["seats_view"]} |
+                           {r["name"] for r in t["picks_view"]} |
+                           {r["name"] for r in t["reps"]})
+        t["hot_view"] = []
+    def attr_key(code):
+        if code in owner and owner[code] in shown_keys:
+            return owner[code]
+        x = h1_by.get(code) or d1_by.get(code) or {}
+        ct, rt = set(x.get("concepts") or []), set(x.get("reasons") or reason_map.get(code, []))
+        best, best_sc = None, 0
+        for key, kws, tags in group_defs:
+            if key not in shown_keys:
+                continue
+            sc = 3 * len(ct & tags) + 2 * len(rt & tags) + 2 * sum(1 for t in ct & rt if t in concept_board)
+            if sc > best_sc:
+                best_sc, best = sc, key
+        return best
+    ladder_codes = {z["code"] for z in ladder}
+    other_hot = []
+    for x in hot_board:
+        # 已在连板天梯展示的真连板票不再重复归入「N天M板」区间标签区
+        if x["code"] in ladder_codes or x["name"] in all_card_names:
+            continue
+        key = attr_key(x["code"])
+        hitem = {"name": x["name"], "chg": x["chg"], "label": x["pop"],
+                 "main": 1 if x["fd"] == 1 else (0 if x["fd"] == 0 else None)}
+        if key:
+            by_key[key]["hot_view"].append(hitem)
+            all_card_names.add(x["name"])
+        else:
+            other_hot.append(x)
+
     # 去掉内部字段
     for t in themes:
         t.pop("_stocks", None)
@@ -1255,7 +1343,7 @@ def main(out_path="market_latest.json"):
                    "ths_n": len(ths_rank), "em_n": len(em_rank)},
         "shift": shift,
         "themes": themes,
-        "hot_board": hot_board,
+        "ladder": ladder, "hot_board": hot_board, "other_hot": other_hot,
         "concepts": concepts, "industries": industries, "plate_notes": plate_notes,
         "funds": fund_view, "fund_meta": fund_meta,
         "overseas": overseas, "overseas_warn": warn,
