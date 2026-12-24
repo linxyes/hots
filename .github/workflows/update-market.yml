@@ -9,10 +9,10 @@ on:
 permissions:
   contents: write
 
-# 手动触发与自动循环分组：手动点不再排在长循环后面被取消
+# 统一并发组保证全天只有一个自持长循环；手动触发可抢占并立即接管，不用排在长循环后面被取消
 concurrency:
-  group: market-fetch-${{ github.event_name }}
-  cancel-in-progress: false
+  group: market-fetch
+  cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' }}
 
 jobs:
   fetch:
@@ -26,8 +26,6 @@ jobs:
       - name: 安装依赖
         run: pip install requests
       - name: 抓取并推送快照
-        env:
-          EVENT: ${{ github.event_name }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
@@ -48,12 +46,8 @@ jobs:
               echo "抓取失败，保留旧快照"
             fi
           }
-          # 手动触发：只抓一轮立即返回，不进入长循环
-          if [ "$EVENT" = "workflow_dispatch" ]; then
-            fetch_once
-            exit 0
-          fi
-          # 自动长循环：自持运行，不依赖 GitHub cron 是否准时；收盘（北京15:10=UTC07:10）后自然退出
+          # 自持长循环：任何 run 都先抓一轮再自持到收盘，不依赖 GitHub cron 是否准时
+          # 手动触发通过 cancel-in-progress 抢占后立即接管，schedule 排队兜底衔接
           END=$(( $(date +%s) + 19800 ))
           CLOSE=$(date -u -d "today 07:10:00" +%s)
           [ "$CLOSE" -lt "$END" ] && END="$CLOSE"
@@ -62,11 +56,11 @@ jobs:
             fetch_once
             HM=$((10#$(TZ=Asia/Shanghai date +%H%M)))
             DOW=$(TZ=Asia/Shanghai date +%u)
-            # 盘中（含午后）每 3 分钟抓一次；其余时段 15 分钟
-            if [ "$DOW" -le 5 ] && { [ "$HM" -ge 915 ] && [ "$HM" -le 1135 ] || [ "$HM" -ge 1255 ] && [ "$HM" -le 1505 ]; }; then
-              GAP=180
-            else
-              GAP=900
+            # 连续竞价时段 3 分钟；集合竞价/午休 5 分钟；非交易时段 15 分钟
+            GAP=900
+            if [ "$DOW" -le 5 ] && [ "$HM" -ge 915 ] && [ "$HM" -le 1505 ]; then
+              GAP=300
+              if { [ "$HM" -ge 930 ] && [ "$HM" -le 1130 ]; } || { [ "$HM" -ge 1300 ] && [ "$HM" -le 1500 ]; }; then GAP=180; fi
             fi
             S=$(( GAP - ( $(date +%s) - T0 ) ))
             [ "$S" -gt 0 ] && sleep "$S"
