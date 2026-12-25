@@ -559,7 +559,8 @@ def main(out_path="market_latest.json"):
     continuous = fetch_continuous()
     # 顶部连板天梯：ztfp 同款开盘啦涨停池 lbc>=2（含首封/炸板/涨停原因/成交额/主力净额/封单）
     _kpl_top, rmap = kpl_plate_rmap()
-    em_zt, _qdate = em_zt_rows()
+    zt_ds = (trade_date or "").replace("-", "") or None
+    em_zt, _qdate = em_zt_rows(zt_ds)
     zbc_map = {c: (r.get("zbc") or 0) for c, r in em_zt.items()}
     zt_pool = kpl_zt_pool(rmap, zbc_map)
     if not zt_pool and em_zt:
@@ -1533,15 +1534,32 @@ def kpl_zt_pool(rmap=None, zbc_map=None):
 
 
 def em_zt_rows(date=None):
-    """东财涨停池明细 {code: row} 与 qdate，用于补炸板次数及开盘啦不可用时的回退。"""
-    ds = date or ''
-    u = ('%s%s?ut=%s&dpt=wz.ztzt&Pageindex=0&pagesize=500&sort=fbt:asc&date=%s' %
-         (EM_ZT_URL, 'getTopicZTPool', EM_UT, ds))
-    try:
-        d = get(u, headers=EM_HDR, retries=2, timeout=10).json().get('data') or {}
-        return {str(x.get('c')): x for x in (d.get('pool') or []) if x.get('c')}, str(d.get('qdate') or ds)
-    except Exception:
-        return {}, ds
+    """东财涨停池明细 {code: row} 与 qdate，用于补炸板次数(zbc)及开盘啦不可用时的回退。
+    盘前/非交易时段当天无数据时自动回溯最近有数据的交易日，避免炸板次数全为 0。"""
+    def _one(ds):
+        u = ('%s%s?ut=%s&dpt=wz.ztzt&Pageindex=0&pagesize=500&sort=fbt:asc&date=%s' %
+             (EM_ZT_URL, 'getTopicZTPool', EM_UT, ds))
+        try:
+            d = get(u, headers=EM_HDR, retries=2, timeout=10).json().get('data') or {}
+            pool = d.get('pool') or []
+            return ({str(x.get('c')): x for x in pool if x.get('c')},
+                    str(d.get('qdate') or ds)) if pool else ({}, '')
+        except Exception:
+            return {}, ''
+
+    if date:
+        rows, qd = _one(date)
+        if rows:
+            return rows, qd
+    today = datetime.now(timezone(timedelta(hours=8))).date()
+    for back in range(0, 16):
+        ds = (today - timedelta(days=back)).strftime('%Y%m%d')
+        if back > 0 and datetime.strptime(ds, '%Y%m%d').weekday() >= 5:
+            continue
+        rows, qd = _one(ds)
+        if rows:
+            return rows, qd
+    return {}, ''
 
 
 def em_pool(ep, sort, date):
