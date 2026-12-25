@@ -465,10 +465,10 @@ def compact_market(d):
     for t in d["themes"]:
         themes.append([t["name"], t["rating"], t["seats"], t["limits"], t["max_board"],
                        t["main_txt"], t["inflow_cnt"], t["conclusion"],
-                       chip_rows(t.get("seats_view")), t.get("sample_n") or 0,
-                       chip_rows(t.get("picks_view")), t.get("board_view"),
+                       chip_rows(t.get("top_view")), t.get("sample_n") or 0,
+                       chip_rows(t.get("mid_view")), t.get("board_view"),
                        t.get("breakdown") or "", t.get("logic") or "",
-                       chip_rows(t.get("hot_view"))])
+                       chip_rows(t.get("chg_rank")), chip_rows(t.get("fund_rank"))])
 
     def plate(lst):
         out = []
@@ -484,15 +484,11 @@ def compact_market(d):
     fm = d.get("fund_meta") or {}
     fund_meta = [fm.get("sample", 0), fm.get("inflow_n", 0), fm.get("ok_n", 0), fmt_amt(fm.get("main_sum"))]
 
-    # 顶部连板天梯：真实连续涨停（continuous_limit_up），[名称, 涨幅, 连板数, 资金方向]
-    hn = [[x["name"], r2(x["chg"]), x["boards"],
-           1 if x.get("fd") == 1 else (0 if x.get("fd") == 0 else 2)]
-          for x in d.get("ladder", [])]
-
-    # 未归入任何板块卡片的「N天M板」热门股：保留原始标签，不称连板
-    ho = [[x["name"], r2(x["chg"]), x["pop"],
-           1 if x.get("fd") == 1 else (0 if x.get("fd") == 0 else 2)]
-          for x in d.get("other_hot", [])]
+    # 顶部连板天梯：ztfp 同款开盘啦涨停池 lbc>=2 表格行
+    # [名称, 代码, 连板数, 首封(HHMMSS), 炸板次数, 涨停原因(含同原因计数), 成交额, 主力净额, 封单]
+    hn = [[x["name"], x["code"], x["lbc"], x["fbt"], x.get("zbc") or 0,
+           x.get("reason_txt") or "", x.get("amount"), x.get("zljlr"), x.get("fund")]
+          for x in d.get("ladder_rows", [])]
 
     def clean_a(s):
         s = re.sub(r"^A股\s*", "", str(s or ""))
@@ -539,7 +535,7 @@ def compact_market(d):
     return {
         "u": d["updated"][5:16], "td": (d.get("trade_date") or "")[5:],
         "iv": d.get("refresh_minutes", 5),
-        "ix": ix, "db": db, "sh": shift, "th": themes, "hn": hn, "ho": ho,
+        "ix": ix, "db": db, "sh": shift, "th": themes, "hn": hn,
         "cp": plate(d["concepts"]), "in": plate(d["industries"]), "pn": d.get("plate_notes") or [],
         "fn": funds, "fm": fund_meta, "ov": ov, "ow": warn,
         "hk": mkt_rows(d["hk_top"]), "us": mkt_rows(d["us_top"]),
@@ -561,6 +557,32 @@ def main(out_path="market_latest.json"):
     reason_map, limit_pool, limit_rows = fetch_limit_reasons()
     block_limit_stocks = fetch_block_limit_stocks()
     continuous = fetch_continuous()
+    # 顶部连板天梯：ztfp 同款开盘啦涨停池 lbc>=2（含首封/炸板/涨停原因/成交额/主力净额/封单）
+    _kpl_top, rmap = kpl_plate_rmap()
+    em_zt, _qdate = em_zt_rows()
+    zbc_map = {c: (r.get("zbc") or 0) for c, r in em_zt.items()}
+    zt_pool = kpl_zt_pool(rmap, zbc_map)
+    if not zt_pool and em_zt:
+        zt_pool = [{"c": c, "n": r.get("n") or "", "lbc": r.get("lbc") or 1,
+                    "fbt": r.get("fbt"), "zbc": r.get("zbc") or 0,
+                    "hybk": r.get("hybk") or "", "amount": r.get("amount"),
+                    "zljlr": None, "fund": r.get("fund")} for c, r in em_zt.items()]
+    _rc = {}
+    for x in zt_pool or []:
+        hb = x.get("hybk") or ""
+        if hb:
+            _rc[hb] = _rc.get(hb, 0) + 1
+    ladder_rows = []
+    for x in sorted([z for z in (zt_pool or []) if (z.get("lbc") or 0) >= 2],
+                    key=lambda z: (-(z.get("lbc") or 0), z.get("fbt") or 0)):
+        hb = x.get("hybk") or ""
+        # 与 ztfp 同款：涨停原因后附同原因全池只数
+        reason_txt = ("%s(%d)" % (hb, _rc[hb])) if hb and _rc.get(hb, 0) > 1 else hb
+        ladder_rows.append({"code": x["c"], "name": x["n"], "lbc": x["lbc"],
+                            "fbt": x.get("fbt"), "zbc": x.get("zbc") or 0,
+                            "reason_txt": reason_txt, "amount": x.get("amount"),
+                            "zljlr": x.get("zljlr"), "fund": x.get("fund")})
+    print("kpl ladder %d rows, zt pool %d" % (len(ladder_rows), len(zt_pool or [])), flush=True)
     for x in h1 + d1:
         x["reasons"] = reason_map.get(x["code"], [])
     apply_limit_state(ths, limit_pool)
@@ -1274,52 +1296,10 @@ def main(out_path="market_latest.json"):
 
     idx_cards = list(indices)
 
-    # ---------- 连板天梯（真实连续涨停）+ 热榜「N天M板」热门股按概念归卡 ----------
-    # 连板天梯：只认 continuous_limit_up 的真实连续涨停高度，按板高降序、同高按热榜人气升序
-    hot_rank = {x["code"]: x["rank"] for x in h1}
-    hot_rank.update({x["code"]: x["rank"] + 100 for x in d1 if x["code"] not in hot_rank})
-    ladder = []
-    for code, lb in continuous.items():
-        fr = funds_raw.get(code)
-        fd = 1 if (fr and fr["main"] > 0) else (0 if fr else 2)
-        info = stock_info(code)
-        ladder.append({"code": code, "name": lb["name"] or info["name"],
-                       "chg": round(info["chg"], 2), "boards": lb["height"],
-                       "rank": hot_rank.get(code, 999), "fd": fd})
-    ladder.sort(key=lambda z: (-z["boards"], z["rank"], -z["chg"]))
-
-    # 热榜 1h+24h 中所有带天数板位标签的票（区间累计，不称连板），保留原始标签
-    hot_map = {}
-    for x in h1 + d1:
-        pop = (x.get("pop") or "").strip()
-        m = re.search(r"(\d+)天(\d+)板", pop)
-        if not m:
-            m2 = re.search(r"(\d+)连板", pop)
-            if not m2:
-                continue
-            days, boards = int(m2.group(1)), int(m2.group(1))
-        else:
-            days, boards = int(m.group(1)), int(m.group(2))
-        if boards < 2:
-            continue
-        code = x["code"]
-        cur = hot_map.get(code)
-        if not cur or boards > cur["boards"] or (boards == cur["boards"] and days > cur["days"]):
-            fr = funds_raw.get(code)
-            fd = 1 if (fr and fr["main"] > 0) else (0 if fr else 2)
-            hot_map[code] = {"code": code, "name": x["name"], "chg": x["chg"],
-                             "pop": pop, "days": days, "boards": boards, "fd": fd}
-    hot_board = sorted(hot_map.values(), key=lambda z: (-z["boards"], -z["days"], -z["chg"]))
-
-    # 按概念归到下方 6 张板块卡片；已在卡片展示的不重复，归不到板块的进「其他热门股」栏
+    # ---------- 连板天梯（ztfp 开盘啦口径）+ 主线卡片三段分组 ----------
+    # 连板天梯票（lbc>=2）按题材归到对应卡片，卡片第一段高亮
     shown_keys = {t["key"] for t in themes}
     by_key = {t["key"]: t for t in themes}
-    all_card_names = set()
-    for t in themes:
-        all_card_names |= ({r["name"] for r in t["seats_view"]} |
-                           {r["name"] for r in t["picks_view"]} |
-                           {r["name"] for r in t["reps"]})
-        t["hot_view"] = []
     def attr_key(code):
         if code in owner and owner[code] in shown_keys:
             return owner[code]
@@ -1334,24 +1314,88 @@ def main(out_path="market_latest.json"):
             if sc > best_sc:
                 best_sc, best = sc, key
         return best
-    ladder_codes = {z["code"] for z in ladder}
-    other_hot = []
-    for x in hot_board:
-        # 已在连板天梯展示的真连板票不再重复归入「N天M板」区间标签区
-        if x["code"] in ladder_codes or x["name"] in all_card_names:
-            continue
-        key = attr_key(x["code"])
-        hitem = {"name": x["name"], "chg": x["chg"], "label": x["pop"],
-                 "main": 1 if x["fd"] == 1 else (0 if x["fd"] == 0 else None)}
+    ladder_codes = {z["code"] for z in ladder_rows}
+    ladder_by_key = {}
+    for z in ladder_rows:
+        key = attr_key(z["code"])
         if key:
-            by_key[key]["hot_view"].append(hitem)
-            all_card_names.add(x["name"])
-        else:
-            other_hot.append(x)
+            ladder_by_key.setdefault(key, []).append(z)
 
-    # 去掉内部字段
+    # 组装每张卡片的候选全集（按 code 去重），再分三段：
+    # ① 横线上方：连板天梯票 + 代表票 + 双榜 top30 内
+    # ② 第一条横线下方：全市场涨停池里的 + top100 内带 N天M板 标签的区间票
+    # ③ 第二条横线下方：其余票的涨幅排名 top6 与主力净流入 top6
     for t in themes:
-        t.pop("_stocks", None)
+        key = t["key"]
+        detail = {}
+        def put(code, name, chg, orig="", boards=0, is_limit=False, main=None):
+            if not code:
+                return
+            fr = funds_raw.get(code)
+            if main is None:
+                main = fr["main"] if fr else None
+            fd = 1 if (main is not None and main > 0) else (0 if main is not None else 2)
+            d0 = {"code": code, "name": name or "", "chg": round(float(chg or 0), 2),
+                  "orig": orig or "", "boards": boards or 0, "is_limit": is_limit,
+                  "main": main, "fd": fd, "in_top30": code in union_top30_codes}
+            cur = detail.get(code)
+            if not cur or (d0["orig"] and not cur["orig"]) or (d0["boards"] > cur["boards"]) \
+                    or (d0["is_limit"] and not cur["is_limit"]):
+                detail[code] = d0
+        # 样本票（1h 热榜命中该组）
+        for s in t.pop("_stocks", []):
+            put(s["code"], s["name"], s["chg"], orig_of(s["code"]),
+                s.get("boards") or 0, bool(s.get("is_limit")))
+        # 代表票
+        rep_codes = set()
+        for r in t["reps"]:
+            rep_codes.add(r["code"])
+            put(r["code"], r["name"], r["chg"], orig_of(r["code"]))
+        # 全市场涨停池并入票
+        for r in ext_by_key.get(key, []):
+            put(r["code"], r.get("name") or "", r.get("chg") or 0,
+                orig_of(r["code"]), r.get("boards") or 1, True)
+        # 连板天梯票：大红 N板 标签
+        for z in ladder_by_key.get(key, []):
+            put(z["code"], z["name"], stock_info(z["code"])["chg"],
+                "%d连板" % z["lbc"], z["lbc"], True)
+        def chip(d0):
+            return {"name": d0["name"], "chg": d0["chg"], "label": d0["orig"],
+                    "main": 1 if d0["fd"] == 1 else (0 if d0["fd"] == 0 else None),
+                    "orig": d0["orig"]}
+        shown = set()
+        top_view = []
+        def add_top(rows):
+            for d0 in rows:
+                if d0["code"] in shown:
+                    continue
+                shown.add(d0["code"])
+                top_view.append(chip(d0))
+        add_top(sorted([d0 for c, d0 in detail.items() if c in ladder_codes],
+                       key=lambda z: (-z["boards"], -z["chg"])))
+        add_top(sorted([detail[c] for c in rep_codes if c in detail], key=lambda z: -z["chg"]))
+        add_top(sorted([d0 for d0 in detail.values() if d0["in_top30"]],
+                       key=lambda z: (-z["boards"], -z["chg"])))
+        # 段2：涨停池里的 + top100 内带 N天M板 标签的区间票
+        mid = [d0 for d0 in detail.values() if d0["code"] not in shown
+               and (d0["is_limit"] or d0["orig"])]
+        mid.sort(key=lambda z: (-z["boards"], -z["chg"]))
+        for d0 in mid:
+            shown.add(d0["code"])
+        mid_view = [chip(d0) for d0 in mid]
+        # 段3：其余票的涨幅排名与资金流入排名各取 top6（两榜互斥、不重复）
+        rest = [d0 for d0 in detail.values() if d0["code"] not in shown]
+        chg_pick = sorted([z for z in rest if z["chg"] > 0], key=lambda z: -z["chg"])[:6]
+        chg_codes = {z["code"] for z in chg_pick}
+        fund_pick = sorted([z for z in rest if z["code"] not in chg_codes
+                            and z["main"] is not None and z["main"] > 0],
+                           key=lambda z: -z["main"])[:6]
+        chg_rank = [chip(d0) for d0 in chg_pick]
+        fund_rank = [chip(d0) for d0 in fund_pick]
+        t["top_view"] = top_view
+        t["mid_view"] = mid_view
+        t["chg_rank"] = chg_rank
+        t["fund_rank"] = fund_rank
 
     data = {
         "updated": NOW(), "trade_date": trade_date or "",
@@ -1362,7 +1406,7 @@ def main(out_path="market_latest.json"):
                    "ths_n": len(ths_rank), "em_n": len(em_rank)},
         "shift": shift,
         "themes": themes,
-        "ladder": ladder, "hot_board": hot_board, "other_hot": other_hot,
+        "ladder_rows": ladder_rows,
         "concepts": concepts, "industries": industries, "plate_notes": plate_notes,
         "funds": fund_view, "fund_meta": fund_meta,
         "overseas": overseas, "overseas_warn": warn,
@@ -1397,9 +1441,10 @@ EM_HDR = {'User-Agent': UA, 'Referer': 'https://quote.eastmoney.com/'}
 ARCHIVE_MAX = 30
 
 
-def kpl_plate(date=None):
-    """开盘啦涨停复盘板块 Top（当日实时 / 指定历史交易日），返回 [[板块名, 只数], ...] 前 8。
-    用于「主线持续天数」与「一句话复盘」的同口径统计。失败返回 []。"""
+def kpl_plate_rmap(date=None):
+    """开盘啦涨停复盘（当日实时 / 指定历史交易日），返回 (板块Top, 个股原因映射)。
+    个股行 [0]代码 [4]涨幅 [6]涨停时间epoch [8]封单额 [9]连板标签 [10]连板数
+    [11]涨停原因短标签 [12]题材标签 [16]归因板块 [17]详细原因。失败返回 ([], {})。"""
     body = {'PhoneOSNew': 1, 'apiv': 'w47', 'VerSion': '6.2.20.2', 'st': 100, 'Index': 0}
     if date:
         d = '%s-%s-%s' % (date[:4], date[4:6], date[6:8])
@@ -1411,15 +1456,92 @@ def kpl_plate(date=None):
     try:
         j = post(KPL_URLS[host], headers=KPL_HDR, data=body, retries=2, timeout=8).json()
         if str(j.get('errcode')) != '0':
-            return []
-        top = []
+            return [], {}
+        top, rmap = [], {}
         for p in (j.get('list') or []):
             name, stocks = p.get('ZSName') or '', p.get('StockList') or []
-            if stocks and name not in ('其他', 'ST板块'):
-                top.append([name, len(stocks)])
-        return sorted(top, key=lambda kv: -kv[1])[:8]
+            if not stocks or name in ('其他', 'ST板块'):
+                continue
+            top.append([name, len(stocks)])
+            for r in stocks:
+                if isinstance(r, list) and len(r) > 11 and re.match(r'^\d{6}$', str(r[0])):
+                    rmap[str(r[0])] = {
+                        'reason': str(r[11] or ''), 'tags': str(r[12] or ''),
+                        'plate': str(r[16] or ''), 'detail': str(r[17] or ''),
+                        'lbc': r[10] if isinstance(r[10], (int, float)) else 1,
+                        'fbt': r[6] if isinstance(r[6], (int, float)) else None,
+                        'fund': r[8] if isinstance(r[8], (int, float)) else None,
+                        'zdp': r[4] if isinstance(r[4], (int, float)) else None,
+                    }
+        return sorted(top, key=lambda kv: -kv[1])[:8], rmap
     except Exception:
-        return []
+        return [], {}
+
+
+def kpl_plate(date=None):
+    """开盘啦涨停复盘板块 Top（当日实时 / 指定历史交易日），返回 [[板块名, 只数], ...] 前 8。
+    用于「主线持续天数」与「一句话复盘」的同口径统计。失败返回 []。"""
+    return kpl_plate_rmap(date)[0]
+
+
+def kpl_info_rows(j):
+    info = (j or {}).get('info') or []
+    if info and isinstance(info[0], list) and info[0] and isinstance(info[0][0], list):
+        return info[0]
+    return info
+
+
+def kpl_ep_to_hhmmss(ts):
+    if not isinstance(ts, (int, float)) or ts < 1e9:
+        return None
+    t = datetime.fromtimestamp(ts, timezone(timedelta(hours=8)))
+    return int(t.strftime('%H%M%S'))
+
+
+def kpl_zt_pool(rmap=None, zbc_map=None):
+    """开盘啦涨停个股明细（PidType 1..5，剔除 ST/脏行），与 ztfp 同款口径。
+    成交额来自明细第 11 位、主力净额来自第 8 位；炸板次数用东财涨停池同代码补齐。"""
+    rmap, zbc_map = rmap or {}, zbc_map or {}
+    out = []
+    for pid in range(1, 6):
+        body = {'PhoneOSNew': 1, 'apiv': 'w39', 'VerSion': '5.18.0.2', 'Order': 0,
+                'st': 2000, 'Index': 0, 'PidType': pid, 'Type': 4,
+                'c': 'HomeDingPan', 'a': 'DailyLimitPerformance'}
+        try:
+            j = post(KPL_URLS['whhq'], headers=KPL_HDR, data=body, retries=1, timeout=8).json()
+        except Exception:
+            continue
+        if str(j.get('errcode')) != '0':
+            continue
+        for r in kpl_info_rows(j):
+            if not isinstance(r, list) or len(r) < 9 or not re.match(r'^\d{6}$', str(r[0])):
+                continue
+            c = str(r[0])
+            m = rmap.get(c, {})
+            tags = m.get('reason') or r[12] or r[5] or ''
+            out.append({
+                'c': c, 'n': str(r[1] or ''), 'lbc': m.get('lbc') or pid,
+                'fbt': kpl_ep_to_hhmmss(r[4]), 'lbt': kpl_ep_to_hhmmss(r[4]),
+                'fund': m.get('fund') if m.get('fund') is not None else r[6],
+                'hybk': str(r[5] or ''), 'zbc': zbc_map.get(c, 0),
+                'zdp': m.get('zdp') if m.get('zdp') is not None else (r[-1] if len(r) > 20 else None),
+                'amount': r[11] if len(r) > 11 and isinstance(r[11], (int, float)) else None,
+                'zljlr': r[8] if len(r) > 8 and isinstance(r[8], (int, float)) else None,
+                'kpl_reason': tags,
+            })
+    return out if out else None
+
+
+def em_zt_rows(date=None):
+    """东财涨停池明细 {code: row} 与 qdate，用于补炸板次数及开盘啦不可用时的回退。"""
+    ds = date or ''
+    u = ('%s%s?ut=%s&dpt=wz.ztzt&Pageindex=0&pagesize=500&sort=fbt:asc&date=%s' %
+         (EM_ZT_URL, 'getTopicZTPool', EM_UT, ds))
+    try:
+        d = get(u, headers=EM_HDR, retries=2, timeout=10).json().get('data') or {}
+        return {str(x.get('c')): x for x in (d.get('pool') or []) if x.get('c')}, str(d.get('qdate') or ds)
+    except Exception:
+        return {}, ds
 
 
 def em_pool(ep, sort, date):
