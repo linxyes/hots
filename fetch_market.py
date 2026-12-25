@@ -4,7 +4,7 @@
 盘面雷达数据抓取：重要指数 / 同花顺热榜 / 东财人气榜 / 资金流 -> market_latest.json
 数据源：新浪行情与资金流、腾讯行情、同花顺热榜、东方财富人气榜
 """
-import requests, json, re, time, sys
+import requests, json, re, time, sys, os
 from datetime import datetime, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor
 
@@ -1372,8 +1372,215 @@ def main(out_path="market_latest.json"):
     data = compact_market(data)
     with open(out_path, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
+    arc_path = os.path.join(os.path.dirname(os.path.abspath(out_path)), "archive.json")
+    try:
+        sync_archive(data, arc_path)
+    except Exception as e:
+        print("archive skip: %s" % e, flush=True)
     print("saved", out_path, "%.1fs" % (time.time() - t0), "bytes", len(json.dumps(data, ensure_ascii=False)))
     return data
+
+
+# ---------------- 历史连续性与复盘闭环（开盘啦同口径 + 东财三池补齐） ----------------
+KPL_URLS = {
+    'hq': 'https://apphq.longhuvip.com/w1/api/index.php',
+    'whhq': 'https://apphwhq.longhuvip.com/w1/api/index.php',
+    'his': 'https://apphis.longhuvip.com/w1/api/index.php',
+}
+KPL_HDR = {
+    'User-Agent': 'lhb/5.13.0.9 (com.kaipanla.www; build:0; iOS 16.6.0) Alamofire/4.9.1',
+    'Content-Type': 'application/x-www-form-urlencoded',
+}
+EM_UT = '7eea3edcaed734bea9cbfc24409ed989'
+EM_ZT_URL = 'https://push2ex.eastmoney.com/'
+EM_HDR = {'User-Agent': UA, 'Referer': 'https://quote.eastmoney.com/'}
+ARCHIVE_MAX = 30
+
+
+def kpl_plate(date=None):
+    """开盘啦涨停复盘板块 Top（当日实时 / 指定历史交易日），返回 [[板块名, 只数], ...] 前 8。
+    用于「主线持续天数」与「一句话复盘」的同口径统计。失败返回 []。"""
+    body = {'PhoneOSNew': 1, 'apiv': 'w47', 'VerSion': '6.2.20.2', 'st': 100, 'Index': 0}
+    if date:
+        d = '%s-%s-%s' % (date[:4], date[4:6], date[6:8])
+        body.update({'c': 'HisLimitResumption', 'a': 'GetPlateInfo_w38', 'Date': d})
+        host = 'his'
+    else:
+        body.update({'c': 'DailyLimitResumption', 'a': 'GetPlateInfo_w38', 'apiv': 'w42', 'st': 1000})
+        host = 'whhq'
+    try:
+        j = post(KPL_URLS[host], headers=KPL_HDR, data=body, retries=2, timeout=8).json()
+        if str(j.get('errcode')) != '0':
+            return []
+        top = []
+        for p in (j.get('list') or []):
+            name, stocks = p.get('ZSName') or '', p.get('StockList') or []
+            if stocks and name not in ('其他', 'ST板块'):
+                top.append([name, len(stocks)])
+        return sorted(top, key=lambda kv: -kv[1])[:8]
+    except Exception:
+        return []
+
+
+def em_pool(ep, sort, date):
+    """东财历史涨停/跌停/炸板池，返回 (家数tc, 代码列表)。失败返回 (None, [])。"""
+    u = ('%s%s?ut=%s&dpt=wz.ztzt&Pageindex=0&pagesize=500&sort=%s&date=%s' %
+         (EM_ZT_URL, ep, EM_UT, sort, date))
+    try:
+        d = get(u, headers=EM_HDR, retries=2, timeout=10).json().get('data') or {}
+        rows = d.get('pool') or []
+        return int(d.get('tc') or len(rows)), [str(x.get('c')) for x in rows if x.get('c')]
+    except Exception:
+        return None, []
+
+
+def eod_pools(date):
+    """收盘定稿时一次取齐东财涨停/跌停/炸板三池：
+    返回 (zt_tc, zt_codes, dt_tc, dt_codes, zb_tc, zb_codes)。"""
+    zt_tc, zt_codes = em_pool('getTopicZTPool', 'fbt:asc', date)
+    dt_tc, dt_codes = em_pool('getTopicDTPool', 'fund:asc', date)
+    zb_tc, zb_codes = em_pool('getTopicZBPool', 'fbt:asc', date)
+    return zt_tc, zt_codes, dt_tc, dt_codes, zb_tc, zb_codes
+
+
+def tx_quotes(codes):
+    """腾讯批量行情：返回 {code: 涨跌幅%}，用于统计昨日涨停股今日表现"""
+    out = {}
+    codes = list(dict.fromkeys(codes))
+    for i in range(0, len(codes), 50):
+        batch = codes[i:i + 50]
+        q = ','.join(('sh' if c[0] == '6' else 'sz' if c[0] in '03' else 'bj') + c for c in batch)
+        try:
+            r = get('https://qt.gtimg.cn/q=' + q,
+                    headers={'User-Agent': UA}, retries=2, timeout=6)
+            r.encoding = 'gbk'
+            for line in r.text.split(';'):
+                if '"' not in line or '~' not in line:
+                    continue
+                f = line[line.index('"') + 1:line.rindex('"')].split('~')
+                if len(f) > 32 and re.match(r'v_[a-z]{2}(\d{6})="', line):
+                    m = re.match(r'v_[a-z]{2}(\d{6})="', line)
+                    try:
+                        out[m.group(1)] = float(f[32])
+                    except ValueError:
+                        pass
+        except Exception:
+            pass
+    return out
+
+
+def _mmdd(key):
+    return key[4:6] + '-' + key[6:8] if key and len(key) == 8 else ''
+
+
+def _archive_key(u, td):
+    """由 u(MM-DD HH:MM) 与 td(MM-DD) 拼出 YYYYMMDD 归档键；仅收盘定稿(同日>=15:00)有效。"""
+    m = re.match(r'^(\d\d)-(\d\d) (\d\d):(\d\d)$', u or '')
+    if not m or not td or len(td) != 5:
+        return None
+    if u[:5] != td:
+        return None
+    if int(m.group(3)) * 60 + int(m.group(4)) < 15 * 60:
+        return None
+    year = datetime.now(timezone(timedelta(hours=8))).year
+    # 跨年护栏：归档月日显著晚于当前月日说明属上一年度
+    cur_md = datetime.now(timezone(timedelta(hours=8))).strftime('%m-%d')
+    if u[:5] > cur_md and (int(u[:2]) - int(cur_md[:2])) > 6:
+        year -= 1
+    return '%04d%s' % (year, td.replace('-', ''))
+
+
+def _review_text(prev, entry):
+    """一句话复盘：昨日同口径主线今日延续/降温/退潮 + 今日主线与次主线"""
+    pk = prev.get('kpl') or []
+    ck = entry.get('kpl') or []
+    pname = pk[0][0] if pk else ''
+    ctop = ck[:3]
+    if not ctop:
+        return ''
+    tname, tnum = ctop[0][0], ctop[0][1]
+    sec = ('；「%s」（%d 只）居次' % (ctop[1][0], ctop[1][1])) if len(ctop) > 1 else ''
+    if not pname:
+        return '今日开盘啦主线「%s」（%d 只）%s。' % (tname, tnum, sec)
+    pnum = pk[0][1]
+    if pname == tname:
+        return '昨日主线「%s」（%d 只）今日延续（%d 只），仍为最强方向%s。' % (pname, pnum, tnum, sec)
+    if pname in [x[0] for x in ctop[1:]]:
+        return '昨日主线「%s」（%d 只）今日降温退居次席，主线切换至「%s」（%d 只）。' % (pname, pnum, tname, tnum)
+    return '昨日主线「%s」（%d 只）今日退潮，主线切换至「%s」（%d 只）%s。' % (pname, pnum, tname, tnum, sec)
+
+
+def sync_archive(data, archive_path):
+    """收盘(15:30 后)将当日定稿写入 archive.json（滚动 30 个交易日），盘中不写。
+    归档条目与实时快照同构，另附 kpl(开盘啦同口径主线) / zt_codes / 三池家数 /
+    prev_perf(昨日榜单今日表现) / review(一句话复盘)，供前端完整快照切换与复盘闭环。"""
+    key = _archive_key(data.get('u'), data.get('td'))
+    if not key:
+        return False
+    try:
+        arc = json.load(open(archive_path, encoding='utf-8'))
+        if not isinstance(arc, dict):
+            arc = {}
+    except Exception:
+        arc = {}
+    old = arc.get(key)
+    # 同日已收盘定稿则不覆盖（hots 全天 15 分钟抓取，收盘定稿应定格）
+    if isinstance(old, dict):
+        return False
+
+    kpl = kpl_plate()
+    zt_tc, zt_codes, dt_tc, dt_codes, zb_tc, zb_codes = eod_pools(key)
+    zt_codes = zt_codes or []
+
+    entry = dict(data)
+    entry['kpl'] = kpl
+    entry['kpl_src'] = 'kpl' if kpl else ''
+    entry['zt_codes'] = zt_codes
+    entry['zt_tc'] = zt_tc if zt_tc is not None else len(zt_codes)
+    entry['dt_tc'] = dt_tc
+    entry['zb_tc'] = zb_tc
+
+    days = sorted(k for k in arc if len(k) == 8 and k.isdigit())
+    prev_key = None
+    for d0 in days:
+        if d0 < key:
+            prev_key = d0
+        else:
+            break
+    if prev_key:
+        prev = arc[prev_key]
+        pcodes = prev.get('zt_codes') or []
+        if pcodes:
+            qmap = tx_quotes(pcodes)
+            chgs = [qmap[c] for c in pcodes if c in qmap]
+            zt_set, dt_set, zb_set = set(zt_codes), set(dt_codes), set(zb_codes)
+            adv = sum(1 for c in pcodes if c in zt_set)
+            fell = sum(1 for c in pcodes if c in dt_set)
+            broken = sum(1 for c in pcodes if c in zb_set)
+            avg = round(sum(chgs) / len(chgs), 2) if chgs else None
+            pk = prev.get('kpl') or []
+            entry['prev_perf'] = {
+                'date': prev_key, 'total': len(pcodes), 'adv': adv,
+                'adv_rate': round(adv / len(pcodes) * 100, 1) if pcodes else None,
+                'avg_chg': avg, 'dt': fell, 'zb': broken,
+                'prev_top': pk[0][0] if pk else '',
+            }
+        entry['review'] = _review_text(prev, entry)
+    else:
+        entry['review'] = ('今日开盘啦主线「%s」（%d 只）启动。' % (kpl[0][0], kpl[0][1])) if kpl else ''
+
+    arc[key] = entry
+    keep = sorted(arc)[-ARCHIVE_MAX:]
+    new_arc = {k: arc[k] for k in keep}
+    text = json.dumps(new_arc, ensure_ascii=False, separators=(',', ':'))
+    try:
+        if os.path.exists(archive_path) and open(archive_path, encoding='utf-8').read() == text:
+            return False
+    except Exception:
+        pass
+    with open(archive_path, 'w', encoding='utf-8') as f:
+        f.write(text)
+    return True
 
 
 if __name__ == "__main__":
