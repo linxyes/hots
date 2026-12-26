@@ -1176,6 +1176,25 @@ def main(out_path="market_latest.json"):
     print("em concept members: %d groups, %d stocks %s" % (
         len(em_members_by_key), sum(len(v) for v in em_members_by_key.values()),
         {k: (len(v), em_boards_by_key.get(k)) for k, v in em_members_by_key.items()}), flush=True)
+    _ccache = concept_cache_path(out_path)
+    if em_members_by_key:
+        save_concept_cache(_ccache, em_members_by_key)
+    # 兜底：push2 断线/部分板块拉不到时，按组用当日缓存的概念成分，腾讯补涨幅、新浪补主力净额
+    _cc = load_concept_cache(_ccache)
+    _miss = [k for k in [g[0] for g in top_groups] if k not in em_members_by_key and k in _cc]
+    if _miss:
+        _codes = list(dict.fromkeys(r['code'] for k in _miss for r in _cc[k]))
+        _cmap = tx_quotes(_codes)
+        _need = [c for c in _codes if (_cmap.get(c) is not None and _cmap.get(c) > 0)]
+        _fmap = fetch_funds(_need)
+        for k in _miss:
+            for r in _cc[k]:
+                r['chg'] = _cmap.get(r['code'])
+                fr = _fmap.get(r['code'])
+                r['main'] = fr['main'] if fr else None
+            em_members_by_key[k] = _cc[k]
+        print("concept cache fallback: %d groups %s, %d stocks, chg %d, fund %d" % (
+            len(_miss), _miss, len(_codes), len(_cmap), len(_fmap)), flush=True)
     print("themes all:", [(t["key"], t["name"], t["rating"], t["seats"], t["limits"], t["max_board"]) for t in themes_all[:9]])
 
     # ---------- 资金透视 ----------
@@ -1416,21 +1435,20 @@ def main(out_path="market_latest.json"):
             seen.add(code)
             lst.append((code, mk_chip(code, name, chg, orig, main)))
 
-        # ① 横线上：全市场连板天梯票（大红 N板） + hot100 相关概念票
+        # ① 横线上：全市场连板天梯票（大红 N板） + 该组 top100 全部相关概念票（不区分涨停/非涨停）
         top = []
         for z in sorted(ladder_by_key.get(key, []), key=lambda z: (-z["lbc"], z.get("fbt") or 0)):
             info = stock_info(z["code"])
             push(top, z["code"], info["name"], info["chg"], "%d连板" % z["lbc"], main_of(z["code"], True))
         hot = list(t.get("_stocks") or [])
         hot.sort(key=lambda s: (bool(s.get("is_limit")), s.get("boards") or 0, s["chg"]), reverse=True)
-        # top100 内该组全部非涨停相关概念票（涨停票统一在横线1下展示，保证样本16只全部可见）
         for s in hot:
-            if s.get("is_limit"):
-                continue
-            push(top, s["code"], s["name"], s["chg"], orig_of(s["code"]),
-                 main_of(s["code"], False))
+            is_lim = bool(s.get("is_limit"))
+            b = s.get("boards") or 0
+            orig = orig_of(s["code"]) or ("%d连板" % b if (is_lim and b >= 2) else "")
+            push(top, s["code"], s["name"], s["chg"], orig, main_of(s["code"], is_lim))
 
-        # ② 横线1下：全市场涨停池该概念的全部涨停票（排除上方已显示）
+        # ② 横线1下：全市场涨停池该概念的涨停票（排除横线上已显示的）
         mid = []
         zt_list = sorted(zt_by_key.get(key, []),
                          key=lambda z: (-(z.get("lbc") or 1), -stock_info(z["code"])["chg"]))
@@ -1440,27 +1458,35 @@ def main(out_path="market_latest.json"):
             orig = orig_of(z["code"]) or ("%d连板" % b if b >= 2 else "")
             push(mid, z["code"], info["name"], info["chg"], orig, main_of(z["code"], True))
 
-        # ③ 横线2下：全市场概念全成分股（非涨停）涨幅/主力净入各 top6；push2 不可用时静默降级
-        pool = []
+        # ③ 横线2下：全市场概念全成分股（非涨停）涨幅/主力净入各 top6；
+        #    push2 可用时用东财成分，断线时用当日缓存成分（已补行情/资金），再不行用补充票池
+        pool = []   # (code, chip, main 金额)
+
+        def push_pool(code, name, chg, main):
+            if code in seen:
+                return
+            seen.add(code)
+            pool.append((code, mk_chip(code, name, chg, "", main), main))
+
         if em_members_by_key.get(key):
             for r in em_members_by_key[key]:
                 if r["code"] in zt_all or (r["chg"] is not None and r["chg"] >= 9.9):
                     continue
-                push(pool, r["code"], r["name"], r["chg"], "", r["main"])
+                push_pool(r["code"], r["name"], r["chg"], r["main"])
         else:
-            for s in hot:
-                push(pool, s["code"], s["name"], s["chg"], "", main_of(s["code"]))
+            # 降级兜底：只用不在 top100、非涨停的补充票池（东财人气/24h 热榜/连板），
+            # 避免与横线上的 top100 重复导致整段为空
             for c in extra_by_key.get(key, []):
                 info = stock_info(c)
-                push(pool, c, info["name"], info["chg"], "", main_of(c))
+                push_pool(c, info["name"], info["chg"], main_of(c))
         chg_pick = sorted([x for x in pool if x[1]["chg"] > 0], key=lambda x: -x[1]["chg"])[:6]
         cc = {x[0] for x in chg_pick}
-        fund_pick = sorted([x for x in pool if x[0] not in cc and x[1]["main"] is not None
-                            and x[1]["main"] > 0], key=lambda x: -x[1]["main"])[:6]
+        fund_pick = sorted([x for x in pool if x[0] not in cc and x[2] is not None
+                            and x[2] > 0], key=lambda x: -x[2])[:6]
         t["top_view"] = [ch for _, ch in top]
         t["mid_view"] = [ch for _, ch in mid]
-        t["chg_rank"] = [ch for _, ch in chg_pick]
-        t["fund_rank"] = [ch for _, ch in fund_pick]
+        t["chg_rank"] = [x[1] for x in chg_pick]
+        t["fund_rank"] = [x[1] for x in fund_pick]
 
     data = {
         "updated": NOW(), "trade_date": trade_date or "",
@@ -1769,6 +1795,55 @@ def em_group_members(group_defs, max_boards=30):
     return out, bmap
 
 
+def concept_cache_path(out_path):
+    return os.path.join(os.path.dirname(os.path.abspath(out_path)), 'concept_cache.json')
+
+
+def save_concept_cache(path, members_by_key):
+    """把当日成功拉到的东财概念成分（仅代码/名称）落盘，供 push2 断线时兜底。"""
+    groups = {}
+    for k, rows in (members_by_key or {}).items():
+        if rows:
+            groups[k] = [[r['code'], r.get('name') or ''] for r in rows]
+    if not groups:
+        return False
+    day = datetime.now(timezone(timedelta(hours=8))).strftime('%Y%m%d')
+    try:
+        old = {}
+        try:
+            j = json.load(open(path, encoding='utf-8'))
+            if j.get('date') == day:
+                old = j.get('groups') or {}
+        except Exception:
+            old = {}
+        old.update(groups)
+        with open(path, 'w', encoding='utf-8') as f:
+            json.dump({'date': day, 'groups': old}, f, ensure_ascii=False, separators=(',', ':'))
+        return True
+    except Exception:
+        return False
+
+
+def load_concept_cache(path):
+    """读取当日缓存的概念成分，返回 {group_key: [{code, name, chg, main}]}；非当日/损坏返回 {}。"""
+    try:
+        j = json.load(open(path, encoding='utf-8'))
+    except Exception:
+        return {}
+    if j.get('date') != datetime.now(timezone(timedelta(hours=8))).strftime('%Y%m%d'):
+        return {}
+    out = {}
+    for k, rows in (j.get('groups') or {}).items():
+        lst = []
+        for r in rows or []:
+            if isinstance(r, (list, tuple)) and r:
+                lst.append({'code': str(r[0]), 'name': r[1] if len(r) > 1 else '',
+                            'chg': None, 'main': None})
+        if lst:
+            out[k] = lst
+    return out
+
+
 def tx_quotes(codes):
     """腾讯批量行情：返回 {code: 涨跌幅%}，用于统计昨日涨停股今日表现"""
     out = {}
@@ -1781,6 +1856,7 @@ def tx_quotes(codes):
                     headers={'User-Agent': UA}, retries=2, timeout=6)
             r.encoding = 'gbk'
             for line in r.text.split(';'):
+                line = line.strip()
                 if '"' not in line or '~' not in line:
                     continue
                 f = line[line.index('"') + 1:line.rindex('"')].split('~')
