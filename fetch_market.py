@@ -1418,9 +1418,9 @@ def main(out_path="market_latest.json"):
             push(top, z["code"], info["name"], info["chg"], "%d连板" % z["lbc"], main_of(z["code"], True))
         hot = list(t.get("_stocks") or [])
         hot.sort(key=lambda s: (bool(s.get("is_limit")), s.get("boards") or 0, s["chg"]), reverse=True)
-        # top100 中「双榜前30 / 带N天M板标签」的非涨停相关概念票（涨停票统一在横线1下展示）
+        # top100 内该组全部非涨停相关概念票（涨停票统一在横线1下展示，保证样本16只全部可见）
         for s in hot:
-            if s.get("is_limit") or not (s["code"] in union_top30_codes or orig_of(s["code"])):
+            if s.get("is_limit"):
                 continue
             push(top, s["code"], s["name"], s["chg"], orig_of(s["code"]),
                  main_of(s["code"], False))

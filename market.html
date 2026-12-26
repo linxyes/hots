@@ -116,7 +116,7 @@ body='<div class="trr reps">'+reps.map(chip).join('')+'</div>'
 }
 return '<div class="th" title="'+esc(bd+(lg?' · '+lg:''))+'">'
 +'<div class="thh"><span class="no">'+(i+1)+'</span><span class="tn">'+esc(name)+'</span><span class="lp">'+limits+'涨停</span><span class="ts">强度<b>'+score+'</b></span></div>'
-+'<div class="tm"><span>席位<b>'+seats+'</b></span><span>涨停<b>'+limits+(sample?'/'+sample:'')+'</b></span><span>最高<b>'+mb+'板</b></span><span>主力<b class="'+scl(mTxt)+'">'+esc(mTxt)+'</b></span><span>净流入<b>'+inflow+(sample?'/'+sample:'')+'只</b></span>'
++'<div class="tm"><span>席位<b>'+seats+(sample?'/'+sample:'')+'</b></span><span>涨停<b>'+limits+(sample?'/'+sample:'')+'</b></span><span>最高<b>'+mb+'板</b></span><span>主力<b class="'+scl(mTxt)+'">'+esc(mTxt)+'</b></span><span>净流入<b>'+inflow+(sample?'/'+sample:'')+'只</b></span>'
 +(pb?'<span>'+(pb[4]?'概念榜':'行业榜')+'<b class="'+cl(pb[1])+'">#'+pb[0]+(pb[3]===name?'':' '+esc(pb[3]))+' '+pc(pb[1])+' · 全市场'+pb[2]+'家</b></span>':'<span>板块榜<b>未上榜</b></span>')+'</div>'
 +body
 +'<div class="tcon"><b>解读</b>'+esc(concl)+'</div></div>';
