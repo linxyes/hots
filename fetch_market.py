@@ -411,8 +411,11 @@ def fetch_one_fund(code):
             except Exception: return 0.0
         r0in, r0out = f("r0_in"), f("r0_out")
         r1in, r1out = f("r1_in"), f("r1_out")
+        r0, r1 = r0in - r0out, r1in - r1out
         return code, {
-            "main": f("netamount"), "r0": r0in - r0out, "r1": r1in - r1out,
+            # 真主力净额 = 超大单(r0) + 大单(r1)；netamount 是全单净额，不作主力口径
+            "main": r0 + r1, "net": f("netamount"),
+            "r0": r0, "r1": r1,
             "r2": f("r2_in") - f("r2_out"), "r3": f("r3_in") - f("r3_out"),
             "r0_ratio": f("r0x_ratio"),
         }
@@ -921,6 +924,12 @@ def main(out_path="market_latest.json"):
         if len(stocks) >= 2:
             groups.append({"key": nm, "name": nm, "tags": {nm}, "stocks": stocks})
 
+    # 全市场概念全成分股（东财 push2 clist）：仅用于卡片横线2下的涨幅/主力净入 top6，
+    # GitHub Actions 上生效；沙箱 502 时静默降级到 hot100 样本，不影响主流程
+    em_members_by_key, em_boards_by_key = em_group_members(group_defs)
+    print("em concept members: %d groups, %d stocks" % (
+        len(em_members_by_key), sum(len(v) for v in em_members_by_key.values())), flush=True)
+
     # 全市场涨停票并入：当日涨停池里不在 1h 热榜 100 样本内的票，按涨停原因词命中「真实板块名」单一归属到题材组，
     # 补进对应主线卡横线下的涨停名单（只用概念/行业榜真实板块名匹配，避免「存储测试」这类子串串味；不与样本内涨停混算评分）
     h1_codes = {x["code"] for x in h1}
@@ -1297,106 +1306,156 @@ def main(out_path="market_latest.json"):
 
     idx_cards = list(indices)
 
-    # ---------- 连板天梯（ztfp 开盘啦口径）+ 主线卡片三段分组 ----------
-    # 连板天梯票（lbc>=2）按题材归到对应卡片，卡片第一段高亮
+    # ---------- 主线卡片重写：三段清晰分层，无嵌套取票 ----------
+    # ① 横线上：全市场连板天梯票(lbc>=2) + hot100 内相关概念票（双榜30/N天M板不另取链接）
+    # ② 横线1下：全市场涨停池该概念全部涨停票
+    # ③ 横线2下：全市场概念全成分股非涨停票的涨幅 top6 / 主力净入 top6
+    #    （东财 push2 clist：f3 涨幅、f62 主力净额；不可用时静默降级到 hot100 样本）
     shown_keys = {t["key"] for t in themes}
-    by_key = {t["key"]: t for t in themes}
-    def attr_key(code):
+
+    def attr_key(code, hints=None):
+        """把全市场个股单一归属到展示中的主线组；涨停原因/归因板块优先。"""
         if code in owner and owner[code] in shown_keys:
             return owner[code]
         x = h1_by.get(code) or d1_by.get(code) or {}
         ct, rt = set(x.get("concepts") or []), set(x.get("reasons") or reason_map.get(code, []))
+        hints = [str(h) for h in (hints or []) if h]
+        if hints:
+            best, best_sc = None, 0
+            for key, kws, tags in group_defs:
+                if key not in shown_keys:
+                    continue
+                bns = board_names_by_key.get(key, set())
+                sc = 0
+                for h in hints:
+                    if any(k in h for k in kws):
+                        sc += 3
+                    if any(bn in h or h in bn for bn in bns):
+                        sc += 3
+                    if h in tags:
+                        sc += 2
+                if sc > best_sc:
+                    best_sc, best = sc, key
+            if best:
+                return best
         best, best_sc = None, 0
         for key, kws, tags in group_defs:
             if key not in shown_keys:
                 continue
-            kw_hit = {t for t in rt if any(k in t for k in kws)} - (rt & tags)
+            kw_hit = {v for v in rt if any(k in v for k in kws)} - (rt & tags)
             sc = 3 * len(ct & tags) + 2 * len(rt & tags) + 2 * len(kw_hit)
             if sc > best_sc:
                 best_sc, best = sc, key
         return best
-    ladder_codes = {z["code"] for z in ladder_rows}
-    ladder_by_key = {}
-    for z in ladder_rows:
-        key = attr_key(z["code"])
-        if key:
-            ladder_by_key.setdefault(key, []).append(z)
 
-    # 组装每张卡片的候选全集（按 code 去重），再分三段：
-    # ① 横线上方：连板天梯票 + 代表票 + 双榜 top30 内
-    # ② 第一条横线下方：全市场涨停池里的 + top100 内带 N天M板 标签的区间票
-    # ③ 第二条横线下方：其余票的涨幅排名 top6 与主力净流入 top6
+    # 全市场涨停池并集：开盘啦涨停明细优先，东财涨停池、同花顺涨停池补齐
+    zt_all = {}
+    for z in (zt_pool or []):
+        m = rmap.get(z["c"]) or {}
+        zt_all[z["c"]] = {"code": z["c"], "name": z.get("n") or "", "lbc": z.get("lbc") or 1,
+                          "hints": [z.get("hybk") or "", m.get("reason") or "",
+                                    m.get("tags") or "", m.get("plate") or ""],
+                          "zljlr": z.get("zljlr")}
+    for c, r in (em_zt or {}).items():
+        m = rmap.get(c) or {}
+        zt_all.setdefault(c, {"code": c, "name": r.get("n") or "", "lbc": r.get("lbc") or 1,
+                              "hints": [r.get("hybk") or "", m.get("reason") or "",
+                                        m.get("tags") or "", m.get("plate") or ""],
+                              "zljlr": None})
+    for c, r in limit_rows.items():
+        m = rmap.get(c) or {}
+        zt_all.setdefault(c, {"code": c, "name": r.get("name") or "", "lbc": 1,
+                              "hints": (r.get("reasons") or []) + [m.get("reason") or "",
+                                        m.get("tags") or "", m.get("plate") or ""],
+                              "zljlr": None})
+
+    def main_of(code, is_limit=False):
+        """涨停票主力净额取开盘啦 r[8] 纯主力净额；其余取新浪 r0+r1。"""
+        if is_limit:
+            z = zt_all.get(code)
+            if z and z.get("zljlr") is not None:
+                return z["zljlr"]
+        fr = funds_raw.get(code)
+        return fr["main"] if fr else None
+
+    def mk_chip(code, name, chg, orig="", main=None):
+        fd = 1 if (main is not None and main > 0) else (0 if main is not None else None)
+        return {"name": name or code, "chg": round(float(chg or 0), 2),
+                "label": orig or "", "main": fd, "orig": orig or ""}
+
+    zt_by_key, ladder_by_key = {}, {}
+    for c, z in zt_all.items():
+        k = attr_key(c, z["hints"])
+        if k:
+            zt_by_key.setdefault(k, []).append(z)
+    for z in ladder_rows:
+        k = attr_key(z["code"], [z.get("reason_txt") or ""])
+        if k:
+            ladder_by_key.setdefault(k, []).append(z)
+    # push2 不可用时的降级补充池：东财人气/24h 热榜里不在 1h 热榜且未涨停的票
+    extra_by_key = {}
+    for c in pool_codes:
+        if c in h1_by or c in zt_all:
+            continue
+        k = attr_key(c)
+        if k:
+            extra_by_key.setdefault(k, []).append(c)
+
     for t in themes:
         key = t["key"]
-        detail = {}
-        def put(code, name, chg, orig="", boards=0, is_limit=False, main=None):
-            if not code:
+        seen = set()
+
+        def push(lst, code, name, chg, orig="", main=None):
+            if code in seen:
                 return
-            fr = funds_raw.get(code)
-            if main is None:
-                main = fr["main"] if fr else None
-            fd = 1 if (main is not None and main > 0) else (0 if main is not None else 2)
-            d0 = {"code": code, "name": name or "", "chg": round(float(chg or 0), 2),
-                  "orig": orig or "", "boards": boards or 0, "is_limit": is_limit,
-                  "main": main, "fd": fd, "in_top30": code in union_top30_codes}
-            cur = detail.get(code)
-            if not cur or (d0["orig"] and not cur["orig"]) or (d0["boards"] > cur["boards"]) \
-                    or (d0["is_limit"] and not cur["is_limit"]):
-                detail[code] = d0
-        # 样本票（1h 热榜命中该组）
-        for s in t.pop("_stocks", []):
-            put(s["code"], s["name"], s["chg"], orig_of(s["code"]),
-                s.get("boards") or 0, bool(s.get("is_limit")))
-        # 代表票
-        rep_codes = set()
-        for r in t["reps"]:
-            rep_codes.add(r["code"])
-            put(r["code"], r["name"], r["chg"], orig_of(r["code"]))
-        # 全市场涨停池并入票
-        for r in ext_by_key.get(key, []):
-            put(r["code"], r.get("name") or "", r.get("chg") or 0,
-                orig_of(r["code"]), r.get("boards") or 1, True)
-        # 连板天梯票：大红 N板 标签
-        for z in ladder_by_key.get(key, []):
-            put(z["code"], z["name"], stock_info(z["code"])["chg"],
-                "%d连板" % z["lbc"], z["lbc"], True)
-        def chip(d0):
-            return {"name": d0["name"], "chg": d0["chg"], "label": d0["orig"],
-                    "main": 1 if d0["fd"] == 1 else (0 if d0["fd"] == 0 else None),
-                    "orig": d0["orig"]}
-        shown = set()
-        top_view = []
-        def add_top(rows):
-            for d0 in rows:
-                if d0["code"] in shown:
+            seen.add(code)
+            lst.append((code, mk_chip(code, name, chg, orig, main)))
+
+        # ① 横线上：全市场连板天梯票（大红 N板） + hot100 相关概念票
+        top = []
+        for z in sorted(ladder_by_key.get(key, []), key=lambda z: (-z["lbc"], z.get("fbt") or 0)):
+            info = stock_info(z["code"])
+            push(top, z["code"], info["name"], info["chg"], "%d连板" % z["lbc"], main_of(z["code"], True))
+        hot = list(t.get("_stocks") or [])
+        hot.sort(key=lambda s: (bool(s.get("is_limit")), s.get("boards") or 0, s["chg"]), reverse=True)
+        # top100 中「双榜前30 / 带N天M板标签」的非涨停相关概念票（涨停票统一在横线1下展示）
+        for s in hot:
+            if s.get("is_limit") or not (s["code"] in union_top30_codes or orig_of(s["code"])):
+                continue
+            push(top, s["code"], s["name"], s["chg"], orig_of(s["code"]),
+                 main_of(s["code"], False))
+
+        # ② 横线1下：全市场涨停池该概念的全部涨停票（排除上方已显示）
+        mid = []
+        zt_list = sorted(zt_by_key.get(key, []),
+                         key=lambda z: (-(z.get("lbc") or 1), -stock_info(z["code"])["chg"]))
+        for z in zt_list:
+            info = stock_info(z["code"])
+            b = z.get("lbc") or 1
+            orig = orig_of(z["code"]) or ("%d连板" % b if b >= 2 else "")
+            push(mid, z["code"], info["name"], info["chg"], orig, main_of(z["code"], True))
+
+        # ③ 横线2下：全市场概念全成分股（非涨停）涨幅/主力净入各 top6；push2 不可用时静默降级
+        pool = []
+        if em_members_by_key.get(key):
+            for r in em_members_by_key[key]:
+                if r["code"] in zt_all or (r["chg"] is not None and r["chg"] >= 9.9):
                     continue
-                shown.add(d0["code"])
-                top_view.append(chip(d0))
-        add_top(sorted([d0 for c, d0 in detail.items() if c in ladder_codes],
-                       key=lambda z: (-z["boards"], -z["chg"])))
-        add_top(sorted([detail[c] for c in rep_codes if c in detail], key=lambda z: -z["chg"]))
-        add_top(sorted([d0 for d0 in detail.values() if d0["in_top30"]],
-                       key=lambda z: (-z["boards"], -z["chg"])))
-        # 段2：涨停池里的 + top100 内带 N天M板 标签的区间票
-        mid = [d0 for d0 in detail.values() if d0["code"] not in shown
-               and (d0["is_limit"] or d0["orig"])]
-        mid.sort(key=lambda z: (-z["boards"], -z["chg"]))
-        for d0 in mid:
-            shown.add(d0["code"])
-        mid_view = [chip(d0) for d0 in mid]
-        # 段3：其余票的涨幅排名与资金流入排名各取 top6（两榜互斥、不重复）
-        rest = [d0 for d0 in detail.values() if d0["code"] not in shown]
-        chg_pick = sorted([z for z in rest if z["chg"] > 0], key=lambda z: -z["chg"])[:6]
-        chg_codes = {z["code"] for z in chg_pick}
-        fund_pick = sorted([z for z in rest if z["code"] not in chg_codes
-                            and z["main"] is not None and z["main"] > 0],
-                           key=lambda z: -z["main"])[:6]
-        chg_rank = [chip(d0) for d0 in chg_pick]
-        fund_rank = [chip(d0) for d0 in fund_pick]
-        t["top_view"] = top_view
-        t["mid_view"] = mid_view
-        t["chg_rank"] = chg_rank
-        t["fund_rank"] = fund_rank
+                push(pool, r["code"], r["name"], r["chg"], "", r["main"])
+        else:
+            for s in hot:
+                push(pool, s["code"], s["name"], s["chg"], "", main_of(s["code"]))
+            for c in extra_by_key.get(key, []):
+                info = stock_info(c)
+                push(pool, c, info["name"], info["chg"], "", main_of(c))
+        chg_pick = sorted([x for x in pool if x[1]["chg"] > 0], key=lambda x: -x[1]["chg"])[:6]
+        cc = {x[0] for x in chg_pick}
+        fund_pick = sorted([x for x in pool if x[0] not in cc and x[1]["main"] is not None
+                            and x[1]["main"] > 0], key=lambda x: -x[1]["main"])[:6]
+        t["top_view"] = [ch for _, ch in top]
+        t["mid_view"] = [ch for _, ch in mid]
+        t["chg_rank"] = [ch for _, ch in chg_pick]
+        t["fund_rank"] = [ch for _, ch in fund_pick]
 
     data = {
         "updated": NOW(), "trade_date": trade_date or "",
@@ -1581,6 +1640,107 @@ def eod_pools(date):
     dt_tc, dt_codes = em_pool('getTopicDTPool', 'fund:asc', date)
     zb_tc, zb_codes = em_pool('getTopicZBPool', 'fbt:asc', date)
     return zt_tc, zt_codes, dt_tc, dt_codes, zb_tc, zb_codes
+
+
+# ---------------- 东财概念全成分股（push2 clist，静默降级） ----------------
+EM_CLIST_HOSTS = ['https://push2.eastmoney.com/api/qt/clist/get',
+                  'https://82.push2.eastmoney.com/api/qt/clist/get']
+EM_CLIST_HDR = {'User-Agent': UA, 'Referer': 'https://quote.eastmoney.com/'}
+
+
+def em_clist(fs, fields='f12,f14,f3,f62', pn=1, pz=200, fid='f3'):
+    """东财 push2 clist 通用取数；任一失败即静默返回 []，不抛出。"""
+    params = {'pn': pn, 'pz': pz, 'po': 1, 'np': 1, 'fltt': 2, 'invt': 2,
+              'fid': fid, 'fs': fs, 'fields': fields}
+    for host in EM_CLIST_HOSTS:
+        try:
+            j = get(host, headers=EM_CLIST_HDR, params=params, retries=0, timeout=6).json()
+            return ((j or {}).get('data') or {}).get('diff') or []
+        except Exception:
+            continue
+    return []
+
+
+def em_concept_boards():
+    """东财概念板块列表 [{name, bk, chg, main}]；f3 涨幅、f62 主力净额。失败返回 []。"""
+    out = []
+    for x in em_clist('m:90+t:3', pz=500):
+        name, bk = str(x.get('f14') or ''), str(x.get('f12') or '')
+        if not name or not bk.startswith('BK'):
+            continue
+        try:
+            chg = float(x.get('f3'))
+        except (TypeError, ValueError):
+            chg = None
+        try:
+            main = float(x.get('f62'))
+        except (TypeError, ValueError):
+            main = None
+        out.append({'name': name, 'bk': bk, 'chg': chg, 'main': main})
+    return out
+
+
+def em_concept_members(bk, max_pages=2):
+    """东财概念全成分股 [{code, name, chg, main}]；f3 涨幅、f62 主力净额。失败返回 []。"""
+    out = []
+    for pn in range(1, max_pages + 1):
+        diff = em_clist('b:' + bk, pn=pn, pz=200)
+        for x in diff:
+            c = str(x.get('f12') or '')
+            if not re.match(r'^\d{6}$', c):
+                continue
+            try:
+                chg = float(x.get('f3'))
+            except (TypeError, ValueError):
+                chg = None
+            try:
+                main = float(x.get('f62'))
+            except (TypeError, ValueError):
+                main = None
+            out.append({'code': c, 'name': str(x.get('f14') or ''),
+                        'chg': round(chg, 2) if chg is not None else None, 'main': main})
+        if len(diff) < 200:
+            break
+    return out
+
+
+def em_group_members(group_defs, max_boards=24):
+    """按主线组关键词匹配东财概念板块并拉取全成分股，返回 ({group_key: [members]}, {group_key: [板块名]})。
+    板块列表或成分股不可用即静默降级为空，不影响主流程与线上发布。"""
+    boards = em_concept_boards()
+    if not boards:
+        return {}, {}
+    tasks, seen = [], set()
+    for key, kws, _tags in group_defs:
+        hit = [b for b in boards if any(k in b['name'] for k in kws)]
+        hit.sort(key=lambda b: (b['chg'] if b['chg'] is not None else -99,
+                                b['main'] if b['main'] is not None else -1e18), reverse=True)
+        for b in hit[:3]:
+            if b['bk'] not in seen:
+                seen.add(b['bk'])
+                tasks.append((key, b))
+    if len(tasks) > max_boards:
+        tasks = tasks[:max_boards]
+
+    def _one(t):
+        key, b = t
+        return key, b['name'], em_concept_members(b['bk'])
+
+    out, bmap = {}, {}
+    with ThreadPoolExecutor(4) as ex:
+        for key, bname, rows in ex.map(_one, tasks):
+            if rows:
+                out.setdefault(key, []).extend(rows)
+                bmap.setdefault(key, []).append(bname)
+    for key in out:
+        ded = {}
+        for r in out[key]:
+            c = r['code']
+            if c not in ded or (r['chg'] if r['chg'] is not None else -99) > \
+                    (ded[c]['chg'] if ded[c]['chg'] is not None else -99):
+                ded[c] = r
+        out[key] = list(ded.values())
+    return out, bmap
 
 
 def tx_quotes(codes):
