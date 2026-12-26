@@ -1171,7 +1171,8 @@ def main(out_path="market_latest.json"):
     themes = themes_all[:6]
     # 只为展示中的前 6 组拉取东财概念全成分股（push2 clist），失败静默降级；
     # 动态组（不在 GROUP_RULES 中的独立主线）用展示名本身作为关键词
-    top_groups = [(t["key"], kw_by_key.get(t["key"]) or [t["name"]]) for t in themes]
+    top_groups = [(t["key"], [t["name"]] + [k for k in (kw_by_key.get(t["key"]) or []) if k != t["name"]])
+                  for t in themes]
     em_members_by_key, em_boards_by_key = em_group_members(top_groups, max_boards=30)
     print("em concept members: %d groups, %d stocks %s" % (
         len(em_members_by_key), sum(len(v) for v in em_members_by_key.values()),
@@ -1195,6 +1196,21 @@ def main(out_path="market_latest.json"):
             em_members_by_key[k] = _cc[k]
         print("concept cache fallback: %d groups %s, %d stocks, chg %d, fund %d" % (
             len(_miss), _miss, len(_codes), len(_cmap), len(_fmap)), flush=True)
+    # 第二概念源：新浪概念节点 + 全成分股（push2 全断、缓存也没有时兜底）
+    _miss2 = [g for g in top_groups if g[0] not in em_members_by_key]
+    if _miss2:
+        _sm = sina_group_members(_miss2)
+        if _sm:
+            _sc = [r['code'] for rows in _sm.values() for r in rows
+                   if (r['chg'] is not None and 0 < r['chg'] < 9.9)]
+            _sf = fetch_funds(_sc)
+            for rows in _sm.values():
+                for r in rows:
+                    fr = _sf.get(r['code'])
+                    r['main'] = fr['main'] if fr else None
+            em_members_by_key.update(_sm)
+            print("sina concept fallback: %d groups %s, %d stocks, fund %d" % (
+                len(_sm), list(_sm.keys()), sum(len(v) for v in _sm.values()), len(_sf)), flush=True)
     print("themes all:", [(t["key"], t["name"], t["rating"], t["seats"], t["limits"], t["max_board"]) for t in themes_all[:9]])
 
     # ---------- 资金透视 ----------
@@ -1765,8 +1781,11 @@ def em_group_members(group_defs, max_boards=30):
     for item in group_defs:
         key, kws = item[0], item[1]
         hit = [b for b in boards if any(k in b['name'] for k in kws)]
-        hit.sort(key=lambda b: (b['chg'] if b['chg'] is not None else -99,
-                                b['main'] if b['main'] is not None else -1e18), reverse=True)
+        # 展示名优先（kws[0]），其次命中关键词更长者，再按涨幅/主力
+        hit.sort(key=lambda b: (0 if kws and kws[0] in b['name'] else 1,
+                                -max((len(k) for k in kws if k in b['name']), default=0),
+                                -(b['chg'] if b['chg'] is not None else -99),
+                                -(b['main'] if b['main'] is not None else -1e18)))
         for b in hit[:3]:
             if b['bk'] not in seen:
                 seen.add(b['bk'])
@@ -1841,6 +1860,98 @@ def load_concept_cache(path):
                             'chg': None, 'main': None})
         if lst:
             out[k] = lst
+    return out
+
+
+SINA_NODE_API = ('https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/'
+                 'Market_Center.getHQNodeData')
+SINA_NODES_API = ('https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/'
+                  'Market_Center.getHQNodes')
+_SINA_NODES = None
+
+
+def sina_concept_nodes():
+    """新浪概念节点 {概念名: node}（gn_/chgn_ 开头），一次拉全量并内存缓存；失败返回 {}。"""
+    global _SINA_NODES
+    if _SINA_NODES is not None:
+        return _SINA_NODES
+    try:
+        j = json.loads(get(SINA_NODES_API, headers=SINA_HEAD, timeout=12).text)
+    except Exception:
+        return {}
+    out = {}
+
+    def walk(n):
+        if isinstance(n, list):
+            if len(n) == 3 and isinstance(n[0], str) and isinstance(n[2], str):
+                if n[2].startswith('gn_') or n[2].startswith('chgn'):
+                    out[n[0]] = n[2]
+            for x in n:
+                walk(x)
+
+    walk(j)
+    _SINA_NODES = out
+    return out
+
+
+def sina_concept_members(node, max_pages=3):
+    """新浪概念成分 [{code,name,chg,main}]，按涨幅降序；失败返回 []。"""
+    out = []
+    for pn in range(1, max_pages + 1):
+        try:
+            j = json.loads(get(SINA_NODE_API, headers=SINA_HEAD, timeout=12, params={
+                'page': pn, 'num': 100, 'sort': 'changepercent', 'asc': 0,
+                'node': node, 'symbol': '', '_s_r_a': 'page'}).text)
+        except Exception:
+            return out
+        if not isinstance(j, list):
+            break
+        for x in j:
+            c = str(x.get('code') or '')
+            if not re.match(r'^\d{6}$', c):
+                continue
+            try:
+                chg = float(x.get('changepercent'))
+            except (TypeError, ValueError):
+                chg = None
+            out.append({'code': c, 'name': x.get('name') or '', 'chg': chg, 'main': None})
+        if len(j) < 100:
+            break
+    return out
+
+
+def sina_group_members(group_defs, max_per_group=2):
+    """东财 push2 断线时的第二概念源：新浪概念节点匹配 + 全成分股（涨幅由新浪给出）。"""
+    nodes = sina_concept_nodes()
+    if not nodes:
+        return {}
+    out = {}
+    for key, kws in group_defs:
+        scored = []
+        for nm, nd in nodes.items():
+            if any(k in nm for k in kws):
+                m = max(len(k) for k in kws if k in nm)
+                scored.append((0 if nm == kws[0] else 1, -m, len(nm), nm, nd))
+        scored.sort()
+        # 只取最高分（展示名全等/最长关键词命中）的节点；该层无成分再逐层下探
+        ded = {}
+        levels = []
+        for s in scored:
+            lv = (s[0], s[1])
+            if not levels or levels[-1][0] != lv:
+                levels.append((lv, []))
+            if len(levels[-1][1]) < max_per_group:
+                levels[-1][1].append(s)
+        for lv, items in levels:
+            for *_x, nm, nd in items:
+                for r in sina_concept_members(nd):
+                    c = r['code']
+                    if c not in ded or (r['chg'] or -99) > (ded[c]['chg'] or -99):
+                        ded[c] = r
+            if ded:
+                break
+        if ded:
+            out[key] = list(ded.values())
     return out
 
 
