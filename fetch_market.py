@@ -925,10 +925,8 @@ def main(out_path="market_latest.json"):
             groups.append({"key": nm, "name": nm, "tags": {nm}, "stocks": stocks})
 
     # 全市场概念全成分股（东财 push2 clist）：仅用于卡片横线2下的涨幅/主力净入 top6，
-    # GitHub Actions 上生效；沙箱 502 时静默降级到 hot100 样本，不影响主流程
-    em_members_by_key, em_boards_by_key = em_group_members(group_defs)
-    print("em concept members: %d groups, %d stocks" % (
-        len(em_members_by_key), sum(len(v) for v in em_members_by_key.values())), flush=True)
+    # 待 themes 排序出前 6 后再拉取，避免把名额浪费在未展示的组上
+    em_members_by_key, em_boards_by_key = {}, {}
 
     # 全市场涨停票并入：当日涨停池里不在 1h 热榜 100 样本内的票，按涨停原因词命中「真实板块名」单一归属到题材组，
     # 补进对应主线卡横线下的涨停名单（只用概念/行业榜真实板块名匹配，避免「存储测试」这类子串串味；不与样本内涨停混算评分）
@@ -1171,6 +1169,11 @@ def main(out_path="market_latest.json"):
         })
     themes_all.sort(key=lambda t: (-t["rating"], -t["limits"], -t["seats"]))
     themes = themes_all[:6]
+    # 只为展示中的前 6 组拉取东财概念全成分股（push2 clist），失败静默降级
+    top_groups = [(t["key"], kw_by_key.get(t["key"], [])) for t in themes]
+    em_members_by_key, em_boards_by_key = em_group_members(top_groups, max_boards=30)
+    print("em concept members: %d groups, %d stocks" % (
+        len(em_members_by_key), sum(len(v) for v in em_members_by_key.values())), flush=True)
     print("themes all:", [(t["key"], t["name"], t["rating"], t["seats"], t["limits"], t["max_board"]) for t in themes_all[:9]])
 
     # ---------- 资金透视 ----------
@@ -1704,14 +1707,15 @@ def em_concept_members(bk, max_pages=2):
     return out
 
 
-def em_group_members(group_defs, max_boards=24):
+def em_group_members(group_defs, max_boards=30):
     """按主线组关键词匹配东财概念板块并拉取全成分股，返回 ({group_key: [members]}, {group_key: [板块名]})。
-    板块列表或成分股不可用即静默降级为空，不影响主流程与线上发布。"""
+    group_defs 支持 (key, kws) 或 (key, kws, tags)；板块列表或成分股不可用即静默降级为空。"""
     boards = em_concept_boards()
     if not boards:
         return {}, {}
     tasks, seen = [], set()
-    for key, kws, _tags in group_defs:
+    for item in group_defs:
+        key, kws = item[0], item[1]
         hit = [b for b in boards if any(k in b['name'] for k in kws)]
         hit.sort(key=lambda b: (b['chg'] if b['chg'] is not None else -99,
                                 b['main'] if b['main'] is not None else -1e18), reverse=True)
