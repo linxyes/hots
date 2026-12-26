@@ -102,7 +102,7 @@ if(t.length>=16){
 // 新结构 16 位：横线上=连板天梯票+代表票+top30内；横线1下=涨停池+top100含N天M板；横线2下=涨幅top6+净入top6
 var top=t[8]||[],mid=t[10]||[],cr=t[14]||[],fr=t[15]||[];
 body='<div class="trr t2">'+top.map(chip).join('')+'</div>'
-+(mid.length?'<div class="tsep"></div><div class="trr t2">'+mid.map(chip).join('')+'</div>':'')
++(mid.length?'<div class="tsep"></div><div class="tlbl"><b>全市场涨停池</b></div><div class="trr t2">'+mid.map(chip).join('')+'</div>':'')
 +((cr.length||fr.length)?'<div class="tsep"></div>'
 +(cr.length?'<div class="tlbl"><b>涨幅前6</b></div><div class="trr t2">'+cr.map(chip).join('')+'</div>':'')
 +(fr.length?'<div class="tlbl"><b>主力净入前6</b></div><div class="trr t2">'+fr.map(chip).join('')+'</div>':''):'');
