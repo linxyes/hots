@@ -1654,7 +1654,7 @@ EM_CLIST_HDR = {'User-Agent': UA, 'Referer': 'https://quote.eastmoney.com/'}
 
 
 def em_clist(fs, fields='f12,f14,f3,f62', pn=1, pz=100, fid='f3'):
-    """东财 push2 clist 通用取数；任一失败即静默返回 []，不抛出。"""
+    """东财 push2 clist 通用取数；失败返回 None（与合法空列表区分），不抛出。"""
     params = {'pn': pn, 'pz': pz, 'po': 1, 'np': 1, 'fltt': 2, 'invt': 2,
               'fid': fid, 'fs': fs, 'fields': fields}
     for host in EM_CLIST_HOSTS:
@@ -1663,54 +1663,70 @@ def em_clist(fs, fields='f12,f14,f3,f62', pn=1, pz=100, fid='f3'):
             return ((j or {}).get('data') or {}).get('diff') or []
         except Exception:
             continue
-    return []
+    return None
 
 
 def em_concept_boards():
-    """东财概念板块列表 [{name, bk, chg, main}]；f3 涨幅、f62 主力净额。分页拉全（单页上限100）。失败返回 []。"""
-    out = []
-    for pn in range(1, 8):
-        diff = em_clist('m:90+t:3', pz=100, pn=pn)
-        for x in diff:
-            name, bk = str(x.get('f14') or ''), str(x.get('f12') or '')
-            if not name or not bk.startswith('BK'):
-                continue
-            try:
-                chg = float(x.get('f3'))
-            except (TypeError, ValueError):
-                chg = None
-            try:
-                main = float(x.get('f62'))
-            except (TypeError, ValueError):
-                main = None
-            out.append({'name': name, 'bk': bk, 'chg': chg, 'main': main})
-        if len(diff) < 100:
-            break
-    return out
+    """东财概念板块列表 [{name, bk, chg, main}]；f3 涨幅、f62 主力净额。分页拉全（单页上限100），
+    push2 时通时断，失败重试 3 轮，仍失败返回 [] 触发静默降级。"""
+    for attempt in range(3):
+        out, bad = [], False
+        for pn in range(1, 8):
+            diff = em_clist('m:90+t:3', pz=100, pn=pn)
+            if diff is None:
+                bad = True
+                break
+            for x in diff:
+                name, bk = str(x.get('f14') or ''), str(x.get('f12') or '')
+                if not name or not bk.startswith('BK'):
+                    continue
+                try:
+                    chg = float(x.get('f3'))
+                except (TypeError, ValueError):
+                    chg = None
+                try:
+                    main = float(x.get('f62'))
+                except (TypeError, ValueError):
+                    main = None
+                out.append({'name': name, 'bk': bk, 'chg': chg, 'main': main})
+            if len(diff) < 100:
+                break
+        if not bad and out:
+            return out
+        time.sleep(0.7)
+    return []
 
 
 def em_concept_members(bk, max_pages=5):
-    """东财概念全成分股 [{code, name, chg, main}]；f3 涨幅、f62 主力净额。失败返回 []。"""
-    out = []
-    for pn in range(1, max_pages + 1):
-        diff = em_clist('b:' + bk, pn=pn, pz=100)
-        for x in diff:
-            c = str(x.get('f12') or '')
-            if not re.match(r'^\d{6}$', c):
-                continue
-            try:
-                chg = float(x.get('f3'))
-            except (TypeError, ValueError):
-                chg = None
-            try:
-                main = float(x.get('f62'))
-            except (TypeError, ValueError):
-                main = None
-            out.append({'code': c, 'name': str(x.get('f14') or ''),
-                        'chg': round(chg, 2) if chg is not None else None, 'main': main})
-        if len(diff) < 100:
-            break
-    return out
+    """东财概念全成分股 [{code, name, chg, main}]；f3 涨幅、f62 主力净额。
+    单板块失败重试 1 轮，仍失败返回 []。"""
+    for attempt in range(2):
+        out, bad = [], False
+        for pn in range(1, max_pages + 1):
+            diff = em_clist('b:' + bk, pn=pn, pz=100)
+            if diff is None:
+                bad = True
+                break
+            for x in diff:
+                c = str(x.get('f12') or '')
+                if not re.match(r'^\d{6}$', c):
+                    continue
+                try:
+                    chg = float(x.get('f3'))
+                except (TypeError, ValueError):
+                    chg = None
+                try:
+                    main = float(x.get('f62'))
+                except (TypeError, ValueError):
+                    main = None
+                out.append({'code': c, 'name': str(x.get('f14') or ''),
+                            'chg': round(chg, 2) if chg is not None else None, 'main': main})
+            if len(diff) < 100:
+                break
+        if not bad:
+            return out
+        time.sleep(0.4)
+    return []
 
 
 def em_group_members(group_defs, max_boards=30):
