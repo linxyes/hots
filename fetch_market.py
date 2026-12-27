@@ -498,7 +498,8 @@ def compact_market(d):
               sig_map.get(f["signal"], 0), 1 if f.get("r0_ok") else 0, f["code"],
               f.get("ming_txt") or "--", f.get("concept") or ""] for f in d["funds"]]
     fm = d.get("fund_meta") or {}
-    fund_meta = [fm.get("sample", 0), fm.get("inflow_n", 0), fm.get("ok_n", 0), fmt_amt(fm.get("main_sum"))]
+    fund_meta = [fm.get("sample", 0), fm.get("inflow_n", 0), fm.get("ok_n", 0),
+                 fmt_amt(fm.get("main_sum")), fm.get("concept_top") or []]
 
     # 顶部连板天梯：ztfp 同款开盘啦涨停池 lbc>=2 表格行
     # [名称, 代码, 连板数, 首封(HHMMSS), 炸板次数, 涨停原因(含同原因计数), 成交额, 主力净额, 封单]
@@ -945,7 +946,7 @@ def main(out_path="market_latest.json"):
         plate_notes.append("真共振：" + "、".join(res_names) + " —— 涨停家数≥6 且 涨幅≥3%，量价与情绪同步，是主线成色的核心验证。")
     if div_names:
         plate_notes.append("高关注分歧：" + "、".join(div_names) + " —— 热度居前但涨幅或涨停未跟上，警惕高开分歧与资金兑现。")
-    plate_notes.append("概念/行业榜涨停家数为全市场口径；主线卡片标题「N涨停」与评分均采用 1h 热榜 100 只样本内口径（15 家封顶/25 分），板块全市场涨停通过独立「板块共振」因子计入（满分 25 分），二者不混算。")
+    plate_notes.append("概念/行业榜涨停家数为全市场非 ST 口径；主线卡片头部指标与强度评分统一按「1h热榜100相关 ∪ 双榜前30 ∪ 全市场涨停」样本计算，卡片最底部「跟风观察」的涨幅/主力净入票不进入样本与评分，仅作盘中跟风晋级观察。")
 
     # ---------- 主线方向 ----------
     concept_board = {p["name"]: p for p in ths["concept"]}
@@ -1276,6 +1277,48 @@ def main(out_path="market_latest.json"):
         })
     themes_all.sort(key=lambda t: (-t["rating"], -t["limits"], -t["seats"]))
     themes = themes_all[:6]
+    # 只为展示中的前 6 组拉取东财概念全成分股（push2 clist），失败静默降级；
+    # 用途：卡片最下面「跟风观察」的涨幅/主力净入候选（不进入统计样本）
+    top_groups = [(t["key"], [t["name"]] + [k for k in (kw_by_key.get(t["key"]) or []) if k != t["name"]])
+                  for t in themes]
+    em_members_by_key, em_boards_by_key = em_group_members(top_groups, max_boards=30)
+    print("em concept members: %d groups, %d stocks %s" % (
+        len(em_members_by_key), sum(len(v) for v in em_members_by_key.values()),
+        {k: (len(v), em_boards_by_key.get(k)) for k, v in em_members_by_key.items()}), flush=True)
+    _ccache = concept_cache_path(out_path)
+    if em_members_by_key:
+        save_concept_cache(_ccache, em_members_by_key)
+    # 兜底：push2 断线/部分板块拉不到时，按组用当日缓存的概念成分，腾讯补涨幅、新浪补主力净额
+    _cc = load_concept_cache(_ccache)
+    _miss = [k for k in [g[0] for g in top_groups] if k not in em_members_by_key and k in _cc]
+    if _miss:
+        _codes = list(dict.fromkeys(r['code'] for k in _miss for r in _cc[k]))
+        _cmap = tx_quotes(_codes)
+        _need = [c for c in _codes if (_cmap.get(c) is not None and _cmap.get(c) > 0)]
+        _fmap = fetch_funds(_need)
+        for k in _miss:
+            for r in _cc[k]:
+                r['chg'] = _cmap.get(r['code'])
+                fr = _fmap.get(r['code'])
+                r['main'] = fr['main'] if fr else None
+            em_members_by_key[k] = _cc[k]
+        print("concept cache fallback: %d groups %s, %d stocks, chg %d, fund %d" % (
+            len(_miss), _miss, len(_codes), len(_cmap), len(_fmap)), flush=True)
+    # 第二概念源：新浪概念节点 + 全成分股（push2 全断、缓存也没有时兜底）
+    _miss2 = [g for g in top_groups if g[0] not in em_members_by_key]
+    if _miss2:
+        _sm = sina_group_members(_miss2)
+        if _sm:
+            _sc = [r['code'] for rows in _sm.values() for r in rows
+                   if (r['chg'] is not None and 0 < r['chg'] < 9.9)]
+            _sf = fetch_funds(_sc)
+            for rows in _sm.values():
+                for r in rows:
+                    fr = _sf.get(r['code'])
+                    r['main'] = fr['main'] if fr else None
+            em_members_by_key.update(_sm)
+            print("sina concept fallback: %d groups %s, %d stocks, fund %d" % (
+                len(_sm), list(_sm.keys()), sum(len(v) for v in _sm.values()), len(_sf)), flush=True)
     print("themes all:", [(t["key"], t["name"], t["rating"], t["seats"], t["limits"], t["max_board"]) for t in themes_all[:9]])
 
     # ---------- 个股概念标签（双榜整合 / 主力资金透视 概念列） ----------
@@ -1313,11 +1356,25 @@ def main(out_path="market_latest.json"):
         "r0": f["r0"], "r0_ok": f["r0_ok"], "signal": f["signal"], "signal_cls": f["signal_cls"],
         "label": f["label"], "boards": f["boards"], "concept": concept_of(f["code"]),
     } for i, f in enumerate(fund_rows[:24])]
+    # 资金透视「概念Top」统计：按全样本（非 ST）归属概念汇总只数与主力净额合计
+    concept_stat = {}
+    for f in funds.values():
+        if is_st_name(f["name"]):
+            continue
+        cn = concept_of(f["code"])
+        if not cn:
+            continue
+        e = concept_stat.setdefault(cn, [0, 0.0])
+        e[0] += 1
+        e[1] += f["main"]
+    concept_top = sorted(concept_stat.items(),
+                         key=lambda kv: (-kv[1][1], -kv[1][0], kv[0]))[:6]
     fund_meta = {
         "sample": len(funds),
         "inflow_n": sum(1 for f in funds.values() if f["main"] > 0),
         "ok_n": sum(1 for f in funds.values() if f["r0_ok"]),
         "main_sum": sum(f["main"] for f in funds.values()),
+        "concept_top": [[nm, v[0], fmt_amt(v[1])] for nm, v in concept_top],
     }
 
     # ---------- 海外映射 ----------
@@ -1684,17 +1741,44 @@ def main(out_path="market_latest.json"):
             push(mid, s["code"], s["name"], s["chg"], orig, main_of(s["code"], s["is_limit"]))
         t["top_view"] = [ch for _, ch in top]
         t["mid_view"] = [ch for _, ch in mid]
-        t["chg_rank"] = []
-        t["fund_rank"] = []
 
-        # 头部指标按卡片最终展示的去重个股（=统计样本）重算：
+        # ③ 最下面「跟风观察」：概念全成分中非涨停票的涨幅 top6 / 主力净入 top6，
+        #    单独一条线放卡片底部，仅作盘中可能晋级的跟风观察，不进入统计样本与评分
+        pool = []
+
+        def push_pool(code, name, chg, main):
+            if not code or code in seen:
+                return
+            info = stock_info(code)
+            if is_st_name(name or info["name"]):
+                return
+            seen.add(code)
+            pool.append((code, mk_chip(code, name, chg, "", main), main))
+
+        if em_members_by_key.get(key):
+            for r in em_members_by_key[key]:
+                code = r["code"]
+                if code in zt_all or is_limit_chg(code, r["chg"]):
+                    continue
+                push_pool(code, r["name"], r["chg"], r["main"])
+        else:
+            # 概念成分抓取失败时的降级：用已有资金池中归属本题材的非涨停票
+            for fd in funds.values():
+                if attr_key(fd["code"]) != key or fd["code"] in seen:
+                    continue
+                if fd["code"] in zt_all or is_limit_chg(fd["code"], fd["chg"]):
+                    continue
+                push_pool(fd["code"], fd["name"], fd["chg"], fd["main"])
+        chg_pick = sorted([x for x in pool if x[1]["chg"] > 0],
+                          key=lambda x: -x[1]["chg"])[:6]
+        cc = {x[0] for x in chg_pick}
+        fund_pick = sorted([x for x in pool if x[0] not in cc and x[2] is not None and x[2] > 0],
+                           key=lambda x: -x[2])[:6]
+        t["chg_rank"] = [x[1] for x in chg_pick]
+        t["fund_rank"] = [x[1] for x in fund_pick]
+
+        # 头部指标按卡片最终展示的去重个股（=统计样本）重算（不含底部跟风观察票）：
         # 席位=双榜前30只数、涨停=涨停只数、最高=最高连板、主力=样本主力净额合计、净流入=主力为正只数
-        disp = {}
-        for code, ch in top + mid:
-            disp.setdefault(code, ch)
-
-        # 头部指标统一按「卡片实际展示的全体去重个股」重算，与卡片内容保持一致：
-        # 席位=双榜前30只数、涨停=涨停只数、最高=最高连板、主力=展示股主力净额合计、净流入=主力为正只数
         disp = {}
         for code, ch in top + mid:
             disp.setdefault(code, ch)
@@ -1767,7 +1851,7 @@ def main(out_path="market_latest.json"):
         "funds": fund_view, "fund_meta": fund_meta,
         "overseas": overseas, "overseas_warn": warn,
         "hk_top": hk_top, "us_top": us_top,
-        "formula": "强度评分(单条满分100) = 席位(展示股中双榜前30，10席封顶/20分) + 涨停(展示股涨停，15家封顶/25分) + 最高连板(展示股最高板，7板封顶/10分) + 资金方向(主力合计>0得5分) + 净流入只数(展示股主力为正，15只封顶/15分) + 板块共振(榜单排名5分+涨跌幅15分下跌扣分+全市场涨停5分仅上涨计入+启动加成5分，满分25分)，6因子权重合计100，统计样本=1h热榜100相关 ∪ 双榜前30 ∪ 全市场涨停，统一按该样本计算",
+        "formula": "强度评分(单条满分100) = 席位(展示股中双榜前30，10席封顶/20分) + 涨停(展示股涨停，15家封顶/25分) + 最高连板(展示股最高板，7板封顶/10分) + 资金方向(主力合计>0得5分) + 净流入只数(展示股主力为正，15只封顶/15分) + 板块共振(榜单排名5分+涨跌幅15分下跌扣分+全市场涨停5分仅上涨计入+启动加成5分，满分25分)，6因子权重合计100，统计样本=1h热榜100相关 ∪ 双榜前30 ∪ 全市场涨停（不含卡片底部「跟风观察」票），统一按该样本计算",
     }
     data = compact_market(data)
     with open(out_path, "w", encoding="utf-8") as f:
