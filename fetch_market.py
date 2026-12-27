@@ -460,9 +460,10 @@ def compact_market(d):
         out = []
         for r in lst or []:
             mv = r.get("main")
+            amt = r.get("main_amt")
             out.append([r["name"], r2(r["chg"]), r.get("label") or "",
                         1 if (mv is not None and mv > 0) else (0 if mv is not None else 2),
-                        r.get("orig") or ""])
+                        r.get("orig") or "", None if amt is None else round(amt)])
         return out
     themes = []
     for t in d["themes"]:
@@ -493,8 +494,9 @@ def compact_market(d):
            x.get("reason_txt") or "", x.get("amount"), x.get("zljlr"), x.get("fund")]
           for x in d.get("ladder_rows", [])]
     # 首板明细（ztfp 同款：按封板时间降序，名称带 20cm/30cm 标签）
-    # [名称, 代码, 封板时间(HHMMSS), 炸板次数, 涨停原因(含同原因计数), 封单, 板位标签]
-    fb = [[x["name"], x["code"], x["fbt"], x["zbc"], x["reason_txt"], x["fund"], x["board"]]
+    # [名称, 代码, 封板时间(HHMMSS), 炸板次数, 涨停原因(含同原因计数), 封单, 板位标签, 成交额, 主力净额]
+    fb = [[x["name"], x["code"], x["fbt"], x["zbc"], x["reason_txt"], x["fund"], x["board"],
+           x.get("amount"), x.get("zljlr")]
           for x in d.get("first_rows", [])]
     ctop = d.get("reason_top", [])
     ftop = d.get("first_reason_top", [])
@@ -616,7 +618,8 @@ def main(out_path="market_latest.json"):
         reason_txt = ("%s(%d)" % (hb, _rc[hb])) if hb and _rc.get(hb, 0) > 1 else hb
         first_rows.append({"code": x["c"], "name": x["n"], "fbt": x.get("fbt"),
                            "zbc": x.get("zbc") or 0, "reason_txt": reason_txt,
-                           "fund": x.get("fund"), "board": _board_tag(x["c"])})
+                           "fund": x.get("fund"), "board": _board_tag(x["c"]),
+                           "amount": x.get("amount"), "zljlr": x.get("zljlr")})
     reason_top = [[k, v] for k, v in sorted(_rc.items(), key=lambda kv: -kv[1])[:5]]
     first_reason_top = [[k, v] for k, v in sorted(_rc1.items(), key=lambda kv: -kv[1])[:5]]
     print("kpl ladder %d rows, first %d rows, zt pool %d" % (
@@ -1489,7 +1492,8 @@ def main(out_path="market_latest.json"):
     def mk_chip(code, name, chg, orig="", main=None):
         fd = 1 if (main is not None and main > 0) else (0 if main is not None else None)
         return {"name": name or code, "chg": round(float(chg or 0), 2),
-                "label": orig or "", "main": fd, "orig": orig or ""}
+                "label": orig or "", "main": fd, "orig": orig or "",
+                "main_amt": None if main is None else round(main)}
 
     zt_by_key, ladder_by_key = {}, {}
     for c, z in zt_all.items():
