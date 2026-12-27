@@ -154,12 +154,11 @@ $('tl').innerHTML=d.th.map(function(t,i){
 var name=t[0],score=t[1],seats=t[2],limits=t[3],mb=t[4],mTxt=t[5],inflow=t[6],concl=t[7],sample=t[9]||0,pb=t[11]||null,bd=t[12]||'',lg=t[13]||'';
 var body='';
 if(t.length>=16){
-// 新结构 16 位：横线上=连板天梯票+代表票+top30内；横线1下=涨停池+top100含N天M板；横线2下=涨幅top6+净入top6
+// 新结构 16 位：横线上=连板天梯票+相关概念票+人气靠前的概念榜涨停；横线下=其余涨停票+涨幅top6+净入top6（合并一段，无单独标题）
 var top=t[8]||[],mid=t[10]||[],cr=t[14]||[],fr=t[15]||[];
+var mix=[],seen={};mid.concat(cr).concat(fr).forEach(function(r){if(!seen[r[0]]){seen[r[0]]=1;mix.push(r);}});
 body='<div class="trr t2">'+top.map(chip).join('')+'</div>'
-+(mid.length?'<div class="tsep"></div><div class="tlbl"><b>全市场涨停池</b></div><div class="trr t2">'+mid.map(chip).join('')+'</div>':'')
-+((function(){var mix=[],seen={};cr.concat(fr).forEach(function(r){if(!seen[r[0]]){seen[r[0]]=1;mix.push(r);}});
-return mix.length?'<div class="tsep"></div><div class="trr t2">'+mix.map(chip).join('')+'</div>':'';})());
++(mix.length?'<div class="tsep"></div><div class="trr t2">'+mix.map(chip).join('')+'</div>':'');
 }else{
 // 兼容旧归档 15 位结构
 var rows=t[8]||[],picks=t[10]||[],hv=t[14]||[],reps=rows.slice(0,3),rest=rows.slice(3);

@@ -1464,21 +1464,27 @@ def main(out_path="market_latest.json"):
     for z in (zt_pool or []):
         m = rmap.get(z["c"]) or {}
         zt_all[z["c"]] = {"code": z["c"], "name": z.get("n") or "", "lbc": z.get("lbc") or 1,
-                          "hints": [z.get("hybk") or "", m.get("reason") or "",
-                                    m.get("tags") or "", m.get("plate") or ""],
-                          "zljlr": z.get("zljlr")}
+                          "hints": [z.get("hybk") or "", z.get("kpl_reason") or "",
+                                    m.get("reason") or "", m.get("tags") or "", m.get("plate") or ""],
+                          "zljlr": z.get("zljlr"),
+                          "chg": z.get("zdp") if z.get("zdp") is not None
+                          else (limit_rows.get(z["c"]) or {}).get("chg")}
     for c, r in (em_zt or {}).items():
         m = rmap.get(c) or {}
         zt_all.setdefault(c, {"code": c, "name": r.get("n") or "", "lbc": r.get("lbc") or 1,
                               "hints": [r.get("hybk") or "", m.get("reason") or "",
                                         m.get("tags") or "", m.get("plate") or ""],
-                              "zljlr": None})
+                              "zljlr": None,
+                              "chg": (limit_rows.get(c) or {}).get("chg")})
     for c, r in limit_rows.items():
         m = rmap.get(c) or {}
         zt_all.setdefault(c, {"code": c, "name": r.get("name") or "", "lbc": 1,
                               "hints": (r.get("reasons") or []) + [m.get("reason") or "",
                                         m.get("tags") or "", m.get("plate") or ""],
-                              "zljlr": None})
+                              "zljlr": None, "chg": r.get("chg")})
+    for c, z in zt_all.items():
+        if z.get("chg") is None:
+            z["chg"] = (limit_rows.get(c) or {}).get("chg")
 
     def main_of(code, is_limit=False):
         """涨停票主力净额取开盘啦 r[8] 纯主力净额；其余取新浪 r0+r1。"""
@@ -1513,9 +1519,62 @@ def main(out_path="market_latest.json"):
         if k:
             extra_by_key.setdefault(k, []).append(c)
 
+    def is_limit_chg(code, chg):
+        """按板块涨跌停幅度判定是否涨停（主板10cm / 创业板科创板20cm / 北交所30cm）"""
+        if chg is None:
+            return False
+        if re.match(r"^(920|8|4)", code or ""):
+            return chg >= 29.0
+        if re.match(r"^(300|301|688|689)", code or ""):
+            return chg >= 19.0
+        return chg >= 9.5
+
+    def board_limit_rows(pb_name, key, full_zt):
+        """代表板块（概念/行业榜）的全市场涨停成分，多源合并去重：
+        ① 同花顺 block_top 精确成分；② 全市场涨停池按板块名/核心词命中（同花顺原因 + 开盘啦标签）。
+        按板块榜「全市场N家」截断，保证不串味。"""
+        if not pb_name:
+            return []
+        core = re.sub(r"(概念|板块|行业|指数|产业)$", "", pb_name)
+        kws = [pb_name]
+        if len(core) >= 2 and core != pb_name:
+            kws.append(core)
+        if len(core) >= 4:
+            kws.append(core[:2])
+        kws = [k for k in dict.fromkeys(kws) if len(k) >= 2]
+        out, got = [], set()
+
+        def add(code, name, chg, boards, label=""):
+            code = str(code or "")
+            if not code or code in got:
+                return
+            got.add(code)
+            info = stock_info(code)
+            if chg is None and info["name"] != code:
+                chg = info["chg"]
+            out.append({"code": code, "name": name or info["name"], "chg": chg or 0,
+                        "boards": boards or 1, "label": label or ""})
+
+        for r in sorted(block_limit_stocks.get(pb_name, []),
+                        key=lambda r: (-(r.get("boards") or 1), -(r.get("chg") or 0))):
+            add(r.get("code"), r.get("name"), r.get("chg"), r.get("boards"), r.get("label"))
+        zt_hit = []
+        for c, z in zt_all.items():
+            hs = [str(h) for h in (z.get("hints") or []) if h]
+            if any(k in h or h in k for k in kws for h in hs):
+                zt_hit.append(z)
+        for z in sorted(zt_hit, key=lambda z: (-(z.get("lbc") or 1), -(z.get("chg") or 0))):
+            add(z["code"], z.get("name"), z.get("chg"), z.get("lbc"))
+        if full_zt and len(out) > full_zt:
+            out = out[:full_zt]
+        return out
+
     for t in themes:
         key = t["key"]
         seen = set()
+        board_rows = board_limit_rows(t.get("board_name") or "", key, t.get("full_zt") or 0)
+        board_up = [r for r in board_rows
+                    if r["code"] in union_top30_codes or (r.get("boards") or 1) >= 2]
 
         def push(lst, code, name, chg, orig="", main=None):
             if code in seen:
@@ -1529,6 +1588,14 @@ def main(out_path="market_latest.json"):
             info = stock_info(z["code"])
             push(top, z["code"], info["name"], info["chg"], "%d连板" % z["lbc"], main_of(z["code"], True))
         hot = list(t.get("_stocks") or [])
+        hot_codes = {s["code"] for s in hot}
+        # 概念榜涨停补充：人气靠前（双榜前30）或 2 板以上的补到横线上方
+        for r in board_up:
+            if r["code"] not in hot_codes:
+                hot.append({"code": r["code"], "name": r["name"], "chg": r["chg"],
+                            "is_limit": True, "boards": r.get("boards") or 1,
+                            "label": r.get("label") or "涨停"})
+                hot_codes.add(r["code"])
         hot.sort(key=lambda s: (bool(s.get("is_limit")), s.get("boards") or 0, s["chg"]), reverse=True)
         for s in hot:
             is_lim = bool(s.get("is_limit"))
@@ -1536,28 +1603,27 @@ def main(out_path="market_latest.json"):
             orig = orig_of(s["code"]) or ("%d连板" % b if (is_lim and b >= 2) else "")
             push(top, s["code"], s["name"], s["chg"], orig, main_of(s["code"], is_lim))
 
-        # ② 横线1下：全市场涨停池该概念的涨停票（排除横线上已显示的）
+        # ② 横线下：全市场涨停池该概念的涨停票（排除横线上已显示的，与涨幅/主力净入合并展示）
         mid = []
         zt_list = sorted(zt_by_key.get(key, []),
-                         key=lambda z: (-(z.get("lbc") or 1), -stock_info(z["code"])["chg"]))
+                         key=lambda z: (-(z.get("lbc") or 1), -(z.get("chg") or 0)))
         for z in zt_list:
             info = stock_info(z["code"])
             b = z.get("lbc") or 1
+            nm = z.get("name") or info["name"]
+            ch = z.get("chg") if z.get("chg") is not None else info["chg"]
             orig = orig_of(z["code"]) or ("%d连板" % b if b >= 2 else "")
-            push(mid, z["code"], info["name"], info["chg"], orig, main_of(z["code"], True))
-        # 补齐代表板块（概念/行业榜）精确涨停成分：卡片涨停票与「全市场N家」对齐
-        # 同花顺涨停原因关键词未必覆盖板块全部涨停票（如数据要素的梅雁吉祥/榕基软件/凯恩股份），
-        # 用 block_top 精确成分补进横线1下，确保概念榜 N 家涨停在卡片内完整可见
-        pb_name = t.get("board_name") or ""
-        for r in sorted(block_limit_stocks.get(pb_name, []),
-                        key=lambda r: (-(r.get("boards") or 1), -r.get("chg", 0))):
+            push(mid, z["code"], nm, ch, orig, main_of(z["code"], True))
+        # 补齐代表板块（概念/行业榜）涨停成分：确保「所有板块榜 N 家涨停」在卡片内完整可见，
+        # 已在横线上方的票由 seen 自动跳过，不重复出现
+        for r in sorted(board_rows,
+                        key=lambda r: (-(r.get("boards") or 1), -(r.get("chg") or 0))):
             code = r.get("code") or ""
             if not code or code in seen:
                 continue
-            info = stock_info(code)
             b = r.get("boards") or 1
             orig = orig_of(code) or ("%d连板" % b if b >= 2 else "")
-            push(mid, code, r.get("name") or info["name"], info["chg"], orig, main_of(code, True))
+            push(mid, code, r.get("name"), r.get("chg"), orig, main_of(code, True))
 
         # ③ 横线2下：全市场概念全成分股（非涨停）涨幅/主力净入各 top6；
         #    push2 可用时用东财成分，断线时用当日缓存成分（已补行情/资金），再不行用补充票池
