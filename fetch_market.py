@@ -492,6 +492,12 @@ def compact_market(d):
     hn = [[x["name"], x["code"], x["lbc"], x["fbt"], x.get("zbc") or 0,
            x.get("reason_txt") or "", x.get("amount"), x.get("zljlr"), x.get("fund")]
           for x in d.get("ladder_rows", [])]
+    # 首板明细（ztfp 同款：按封板时间降序，名称带 20cm/30cm 标签）
+    # [名称, 代码, 封板时间(HHMMSS), 炸板次数, 涨停原因(含同原因计数), 封单, 板位标签]
+    fb = [[x["name"], x["code"], x["fbt"], x["zbc"], x["reason_txt"], x["fund"], x["board"]]
+          for x in d.get("first_rows", [])]
+    ctop = d.get("reason_top", [])
+    ftop = d.get("first_reason_top", [])
 
     def clean_a(s):
         s = re.sub(r"^A股\s*", "", str(s or ""))
@@ -539,6 +545,7 @@ def compact_market(d):
         "u": d["updated"][5:16], "td": (d.get("trade_date") or "")[5:],
         "iv": d.get("refresh_minutes", 5),
         "ix": ix, "db": db, "sh": shift, "th": themes, "hn": hn,
+        "fb": fb, "ctop": ctop, "ftop": ftop,
         "cp": plate(d["concepts"]), "in": plate(d["industries"]), "pn": d.get("plate_notes") or [],
         "fn": funds, "fm": fund_meta, "ov": ov, "ow": warn,
         "hk": mkt_rows(d["hk_top"]), "us": mkt_rows(d["us_top"]),
@@ -586,7 +593,31 @@ def main(out_path="market_latest.json"):
                             "fbt": x.get("fbt"), "zbc": x.get("zbc") or 0,
                             "reason_txt": reason_txt, "amount": x.get("amount"),
                             "zljlr": x.get("zljlr"), "fund": x.get("fund")})
-    print("kpl ladder %d rows, zt pool %d" % (len(ladder_rows), len(zt_pool or [])), flush=True)
+    # 首板明细与涨停原因 Top（与 ztfp 同口径）
+    def _board_tag(code):
+        if re.match(r"^(920|8|4)", code):
+            return "30cm"
+        if re.match(r"^(300|301|688|689)", code):
+            return "20cm"
+        return ""
+    first_pool = sorted([z for z in (zt_pool or []) if (z.get("lbc") or 1) == 1],
+                        key=lambda z: -(z.get("fbt") or 0))
+    _rc1 = {}
+    for x in first_pool:
+        hb = x.get("hybk") or ""
+        if hb:
+            _rc1[hb] = _rc1.get(hb, 0) + 1
+    first_rows = []
+    for x in first_pool:
+        hb = x.get("hybk") or ""
+        reason_txt = ("%s(%d)" % (hb, _rc[hb])) if hb and _rc.get(hb, 0) > 1 else hb
+        first_rows.append({"code": x["c"], "name": x["n"], "fbt": x.get("fbt"),
+                           "zbc": x.get("zbc") or 0, "reason_txt": reason_txt,
+                           "fund": x.get("fund"), "board": _board_tag(x["c"])})
+    reason_top = [[k, v] for k, v in sorted(_rc.items(), key=lambda kv: -kv[1])[:5]]
+    first_reason_top = [[k, v] for k, v in sorted(_rc1.items(), key=lambda kv: -kv[1])[:5]]
+    print("kpl ladder %d rows, first %d rows, zt pool %d" % (
+        len(ladder_rows), len(first_rows), len(zt_pool or [])), flush=True)
     for x in h1 + d1:
         x["reasons"] = reason_map.get(x["code"], [])
     apply_limit_state(ths, limit_pool)
@@ -1514,6 +1545,7 @@ def main(out_path="market_latest.json"):
         "shift": shift,
         "themes": themes,
         "ladder_rows": ladder_rows,
+        "first_rows": first_rows, "reason_top": reason_top, "first_reason_top": first_reason_top,
         "concepts": concepts, "industries": industries, "plate_notes": plate_notes,
         "funds": fund_view, "fund_meta": fund_meta,
         "overseas": overseas, "overseas_warn": warn,
