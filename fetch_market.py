@@ -498,6 +498,9 @@ def compact_market(d):
           for x in d.get("first_rows", [])]
     ctop = d.get("reason_top", [])
     ftop = d.get("first_reason_top", [])
+    kp = dict(d.get("kp") or {})
+    if not kp.get("ut"):
+        kp["ut"] = d["updated"][5:16]
 
     def clean_a(s):
         s = re.sub(r"^A股\s*", "", str(s or ""))
@@ -545,7 +548,7 @@ def compact_market(d):
         "u": d["updated"][5:16], "td": (d.get("trade_date") or "")[5:],
         "iv": d.get("refresh_minutes", 5),
         "ix": ix, "db": db, "sh": shift, "th": themes, "hn": hn,
-        "fb": fb, "ctop": ctop, "ftop": ftop,
+        "fb": fb, "ctop": ctop, "ftop": ftop, "kp": kp,
         "cp": plate(d["concepts"]), "in": plate(d["industries"]), "pn": d.get("plate_notes") or [],
         "fn": funds, "fm": fund_meta, "ov": ov, "ow": warn,
         "hk": mkt_rows(d["hk_top"]), "us": mkt_rows(d["us_top"]),
@@ -618,6 +621,40 @@ def main(out_path="market_latest.json"):
     first_reason_top = [[k, v] for k, v in sorted(_rc1.items(), key=lambda kv: -kv[1])[:5]]
     print("kpl ladder %d rows, first %d rows, zt pool %d" % (
         len(ladder_rows), len(first_rows), len(zt_pool or [])), flush=True)
+    # 顶部五张指标卡（ztfp 同口径）
+    mood = kpl_mood() or {}
+    rf = kpl_rise_fall() or {}
+    cap = kpl_capacity() or {}
+    fb_n, zt_n = len(first_rows), len(first_rows) + len(ladder_rows)
+    c2030 = [x for x in first_rows if x.get("board")]
+    c20 = sum(1 for x in c2030 if x["board"] == "20cm")
+    c30 = sum(1 for x in c2030 if x["board"] == "30cm")
+    mx = max(c2030, key=lambda x: x.get("fund") or 0) if c2030 else None
+    idx_amt = fetch_tencent(["sh000001", "sz399001", "bj899050"])
+    sh_a = idx_amt.get("sh000001", {}).get("amount") or 0
+    sz_a = idx_amt.get("sz399001", {}).get("amount") or 0
+    bj_a = idx_amt.get("bj899050", {}).get("amount") or 0
+    sh_v = round(sh_a / 1e4, 2) if sh_a else None
+    sz_v = round(sz_a / 1e4, 2) if sz_a else None
+    bj_v = round(bj_a / 1e4, 2) if bj_a else None
+    t = idx_amt.get("sh000001", {}).get("time") or ""
+    ut = ("%s-%s-%s %s:%s" % (t[:4], t[4:6], t[6:8], t[8:10], t[10:12])) if len(t) >= 12 else ""
+    amt = mood.get("amt")
+    if amt is None and (sh_v or sz_v or bj_v):
+        amt = round((sh_v or 0) + (sz_v or 0) + (bj_v or 0), 2)
+    kp = {
+        "fb": fb_n, "zt": mood.get("zt") if mood.get("zt") is not None else zt_n,
+        "dt": rf.get("dt") if rf.get("dt") is not None else mood.get("dt"),
+        "zb": rf.get("zb"),
+        "c20": c20, "c30": c30,
+        "mx": mx.get("fund") if mx else None, "mxn": mx["name"] if mx else "",
+        "up": mood.get("up"), "down": mood.get("down"),
+        "amt": amt, "prev_amt": mood.get("prev_amt"),
+        "sh": sh_v, "sz": sz_v, "bj": bj_v, "ut": ut,
+        "pred": cap.get("pred"), "pred_pct": cap.get("pct"),
+        "pred_diff": cap.get("diff"), "pred_method": "kpl" if cap else "",
+        "pred_slot": cap.get("slot") or "",
+    }
     for x in h1 + d1:
         x["reasons"] = reason_map.get(x["code"], [])
     apply_limit_state(ths, limit_pool)
@@ -1546,6 +1583,7 @@ def main(out_path="market_latest.json"):
         "themes": themes,
         "ladder_rows": ladder_rows,
         "first_rows": first_rows, "reason_top": reason_top, "first_reason_top": first_reason_top,
+        "kp": kp,
         "concepts": concepts, "industries": industries, "plate_notes": plate_notes,
         "funds": fund_view, "fund_meta": fund_meta,
         "overseas": overseas, "overseas_warn": warn,
@@ -1568,12 +1606,87 @@ def main(out_path="market_latest.json"):
 KPL_URLS = {
     'hq': 'https://apphq.longhuvip.com/w1/api/index.php',
     'whhq': 'https://apphwhq.longhuvip.com/w1/api/index.php',
+    'hwshq': 'https://apphwhq.longhuvip.com/w1/api/index.php',
     'his': 'https://apphis.longhuvip.com/w1/api/index.php',
 }
 KPL_HDR = {
     'User-Agent': 'lhb/5.13.0.9 (com.kaipanla.www; build:0; iOS 16.6.0) Alamofire/4.9.1',
     'Content-Type': 'application/x-www-form-urlencoded',
 }
+
+
+def kpl_post(params, host='hq', retries=2, timeout=8):
+    """开盘啦通用 POST，errcode=0 返回 json，否则 None。"""
+    body = {'PhoneOSNew': 1, 'apiv': 'w35'}
+    body.update(params)
+    try:
+        j = post(KPL_URLS[host], headers=KPL_HDR, data=body, retries=retries, timeout=timeout).json()
+        if str(j.get('errcode')) == '0':
+            return j
+    except Exception:
+        pass
+    return None
+
+
+def kpl_mood():
+    """开盘啦全市场情绪：涨跌家数、涨停/跌停家数、沪深京成交额（亿元）、昨日成交额。"""
+    j = kpl_post({'c': 'MarketMood', 'a': 'MoodNumCount', 'apiv': 'w43', 'VerSion': '5.22.0.2'},
+                 host='hwshq')
+    d = (j or {}).get('list') or {}
+    try:
+        up, down = int(d['SZJS']), int(d['XDJS'])
+        zt, dt = int(d['ZTJS']), int(d['DTJS'])
+        amt = round(float(d['qscln']) / 1e4, 2)
+        prev_amt = round(float(d['q_zrcs']) / 1e4, 2)
+        if up + down < 1000 or amt <= 0:
+            return None
+        return {'up': up, 'down': down, 'zt': zt, 'dt': dt, 'amt': amt, 'prev_amt': prev_amt}
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def kpl_rise_fall():
+    """开盘啦涨跌停/炸板统计：[涨停, 跌停, 自然涨停, 曾跌停, 炸板率, 炸板, 日期]。"""
+    j = kpl_post({'c': 'HomeDingPan', 'a': 'RiseFallAnalysis', 'apiv': 'w43',
+                  'VerSion': '5.22.0.2'}, host='hwshq')
+    info = ((j or {}).get('info') or [None])[0]
+    if not isinstance(info, list) or len(info) < 7:
+        return None
+    try:
+        return {'zt': int(info[0]), 'dt': int(info[1]), 'zb': int(info[5]),
+                'zbl': float(info[4]), 'day': str(info[6])}
+    except (TypeError, ValueError):
+        return None
+
+
+def kpl_capacity():
+    """开盘啦官方分钟级预测量能曲线，取不超过当前分钟的最后一条 yclnstr。"""
+    j = kpl_post({'c': 'HomeDingPan', 'a': 'MarketCapacity', 'apiv': 'w31',
+                  'PhoneOSNew': 2, 'VerSion': '5.12.0.1', 'Type': 0}, host='hq')
+    trends = (((j or {}).get('info') or {}).get('trends') or [])
+    if not isinstance(trends, list) or not trends:
+        return None
+    now = datetime.now(timezone(timedelta(hours=8)))
+    hm = now.hour * 100 + now.minute
+    row = None
+    for x in trends:
+        try:
+            t = int(str(x[0]).replace(':', ''))
+        except (IndexError, TypeError, ValueError):
+            continue
+        if t <= hm or hm >= 1500:
+            row = x
+        else:
+            break
+    if not row or len(row) < 6:
+        return None
+    m = re.search(r'(\d+(?:\.\d+)?)亿\(([+-]?[\d.]+)%,(增量|缩量)(\d+(?:\.\d+)?)亿\)', str(row[5]))
+    if not m:
+        return None
+    return {'slot': str(row[0]), 'pred': float(m.group(1)), 'pct': float(m.group(2)),
+            'diff': float(m.group(4)) * (1 if m.group(3) == '增量' else -1)}
+
+
 EM_UT = '7eea3edcaed734bea9cbfc24409ed989'
 EM_ZT_URL = 'https://push2ex.eastmoney.com/'
 EM_HDR = {'User-Agent': UA, 'Referer': 'https://quote.eastmoney.com/'}
