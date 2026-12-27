@@ -1292,7 +1292,7 @@ def main(out_path="market_latest.json"):
         "dark": f["dark"], "dark_txt": fmt_amt(f["dark"]),
         "r0": f["r0"], "r0_ok": f["r0_ok"], "signal": f["signal"], "signal_cls": f["signal_cls"],
         "label": f["label"], "boards": f["boards"],
-    } for i, f in enumerate(fund_rows[:12])]
+    } for i, f in enumerate(fund_rows[:24])]
     fund_meta = {
         "sample": len(funds),
         "inflow_n": sum(1 for f in funds.values() if f["main"] > 0),
@@ -1545,6 +1545,19 @@ def main(out_path="market_latest.json"):
             b = z.get("lbc") or 1
             orig = orig_of(z["code"]) or ("%d连板" % b if b >= 2 else "")
             push(mid, z["code"], info["name"], info["chg"], orig, main_of(z["code"], True))
+        # 补齐代表板块（概念/行业榜）精确涨停成分：卡片涨停票与「全市场N家」对齐
+        # 同花顺涨停原因关键词未必覆盖板块全部涨停票（如数据要素的梅雁吉祥/榕基软件/凯恩股份），
+        # 用 block_top 精确成分补进横线1下，确保概念榜 N 家涨停在卡片内完整可见
+        pb_name = t.get("board_name") or ""
+        for r in sorted(block_limit_stocks.get(pb_name, []),
+                        key=lambda r: (-(r.get("boards") or 1), -r.get("chg", 0))):
+            code = r.get("code") or ""
+            if not code or code in seen:
+                continue
+            info = stock_info(code)
+            b = r.get("boards") or 1
+            orig = orig_of(code) or ("%d连板" % b if b >= 2 else "")
+            push(mid, code, r.get("name") or info["name"], info["chg"], orig, main_of(code, True))
 
         # ③ 横线2下：全市场概念全成分股（非涨停）涨幅/主力净入各 top6；
         #    push2 可用时用东财成分，断线时用当日缓存成分（已补行情/资金），再不行用补充票池
