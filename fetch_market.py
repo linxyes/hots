@@ -499,7 +499,9 @@ def compact_market(d):
               f.get("ming_txt") or "--", f.get("concept") or ""] for f in d["funds"]]
     fm = d.get("fund_meta") or {}
     fund_meta = [fm.get("sample", 0), fm.get("inflow_n", 0), fm.get("ok_n", 0),
-                 fmt_amt(fm.get("main_sum")), fm.get("concept_top") or []]
+                 fmt_amt(fm.get("main_sum")), fm.get("concept_top") or [],
+                 [fm.get("zt_n", 0), fm.get("dt_n", 0), fm.get("outflow_n", 0),
+                  fmt_amt(fm.get("main_sum"))]]
 
     # 顶部连板天梯：ztfp 同款开盘啦涨停池 lbc>=2 表格行
     # [名称, 代码, 连板数, 首封(HHMMSS), 炸板次数, 涨停原因(含同原因计数), 成交额, 主力净额, 封单]
@@ -706,15 +708,25 @@ def main(out_path="market_latest.json"):
     h1_by = {x["code"]: x for x in h1}
     d1_by = {x["code"]: x for x in d1}
     em30 = em[:30]
-    # 资金透视样本 = 1h热榜100 ∪ 24h热榜100 ∪ 东财人气100 ∪ 全市场涨停池（去重、不含 ST）
+    # 全市场跌停池（东财 getTopicDTPool），并入样本以体现资金净流入/流出的公平性
+    dt_codes = em_dt_rows(_qdate or zt_ds)
+    dt_set = set(dt_codes)
+    # 资金透视样本 = 1h热榜100 ∪ 24h热榜100 ∪ 东财人气100 ∪ 全市场涨停池 ∪ 全市场跌停池（去重、不含 ST）
     zt_names = {c: (r.get("name") or "") for c, r in limit_rows.items()}
     for c, r in (em_zt or {}).items():
         zt_names.setdefault(c, r.get("n") or "")
     for z in (zt_pool or []):
         zt_names.setdefault(z["c"], z.get("n") or "")
     pool_codes = [x["code"] for x in h1 + d1 + em]
+    zt_set = set()
     for c, nm in zt_names.items():
-        if c not in pool_codes and not is_st_name(nm):
+        if is_st_name(nm):
+            continue
+        zt_set.add(c)
+        if c not in pool_codes:
+            pool_codes.append(c)
+    for c in dt_codes:
+        if c not in pool_codes:
             pool_codes.append(c)
     pool_codes = list(dict.fromkeys(pool_codes))
 
@@ -729,7 +741,7 @@ def main(out_path="market_latest.json"):
     quotes = fetch_tencent(qq_codes)
     print("quotes %d %.1fs" % (len(quotes), time.time() - t0))
 
-    # 资金流（样本 = 三榜100 ∪ 全市场涨停池）
+    # 资金流（样本 = 三榜100 ∪ 全市场涨停池 ∪ 全市场跌停池）
     fund_codes = pool_codes
     funds_raw = fetch_funds(fund_codes)
     # 板块榜独占个股（如 *ST宝馨）补主力净额，仅用于卡片横线/统计，不进资金透视样本池
@@ -775,6 +787,8 @@ def main(out_path="market_latest.json"):
         else:
             sig, cls = "主力流出", "out"
         info = stock_info(code)
+        if is_st_name(info["name"]):
+            continue
         hx = h1_by.get(code) or d1_by.get(code)
         funds[code] = {
             "code": code, "name": info["name"], "price": round(q["price"], 2),
@@ -1380,19 +1394,24 @@ def main(out_path="market_latest.json"):
         r["concept"] = concept_of(r["code"])
 
     # ---------- 资金透视 ----------
+    # 涨停股已买不到，展示列表排除涨停；左栏主板 12 只、右栏创业板 12 只，各按真主力净额降序
     fund_rows = sorted(funds.values(), key=lambda f: -f["main"])
-    fund_view = [{
-        "rank": i + 1, "code": f["code"], "name": f["name"], "price": f["price"], "chg": f["chg"],
-        "main": f["main"], "main_txt": fmt_amt(f["main"]), "ming_txt": fmt_amt(f["ming"]),
-        "dark": f["dark"], "dark_txt": fmt_amt(f["dark"]),
-        "r0": f["r0"], "r0_ok": f["r0_ok"], "signal": f["signal"], "signal_cls": f["signal_cls"],
-        "label": f["label"], "boards": f["boards"], "concept": concept_of(f["code"]),
-    } for i, f in enumerate(fund_rows[:24])]
+    def fund_row(f, rank):
+        return {
+            "rank": rank, "code": f["code"], "name": f["name"], "price": f["price"], "chg": f["chg"],
+            "main": f["main"], "main_txt": fmt_amt(f["main"]), "ming_txt": fmt_amt(f["ming"]),
+            "dark": f["dark"], "dark_txt": fmt_amt(f["dark"]),
+            "r0": f["r0"], "r0_ok": f["r0_ok"], "signal": f["signal"], "signal_cls": f["signal_cls"],
+            "label": f["label"], "boards": f["boards"], "concept": concept_of(f["code"]),
+        }
+    rank_by_code = {f["code"]: i + 1 for i, f in enumerate(fund_rows)}
+    buyable = [f for f in fund_rows if f["code"] not in zt_set]
+    main12 = [f for f in buyable if re.match(r"^(?:60|00)\d{4}$", f["code"])][:12]
+    cyb12 = [f for f in buyable if re.match(r"^30\d{4}$", f["code"])][:12]
+    fund_view = [fund_row(f, rank_by_code[f["code"]]) for f in main12 + cyb12]
     # 资金透视「概念Top」统计：按全样本（非 ST）归属概念汇总只数与主力净额合计
     concept_stat = {}
     for f in funds.values():
-        if is_st_name(f["name"]):
-            continue
         cn = concept_of(f["code"])
         if not cn:
             continue
@@ -1403,7 +1422,10 @@ def main(out_path="market_latest.json"):
                          key=lambda kv: (-kv[1][1], -kv[1][0], kv[0]))[:6]
     fund_meta = {
         "sample": len(funds),
+        "zt_n": sum(1 for c in funds if c in zt_set),
+        "dt_n": sum(1 for c in funds if c in dt_set),
         "inflow_n": sum(1 for f in funds.values() if f["main"] > 0),
+        "outflow_n": sum(1 for f in funds.values() if f["main"] < 0),
         "ok_n": sum(1 for f in funds.values() if f["r0_ok"]),
         "main_sum": sum(f["main"] for f in funds.values()),
         "concept_top": [[nm, v[0], fmt_amt(v[1])] for nm, v in concept_top],
@@ -2112,6 +2134,26 @@ def em_zt_rows(date=None):
         if rows:
             return rows, qd
     return {}, ''
+
+
+def em_dt_rows(date=None):
+    """东财全市场跌停池代码列表，按指定交易日回退最近有数据的交易日；失败返回 []。"""
+    def _one(ds):
+        _tc, codes = em_pool('getTopicDTPool', 'fund:asc', ds)
+        return codes if _tc else []
+    if date:
+        got = _one(date)
+        if got:
+            return got
+    today = datetime.now(timezone(timedelta(hours=8))).date()
+    for back in range(0, 16):
+        ds = (today - timedelta(days=back)).strftime('%Y%m%d')
+        if back > 0 and datetime.strptime(ds, '%Y%m%d').weekday() >= 5:
+            continue
+        got = _one(ds)
+        if got:
+            return got
+    return []
 
 
 def em_pool(ep, sort, date):
