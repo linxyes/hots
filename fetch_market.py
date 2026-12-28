@@ -475,7 +475,8 @@ def compact_market(d):
             amt = r.get("main_amt")
             out.append([r["name"], r2(r["chg"]), r.get("label") or "",
                         1 if (mv is not None and mv > 0) else (0 if mv is not None else 2),
-                        r.get("orig") or "", None if amt is None else round(amt)])
+                        r.get("orig") or "", None if amt is None else round(amt),
+                        r.get("code") or ""])
         return out
     themes = []
     for t in d["themes"]:
@@ -1629,7 +1630,7 @@ def main(out_path="market_latest.json"):
 
     def mk_chip(code, name, chg, orig="", main=None):
         fd = 1 if (main is not None and main > 0) else (0 if main is not None else None)
-        return {"name": name or code, "chg": round(float(chg or 0), 2),
+        return {"code": code, "name": name or code, "chg": round(float(chg or 0), 2),
                 "label": orig or "", "main": fd, "orig": orig or "",
                 "main_amt": None if main is None else round(main)}
 
