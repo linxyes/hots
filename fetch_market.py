@@ -308,34 +308,6 @@ def fetch_block_limit_stocks():
     return out
 
 
-def fetch_continuous(days=6):
-    """同花顺连板天梯 continuous_limit_up：{code: {"height": int, "name": str}}，真实连续涨停高度
-    按最近一个有数据的交易日回退；失败静默降级为空。
-    """
-    base = "https://data.10jqka.com.cn/dataapi/limit_up/continuous_limit_up"
-    head = {"User-Agent": "Mozilla/5.0", "Referer": "https://data.10jqka.com.cn/"}
-    today = datetime.now(timezone(timedelta(hours=8))).date()
-    dates = [(today - timedelta(days=i)).strftime("%Y%m%d") for i in range(days)]
-    def one(ds):
-        try:
-            j = get("%s?date=%s" % (base, ds), headers=head, retries=1, timeout=10).json()
-            return j.get("data") or []
-        except Exception:
-            return []
-    with ThreadPoolExecutor(6) as ex:
-        for rows in ex.map(one, dates):
-            if rows:
-                out = {}
-                for g in rows:
-                    h = int(g.get("height") or 0)
-                    for x in (g.get("code_list") or []):
-                        c = x.get("code", "")
-                        if c and h >= 2:
-                            out[c] = {"height": h, "name": x.get("name") or ""}
-                return out
-    return {}
-
-
 def apply_limit_state(ths, pool):
     """涨停状态一律以同花顺当日涨停池为准；热度榜的 popularity_tag 是历史连板标签，不能当今日涨停"""
     for key in ("h1", "d1"):
@@ -833,9 +805,6 @@ def main(out_path="market_latest.json"):
     r24 = {x["code"]: x["rank"] for x in d1}
     top1 = {x["code"] for x in h1 if x["rank"] <= 30}
     top24 = {x["code"] for x in d1 if x["rank"] <= 30}
-
-    def chg_of(c):
-        return stock_info(c)["chg"]
 
     def boards_of(c):
         x = h1_by.get(c) or d1_by.get(c)
@@ -2469,10 +2438,6 @@ def tx_quotes(codes):
         except Exception:
             pass
     return out
-
-
-def _mmdd(key):
-    return key[4:6] + '-' + key[6:8] if key and len(key) == 8 else ''
 
 
 def _archive_key(u, td):
