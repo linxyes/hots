@@ -272,8 +272,10 @@ if(n>=12){clearInterval(polling);polling=0;}
 },10000);
 }
 function dispatch(){
+if(window._ld&&Date.now()-window._ld<60000){note('刚已触发抓取，请等待约 3 分钟，勿重复点击');return;}
 var t=pat();
 if(!t){$('cf').classList.add('on');$('tst').textContent='未设置';note('请先在上方填入令牌，之后点「刷新」即可重新抓取');return;}
+window._ld=Date.now();
 fetch('https://api.github.com/repos/linxyes/hots/actions/workflows/update-market.yml/dispatches',{
 method:'POST',headers:{'Authorization':'Bearer '+t,'Accept':'application/vnd.github+json','Content-Type':'application/json'},
 body:'{"ref":"main"}'}).then(function(r){
@@ -352,7 +354,7 @@ var snap=arcToSnap(ARC[key],key);renderAll(snap);renderReview(ARC,snap);$('upd')
 $('next').textContent='历史快照 · 不自动刷新';curU=su;curD=sd;}
 function loadArchive(){fetch('archive.json?ts='+Date.now(),{cache:'no-store'}).then(function(r){return r.ok?r.json():null}).then(function(a){if(a&&typeof a==='object'){ARC=a;fillDays();if($('daySel').value)showDay($('daySel').value);else renderReview(ARC,LIVE||curD)}}).catch(function(){})}
 $('daySel').addEventListener('change',function(){showDay(this.value)});
-$('rb').addEventListener('click',function(){$('daySel').value='';load(true);dispatch();});
+$('rb').addEventListener('click',function(){$('daySel').value='';lastAuto=Date.now();load(true);dispatch();});
 $('cfg').addEventListener('click',function(){var on=$('cf').classList.toggle('on');if(on)$('tst').textContent=pat()?'已设置':'未设置';});
 $('ts').addEventListener('click',function(){var v=$('tk').value.trim();if(!v){note('请输入令牌');return;}try{localStorage.setItem('mk_pat',v)}catch(e){note('浏览器不允许保存');return;}$('tk').value='';$('cf').classList.remove('on');note('已保存到本机，点「刷新」即可重新抓取');});
 $('tc').addEventListener('click',function(){try{localStorage.removeItem('mk_pat')}catch(e){}$('tk').value='';note('已清除本机令牌');});
