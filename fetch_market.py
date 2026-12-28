@@ -706,21 +706,17 @@ def main(out_path="market_latest.json"):
     h1_by = {x["code"]: x for x in h1}
     d1_by = {x["code"]: x for x in d1}
     em30 = em[:30]
-    # 资金透视样本 = 1h 热榜 100 ∪ 全市场涨停池（去重，不含 ST），不再叠加东财/24h 转榜等嵌套来源
+    # 资金透视样本 = 1h热榜100 ∪ 24h热榜100 ∪ 东财人气100 ∪ 全市场涨停池（去重、不含 ST）
     zt_names = {c: (r.get("name") or "") for c, r in limit_rows.items()}
     for c, r in (em_zt or {}).items():
         zt_names.setdefault(c, r.get("n") or "")
     for z in (zt_pool or []):
         zt_names.setdefault(z["c"], z.get("n") or "")
-    pool_codes = [x["code"] for x in h1]
+    pool_codes = [x["code"] for x in h1 + d1 + em]
     for c, nm in zt_names.items():
         if c not in pool_codes and not is_st_name(nm):
             pool_codes.append(c)
-    # 双榜前30 中不在样本内的票只补行情/资金，供双榜概念与卡片主力使用（不进资金透视样本）
-    extra_codes = []
-    for x in list(em30) + list(d1[:30]):
-        if x["code"] not in pool_codes and x["code"] not in extra_codes:
-            extra_codes.append(x["code"])
+    pool_codes = list(dict.fromkeys(pool_codes))
 
     # 海外龙头池
     US_POOL = ["NVDA", "AMD", "MU", "SKHY", "SNDK", "TSM", "INTC", "LITE", "GOOGL", "MSFT", "ORCL",
@@ -729,12 +725,12 @@ def main(out_path="market_latest.json"):
     HK_POOL = ["00981", "01347", "00700", "09988", "01024", "03308", "06869", "09660", "02513", "00100",
                "09880", "09868", "01810", "09992", "03690", "02269", "01801", "06160", "02228", "01211",
                "03750", "00020"]
-    qq_codes = [to_qq(c) for c in pool_codes + extra_codes] + ["us" + c for c in US_POOL] + ["hk" + c for c in HK_POOL]
+    qq_codes = [to_qq(c) for c in pool_codes] + ["us" + c for c in US_POOL] + ["hk" + c for c in HK_POOL]
     quotes = fetch_tencent(qq_codes)
     print("quotes %d %.1fs" % (len(quotes), time.time() - t0))
 
-    # 资金流（样本 = top100 ∪ 涨停池；extra 仅补资金供卡片使用）
-    fund_codes = pool_codes + extra_codes
+    # 资金流（样本 = 三榜100 ∪ 全市场涨停池）
+    fund_codes = pool_codes
     funds_raw = fetch_funds(fund_codes)
     # 板块榜独占个股（如 *ST宝馨）补主力净额，仅用于卡片横线/统计，不进资金透视样本池
     _miss_block = [c for c in block_meta if c not in funds_raw]

@@ -194,7 +194,7 @@ $('ib').innerHTML=plateRows(d.in);
 const FSIG=[['大小双流入','in'],['大单主导','in'],['小单承接','warn'],['主力流出','out']];
 function renderFn(d){
 var fm=d.fm||[];
-$('fc').textContent='';
+$('fc').textContent=fm[0]?'样本'+fm[0]+'只':'';
 var fct=fm[4]||[];
 $('fct').innerHTML=fct.length?'<span class="tt">概念Top</span>'+fct.map(x=>'<span class="it">'+esc(x[0])+'<b>'+x[1]+'只</b><em class="'+scl(x[2])+'">'+esc(x[2])+'</em></span>').join(''):'';
 var arr=d.fn||[],half=Math.ceil(arr.length/2);
