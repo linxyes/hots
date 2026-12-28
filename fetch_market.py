@@ -545,8 +545,8 @@ def compact_market(d):
         refs = []
         for it in items:
             t = tmap.get(it["theme"], {})
-            refs.append("%s 样本内%d涨停·最高%d板" % (t.get("name", it["theme"]),
-                                                 t.get("limits", 0), t.get("max_board", 0)))
+            refs.append("%s 样本内%d涨停" % (t.get("name", it["theme"]),
+                                             t.get("limits", 0)))
         ref = "、".join(refs) + " · " + hint
         note = re.sub(r"\s+", " ", o["note"]).strip()
         ov.append([o["theme"], sig, avg, chips, clean_a(o["a_detail"]),
@@ -1268,12 +1268,12 @@ def main(out_path="market_latest.json"):
                 "概念榜" if from_concept else "行业榜", pb["rank"], pb["name"], pb["chg"], pb["zt"]))
         if inds:
             parts.append("行业榜 %s" % "、".join("#%d %s" % (i["rank"], i["name"]) for i in inds))
-        parts.append("1h热榜100只中概念/涨停原因命中该题材组%d只：%d席双榜前30、%d家涨停（最高%d板）" % (len(stocks), seats, limits, max_board))
+        parts.append("1h热榜100只中概念/涨停原因命中该题材组%d只：%d席双榜前30、%d家涨停" % (len(stocks), seats, limits))
         parts.append("主力合计%s、%d/%d只净流入" % (fmt_amt(main_sum), inflow_cnt, len(stocks)))
         logic = "；".join(parts) + "。"
         avg_chg = sum(s["chg"] for s in stocks) / len(stocks) if stocks else 0
         concl = make_concl(seats, limits, max_board, main_sum, rating_v, avg_chg, pb)
-        breakdown = "强度评分 %d/100 = 席位 %d/10×20 + 涨停 %d/15×25 + 最高 %d/7板×10 + 资金方向 %d/5 + 净流入 %d/15×15 + 板块共振 %.1f/25" % (
+        breakdown = "强度评分 %d/100 = 席位 %d/10×20 + 涨停 %d/15×25 + 连板 %d/7板×10 + 资金方向 %d/5 + 净流入 %d/15×15 + 板块共振 %.1f/25" % (
             rating_v, seats, limits, max_board, 5 if fund_dir > 0 else 0, inflow_cnt, board_v)
         themes_all.append({
             "key": g["key"], "name": g["name"], "aliases": aliases,
@@ -1513,8 +1513,8 @@ def main(out_path="market_latest.json"):
         focus_avg = round(sum(o["pct"] for o in focus_ov) / len(focus_ov), 2) if focus_ov else None
         is_store_warn = (t["key"] == "芯片存储" or "存储" in title) and focus_avg is not None and focus_avg <= -0.5 and strong_a
         rep0 = t["reps"][0] if t["reps"] else None
-        a_detail = "A股 %s %+.2f%%（样本） · 涨停 %d 家 · 最高 %d 板%s" % (
-            t["name"], t["sample_chg"], t["limits"], t["max_board"],
+        a_detail = "A股 %s %+.2f%%（样本） · 涨停 %d 家%s" % (
+            t["name"], t["sample_chg"], t["limits"],
             (" · 代表 %s %+.2f%%" % (rep0["name"], rep0["chg"])) if rep0 else "")
         overseas.append({
             "theme": t["name"], "title": title, "signal": sig, "cls": cls,
@@ -1873,7 +1873,7 @@ def main(out_path="market_latest.json"):
         t["limit_badge"] = "%d家涨停" % limits_f
         t["rating"] = rating_f
         t["score"] = seats_f * 2 + limits_f * 3 + mb_f + fund_dir_f + inflow_f
-        t["breakdown"] = ("强度评分 %d/100 = 席位 %d/10×20 + 涨停 %d/15×25 + 最高 %d/7板×10 "
+        t["breakdown"] = ("强度评分 %d/100 = 席位 %d/10×20 + 涨停 %d/15×25 + 连板 %d/7板×10 "
                           "+ 资金方向 %d/5 + 净流入 %d/15×15 + 板块共振 %.1f/25" % (
                               rating_f, seats_f, limits_f, mb_f,
                               5 if fund_dir_f > 0 else 0, inflow_f, board_v))
@@ -1884,8 +1884,8 @@ def main(out_path="market_latest.json"):
                 "概念榜" if bv[4] else "行业榜", bv[0], bv[3], bv[1], bv[2]))
         if t.get("inds"):
             lparts.append("行业榜 %s" % "、".join("#%d %s" % (i["rank"], i["name"]) for i in t["inds"]))
-        lparts.append("样本%d只（热榜100相关 ∪ 双榜前30 ∪ 全市场涨停）：%d席双榜前30、%d家涨停（最高%d板）" % (
-            disp_n, seats_f, limits_f, mb_f))
+        lparts.append("样本%d只（热榜100相关 ∪ 双榜前30 ∪ 全市场涨停）：%d席双榜前30、%d家涨停" % (
+            disp_n, seats_f, limits_f))
         lparts.append("主力合计%s、%d/%d只净流入" % (fmt_amt(main_sum_f), inflow_f, disp_n))
         t["logic"] = "；".join(lparts) + "。"
 
@@ -1907,7 +1907,7 @@ def main(out_path="market_latest.json"):
         "funds": fund_view, "fund_meta": fund_meta,
         "overseas": overseas, "overseas_warn": warn,
         "hk_top": hk_top, "us_top": us_top,
-        "formula": "强度评分(单条满分100) = 席位(展示股中双榜前30，10席封顶/20分) + 涨停(展示股涨停，15家封顶/25分) + 最高连板(展示股最高板，7板封顶/10分) + 资金方向(主力合计>0得5分) + 净流入只数(展示股主力为正，15只封顶/15分) + 板块共振(榜单排名5分+涨跌幅15分下跌扣分+全市场涨停5分仅上涨计入+启动加成5分，满分25分)，6因子权重合计100，统计样本=1h热榜100相关 ∪ 双榜前30 ∪ 全市场涨停（不含卡片底部虚线下的跟风票），统一按该样本计算",
+        "formula": "强度评分(单条满分100) = 席位(展示股中双榜前30，10席封顶/20分) + 涨停(展示股涨停，15家封顶/25分) + 连板高度(展示股连板，7板封顶/10分) + 资金方向(主力合计>0得5分) + 净流入只数(展示股主力为正，15只封顶/15分) + 板块共振(榜单排名5分+涨跌幅15分下跌扣分+全市场涨停5分仅上涨计入+启动加成5分，满分25分)，6因子权重合计100，统计样本=1h热榜100相关 ∪ 双榜前30 ∪ 全市场涨停（不含卡片底部虚线下的跟风票），统一按该样本计算",
     }
     data = compact_market(data)
     with open(out_path, "w", encoding="utf-8") as f:
