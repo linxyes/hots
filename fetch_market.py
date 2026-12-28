@@ -604,7 +604,8 @@ def main(out_path="market_latest.json"):
     zt_ds = (trade_date or "").replace("-", "") or None
     em_zt, _qdate = em_zt_rows(zt_ds)
     zbc_map = {c: (r.get("zbc") or 0) for c, r in em_zt.items()}
-    zt_pool = kpl_zt_pool(rmap, zbc_map)
+    lbc_map = {c: (r.get("lbc") or 1) for c, r in em_zt.items()}
+    zt_pool = kpl_zt_pool(rmap, zbc_map, lbc_map)
     if not zt_pool and em_zt:
         zt_pool = [{"c": c, "n": r.get("n") or "", "lbc": r.get("lbc") or 1,
                     "fbt": r.get("fbt"), "zbc": r.get("zbc") or 0,
@@ -2013,10 +2014,12 @@ def kpl_ep_to_hhmmss(ts):
     return int(t.strftime('%H%M%S'))
 
 
-def kpl_zt_pool(rmap=None, zbc_map=None):
+def kpl_zt_pool(rmap=None, zbc_map=None, lbc_map=None):
     """开盘啦涨停个股明细（PidType 1..5，脏行剔除；ST 不另行过滤），与 ztfp 同款口径。
-    成交额来自明细第 11 位、主力净额来自第 8 位；炸板次数用东财涨停池同代码补齐。"""
-    rmap, zbc_map = rmap or {}, zbc_map or {}
+    成交额来自明细第 11 位、主力净额来自第 8 位；炸板次数用东财涨停池同代码补齐。
+    连板数用东财涨停池同代码 lbc 校准（开盘啦复盘连板数盘中滞后，2 板仍标「首板」1）；
+    东财缺失时退开盘啦 rmap.lbc 与 PidType 分组（1 首板 / 2 二板 / 3 三板）。"""
+    rmap, zbc_map, lbc_map = rmap or {}, zbc_map or {}, lbc_map or {}
     out = []
     for pid in range(1, 6):
         body = {'PhoneOSNew': 1, 'apiv': 'w39', 'VerSion': '5.18.0.2', 'Order': 0,
@@ -2036,8 +2039,9 @@ def kpl_zt_pool(rmap=None, zbc_map=None):
             c = str(r[0])
             m = rmap.get(c, {})
             tags = m.get('reason') or r[12] or r[5] or ''
+            pid_lb = pid if pid in (1, 2, 3) else 1  # PidType 1 首板 / 2 二板 / 3 三板
             out.append({
-                'c': c, 'n': str(r[1] or ''), 'lbc': m.get('lbc') or pid,
+                'c': c, 'n': str(r[1] or ''), 'lbc': lbc_map.get(c) or max(m.get('lbc') or 1, pid_lb),
                 'fbt': kpl_ep_to_hhmmss(r[4]), 'lbt': kpl_ep_to_hhmmss(r[4]),
                 'fund': m.get('fund') if m.get('fund') is not None else r[6],
                 'hybk': str(r[5] or ''), 'zbc': zbc_map.get(c, 0),
