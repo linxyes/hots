@@ -598,7 +598,6 @@ def main(out_path="market_latest.json"):
         _arr = block_limit_stocks.get(_p["name"])
         if _arr is not None and _p.get("zt"):
             _p["zt"] = len(_arr)
-    continuous = fetch_continuous()
     # 顶部连板天梯：ztfp 同款开盘啦涨停池 lbc>=2（含首封/炸板/涨停原因/成交额/主力净额/封单）
     _kpl_top, rmap = kpl_plate_rmap()
     zt_ds = (trade_date or "").replace("-", "") or None
@@ -707,17 +706,21 @@ def main(out_path="market_latest.json"):
     h1_by = {x["code"]: x for x in h1}
     d1_by = {x["code"]: x for x in d1}
     em30 = em[:30]
-    pool_codes = []
-    for x in h1: pool_codes.append(x["code"])
-    for x in em30:
-        if x["code"] not in h1_by: pool_codes.append(x["code"])
-    for x in d1[:30]:
-        if x["code"] not in h1_by and x["code"] not in pool_codes: pool_codes.append(x["code"])
-    # 连板天梯全部个股纳入行情与资金池，保证连板股都有涨幅和主力入/出标签
-    for c in continuous:
-        if c not in h1_by and c not in pool_codes:
+    # 资金透视样本 = 1h 热榜 100 ∪ 全市场涨停池（去重，不含 ST），不再叠加东财/24h 转榜等嵌套来源
+    zt_names = {c: (r.get("name") or "") for c, r in limit_rows.items()}
+    for c, r in (em_zt or {}).items():
+        zt_names.setdefault(c, r.get("n") or "")
+    for z in (zt_pool or []):
+        zt_names.setdefault(z["c"], z.get("n") or "")
+    pool_codes = [x["code"] for x in h1]
+    for c, nm in zt_names.items():
+        if c not in pool_codes and not is_st_name(nm):
             pool_codes.append(c)
-    pool_codes = list(dict.fromkeys(pool_codes))
+    # 双榜前30 中不在样本内的票只补行情/资金，供双榜概念与卡片主力使用（不进资金透视样本）
+    extra_codes = []
+    for x in list(em30) + list(d1[:30]):
+        if x["code"] not in pool_codes and x["code"] not in extra_codes:
+            extra_codes.append(x["code"])
 
     # 海外龙头池
     US_POOL = ["NVDA", "AMD", "MU", "SKHY", "SNDK", "TSM", "INTC", "LITE", "GOOGL", "MSFT", "ORCL",
@@ -726,12 +729,12 @@ def main(out_path="market_latest.json"):
     HK_POOL = ["00981", "01347", "00700", "09988", "01024", "03308", "06869", "09660", "02513", "00100",
                "09880", "09868", "01810", "09992", "03690", "02269", "01801", "06160", "02228", "01211",
                "03750", "00020"]
-    qq_codes = [to_qq(c) for c in pool_codes] + ["us" + c for c in US_POOL] + ["hk" + c for c in HK_POOL]
+    qq_codes = [to_qq(c) for c in pool_codes + extra_codes] + ["us" + c for c in US_POOL] + ["hk" + c for c in HK_POOL]
     quotes = fetch_tencent(qq_codes)
     print("quotes %d %.1fs" % (len(quotes), time.time() - t0))
 
-    # 资金流
-    fund_codes = pool_codes
+    # 资金流（样本 = top100 ∪ 涨停池；extra 仅补资金供卡片使用）
+    fund_codes = pool_codes + extra_codes
     funds_raw = fetch_funds(fund_codes)
     # 板块榜独占个股（如 *ST宝馨）补主力净额，仅用于卡片横线/统计，不进资金透视样本池
     _miss_block = [c for c in block_meta if c not in funds_raw]
@@ -1323,23 +1326,55 @@ def main(out_path="market_latest.json"):
     print("themes all:", [(t["key"], t["name"], t["rating"], t["seats"], t["limits"], t["max_board"]) for t in themes_all[:9]])
 
     # ---------- 个股概念标签（双榜整合 / 主力资金透视 概念列） ----------
-    board_name_set = {p["name"] for p in ths["concept"]}
+    # 优先取同花顺精确概念与涨停原因：
+    # ① 同花顺热榜概念标签命中概念/行业榜（按榜单排名）
+    # ② 同花顺涨停池当日原因 / 开盘啦涨停原因命中概念/行业榜（含子串，归一为规范板块名）
+    # ③ 同花顺 block_top 概念/行业榜精确涨停成分
+    # ④ 同花顺热榜概念标签首个 ⑤ 涨停原因首个 ⑥ 题材组归属
+    board_list = ths["concept"] + ths["industry"]
+    board_order = {p["name"]: i for i, p in enumerate(board_list)}
+    board_name_set = set(board_order)
     key_disp = {g["key"]: g["name"] for g in groups}
+    precise_board = {}
+    for p in board_list:
+        for r in block_limit_stocks.get(p["name"], []):
+            precise_board.setdefault(r["code"], p["name"])
+
+    def board_hit(words):
+        """涨停原因词命中概念/行业榜（优先精确相等，其次子串），归一为榜内规范板块名"""
+        ws = [str(w).strip() for w in (words or []) if w and str(w).strip()]
+        for w in ws:
+            if w in board_order:
+                return w
+        for w in ws:
+            if len(w) < 2:
+                continue
+            hit = [bn for bn in board_name_set if bn in w or w in bn]
+            if hit:
+                return min(hit, key=lambda bn: board_order[bn])
+        return ""
 
     def concept_of(code):
-        """优先同花顺概念热门标签（命中概念榜的优先），其次涨停原因，最后回退所属题材组名"""
         x = h1_by.get(code) or d1_by.get(code) or {}
-        cts = [c for c in (x.get("concepts") or []) if c]
-        if cts:
-            hit = [c for c in cts if c in board_name_set]
-            return str((hit or cts)[0])
-        m = rmap.get(code) or {}
-        for v in (m.get("reason"), m.get("plate"), m.get("tags")):
-            if v:
-                return str(v)
+        cts = [str(c) for c in (x.get("concepts") or []) if c]
+        hit = [c for c in cts if c in board_name_set]
+        if hit:
+            return min(hit, key=lambda c: board_order[c])
         lr = limit_rows.get(code) or {}
-        if lr.get("reasons"):
-            return str(lr["reasons"][0])
+        m = rmap.get(code) or {}
+        reason_words = list(lr.get("reasons") or []) + [m.get("reason"), m.get("plate"), m.get("tags")]
+        v = board_hit(reason_words)
+        if v:
+            return v
+        b = precise_board.get(code)
+        if b:
+            return b
+        if cts:
+            return cts[0]
+        for v in reason_words:
+            s = str(v or "").strip()
+            if s:
+                return s
         k = owner.get(code)
         if k and k in key_disp:
             return str(key_disp[k])
@@ -1748,7 +1783,8 @@ def main(out_path="market_latest.json"):
         pool = []
 
         def push_pool(code, name, chg, main):
-            if not code or code in seen:
+            # 跟风观察只要主板与创业板，排除科创板(688/689)与北交所(8/4/920)
+            if not code or not re.match(r"^(?:60|00|30)\d{4}$", str(code)) or code in seen:
                 return
             info = stock_info(code)
             if is_st_name(name or info["name"]):
