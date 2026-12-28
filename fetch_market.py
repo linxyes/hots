@@ -206,9 +206,21 @@ GROUP_RULES = [
     ("金融", ["券商", "银行", "保险", "多元金融", "房地产"]),
 ]
 
+# 跨行业子串误命中排除：如「消费电子概念」属电子/科技，不能归到大消费（预制菜/旅游/食品）组
+TAG_EXCLUDE = {
+    "消费": ("消费电子", "电子消费", "消费级", "消费类"),
+}
+
+def kw_hit(tag, key, kws):
+    """题材关键词命中并排除跨行业串味标签"""
+    t = str(tag or "")
+    if any(bad in t for bad in TAG_EXCLUDE.get(key, ())):
+        return False
+    return any(k in t for k in kws)
+
 def is_theme_tag(t, concept_board=None, industry_map=None):
     """涨停原因题材词：命中题材组或板块榜才算有效题材，避免个股描述词污染"""
-    if any(k in t for _k, kws in GROUP_RULES for k in kws):
+    if any(kw_hit(t, _k, kws) for _k, kws in GROUP_RULES):
         return True
     return bool((concept_board and t in concept_board) or (industry_map and t in industry_map))
 
@@ -673,6 +685,10 @@ def main(out_path="market_latest.json"):
         p = (x.get("pop") or "").strip()
         if x["code"] not in orig_tag and re.search(r"(\d+)天(\d+)板|(\d+)连板", p):
             orig_tag[x["code"]] = p
+    # 连板天梯口径权重最高：连板天数与标签统一以开盘啦 lbc 为准（如天融信 3连板，不用历史累计「9天5板」）
+    ladder_lbc = {z["code"]: z["lbc"] for z in ladder_rows}
+    for code, lbc in ladder_lbc.items():
+        orig_tag[code] = "%d连板" % lbc
     def orig_of(code):
         return orig_tag.get(code, "")
     h1_lim = sum(1 for x in h1 if x["is_limit"])
@@ -965,10 +981,10 @@ def main(out_path="market_latest.json"):
 
     group_defs = []
     for key, kws in GROUP_RULES:
-        tags = {t for t in all_tags if any(k in t for k in kws)}
+        tags = {t for t in all_tags if kw_hit(t, key, kws)}
         # 组内概念榜里的名字也纳入
         for p in ths["concept"]:
-            if any(k in p["name"] for k in kws):
+            if kw_hit(p["name"], key, kws):
                 tags.add(p["name"])
         if tags:
             group_defs.append((key, kws, tags))
@@ -1022,7 +1038,7 @@ def main(out_path="market_latest.json"):
     h1_codes = {x["code"] for x in h1}
     kw_by_key = dict(GROUP_RULES)
     board_names_by_key = {
-        key: {p["name"] for p in ths["concept"] + ths["industry"] if any(k in p["name"] for k in kws)}
+        key: {p["name"] for p in ths["concept"] + ths["industry"] if kw_hit(p["name"], key, kws)}
         for key, kws in GROUP_RULES
     }
     ext_by_key = {}
@@ -1540,7 +1556,7 @@ def main(out_path="market_latest.json"):
                 bns = board_names_by_key.get(key, set())
                 sc = 0
                 for h in hints:
-                    if any(k in h for k in kws):
+                    if kw_hit(h, key, kws):
                         sc += 3
                     if any(bn in h or h in bn for bn in bns):
                         sc += 3
@@ -1554,8 +1570,8 @@ def main(out_path="market_latest.json"):
         for key, kws, tags in group_defs:
             if key not in shown_keys:
                 continue
-            kw_hit = {v for v in rt if any(k in v for k in kws)} - (rt & tags)
-            sc = 3 * len(ct & tags) + 2 * len(rt & tags) + 2 * len(kw_hit)
+            kw_extra = {v for v in rt if kw_hit(v, key, kws)} - (rt & tags)
+            sc = 3 * len(ct & tags) + 2 * len(rt & tags) + 2 * len(kw_extra)
             if sc > best_sc:
                 best_sc, best = sc, key
         return best
@@ -1654,7 +1670,7 @@ def main(out_path="market_latest.json"):
         zt_hit = []
         for c, z in zt_all.items():
             hs = [str(h) for h in (z.get("hints") or []) if h]
-            if any(k in h or h in k for k in kws for h in hs):
+            if any(kw_hit(h, key, kws) or h in k for k in kws for h in hs):
                 zt_hit.append(z)
         for z in sorted(zt_hit, key=lambda z: (-(z.get("lbc") or 1), -(z.get("chg") or 0))):
             add(z["code"], z.get("name"), z.get("chg"), z.get("lbc"))
@@ -1672,6 +1688,9 @@ def main(out_path="market_latest.json"):
         return None
 
     def boards_of(code):
+        lb = ladder_lbc.get(code)
+        if lb:
+            return lb
         vals = []
         z = zt_all.get(code)
         if z:
@@ -1718,9 +1737,10 @@ def main(out_path="market_latest.json"):
             info = stock_info(code)
             if is_st_name(name or info["name"]):
                 return
+            lb = ladder_lbc.get(code)
             cand[code] = {"code": code, "name": name or info["name"],
                           "chg": chg if chg is not None else info["chg"],
-                          "is_limit": bool(is_limit), "boards": boards or (1 if is_limit else 0),
+                          "is_limit": bool(is_limit), "boards": lb or boards or (1 if is_limit else 0),
                           "orig": orig or orig_of(code)}
 
         for z in ladder_by_key.get(key, []):
@@ -1743,8 +1763,8 @@ def main(out_path="market_latest.json"):
             fv = mv if mv is not None else -1e18
             ft = seal_of(code) or 999999
             if lim:
-                # 涨停票：连板高度 → 双榜名次 → 首封时间（越早越强）→ 主力净额 → 涨幅
-                return (2, s.get("boards") or 0, pop, -ft, fv, s.get("chg") or 0)
+                # 涨停票：连板天梯票权重最高 → 连板高度 → 双榜名次 → 首封时间（越早越强）→ 主力净额 → 涨幅
+                return (3 if code in ladder_lbc else 2, s.get("boards") or 0, pop, -ft, fv, s.get("chg") or 0)
             if pop:
                 return (1, 0, pop, 0, fv, s.get("chg") or 0)
             return (0, 0, 0, 0, fv, s.get("chg") or 0)
@@ -2238,9 +2258,9 @@ def em_group_members(group_defs, max_boards=30):
     tasks, seen = [], set()
     for item in group_defs:
         key, kws = item[0], item[1]
-        hit = [b for b in boards if any(k in b['name'] for k in kws)]
+        hit = [b for b in boards if kw_hit(b['name'], key, kws)]
         # 展示名优先（kws[0]），其次命中关键词更长者，再按涨幅/主力
-        hit.sort(key=lambda b: (0 if kws and kws[0] in b['name'] else 1,
+        hit.sort(key=lambda b: (0 if kws and kws[0] in b['name'] and kw_hit(b['name'], key, kws) else 1,
                                 -max((len(k) for k in kws if k in b['name']), default=0),
                                 -(b['chg'] if b['chg'] is not None else -99),
                                 -(b['main'] if b['main'] is not None else -1e18)))
@@ -2387,8 +2407,8 @@ def sina_group_members(group_defs, max_per_group=2):
     for key, kws in group_defs:
         scored = []
         for nm, nd in nodes.items():
-            if any(k in nm for k in kws):
-                m = max(len(k) for k in kws if k in nm)
+            if kw_hit(nm, key, kws):
+                m = max((len(k) for k in kws if k in nm), default=0)
                 scored.append((0 if nm == kws[0] else 1, -m, len(nm), nm, nd))
         scored.sort()
         # 只取最高分（展示名全等/最长关键词命中）的节点；该层无成分再逐层下探

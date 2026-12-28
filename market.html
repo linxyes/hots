@@ -25,9 +25,9 @@ if(!l)return '';
 var s=String(l);
 if(s.indexOf('首板')>=0)return '';
 var m=s.match(/(\d+)天(\d+)板/);
-if(m)return Number(m[1])===Number(m[2])&&Number(m[2])>=2?m[2]+'板':'';
+if(m)return Number(m[1])===Number(m[2])&&Number(m[2])>=2?m[2]+'连板':'';
 var c=s.match(/(\d+)连板/);
-return c&&Number(c[1])>=2?c[1]+'板':'';
+return c&&Number(c[1])>=2?c[1]+'连板':'';
 }
 function sessionOf(d){
 const t=new Date(),p=n=>('0'+n).slice(-2);
