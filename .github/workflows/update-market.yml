@@ -11,10 +11,10 @@ on:
 permissions:
   contents: write
 
-# 统一并发组保证全天只有一个自持长循环；手动触发可抢占并立即接管，不用排在长循环后面被取消
+# 统一并发组保证全天只有一个自持长循环；任何触发都不抢占，避免连续手动触发打断正在进行的抓取
 concurrency:
   group: market-fetch
-  cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' }}
+  cancel-in-progress: false
 
 jobs:
   fetch:
@@ -31,6 +31,15 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
+          # 手动触发若距最近快照不足 6 分钟则直接跳过，防止连点造成无谓排队/重复抓取
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            LAST=$(git log -1 --format=%ct -- market_latest.json)
+            NOW=$(date +%s)
+            if [ -n "$LAST" ] && [ $(( NOW - LAST )) -lt 360 ]; then
+              echo "最近快照不足 6 分钟，跳过本次手动触发"
+              exit 0
+            fi
+          fi
           fetch_once() {
             if python3 fetch_market.py market_latest.json; then
               git add market_latest.json archive.json
@@ -50,7 +59,7 @@ jobs:
             fi
           }
           # 交易日 08:00-15:55（北京）每 5分30秒一轮自持长循环；其他时间每 15 分钟单次抓取后退出
-          # 手动触发通过 cancel-in-progress 抢占后立即接管，schedule 排队兜底衔接
+          # 手动触发不再抢占长循环；长循环被中断时由 schedule 排队兜底衔接
           HM0=$((10#$(TZ=Asia/Shanghai date +%H%M)))
           DOW0=$(TZ=Asia/Shanghai date +%u)
           if [ "$DOW0" -le 5 ] && [ "$HM0" -ge 800 ] && [ "$HM0" -le 1555 ]; then
