@@ -1968,7 +1968,7 @@ def kpl_rise_fall():
 
 
 def kpl_capacity():
-    """开盘啦官方分钟级预测量能曲线，取不超过当前分钟的最后一条 yclnstr。"""
+    """开盘啦官方分钟级预测量能曲线：交易时段取不超过当前分钟的最后一条，非交易时段取最后一条。"""
     j = kpl_post({'c': 'HomeDingPan', 'a': 'MarketCapacity', 'apiv': 'w31',
                   'PhoneOSNew': 2, 'VerSion': '5.12.0.1', 'Type': 0}, host='hq')
     trends = (((j or {}).get('info') or {}).get('trends') or [])
@@ -1976,16 +1976,20 @@ def kpl_capacity():
         return None
     now = datetime.now(timezone(timedelta(hours=8)))
     hm = now.hour * 100 + now.minute
-    row = None
-    for x in trends:
-        try:
-            t = int(str(x[0]).replace(':', ''))
-        except (IndexError, TypeError, ValueError):
-            continue
-        if t <= hm or hm >= 1500:
-            row = x
-        else:
-            break
+    # 盘前/盘后/周末等非交易时段直接取最近交易日最后一条（15:00 收盘预测量能）
+    if hm < 930 or hm >= 1500:
+        row = trends[-1]
+    else:
+        row = None
+        for x in trends:
+            try:
+                t = int(str(x[0]).replace(':', ''))
+            except (IndexError, TypeError, ValueError):
+                continue
+            if t <= hm:
+                row = x
+            else:
+                break
     if not row or len(row) < 6:
         return None
     m = re.search(r'(\d+(?:\.\d+)?)亿\(([+-]?[\d.]+)%,(增量|缩量)(\d+(?:\.\d+)?)亿\)', str(row[5]))
