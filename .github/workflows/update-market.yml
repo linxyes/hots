@@ -2,9 +2,8 @@ name: 更新盘面雷达快照
 
 on:
   schedule:
-    # 全天每 15 分钟
+    # 全天每 15 分钟；GitHub 定时触发有延迟/漏触，交易时段主要靠自持长循环保底
     - cron: '*/15 * * * *'
-    # 交易日（北京 08:00-15:55）加密到每 5 分钟；UTC 00:00-07:55
     - cron: '*/5 0-7 * * 1-5'
   workflow_dispatch:
   push:
@@ -16,7 +15,7 @@ on:
 permissions:
   contents: write
 
-# 独立并发组，避免历史僵死任务占坑；短任务串行排队，不互相取消
+# 独立并发组，避免历史僵死任务占坑；同一时间只跑一个循环，其余排队等待接管
 concurrency:
   group: market-fetch-v2
   cancel-in-progress: false
@@ -24,7 +23,7 @@ concurrency:
 jobs:
   fetch:
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 330
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -49,49 +48,82 @@ jobs:
             fi
           fi
 
-          # 300 秒硬超时；run_fetch.py 内部按域名熔断
-          timeout --kill-after=10 300 python3 -u run_fetch.py market_latest.json 2>&1 | tee /tmp/fetch.log
-          rc=${PIPESTATUS[0]}
-          if [ "$rc" -ne 0 ]; then
-            echo "[$(ts)] 抓取失败 rc=$rc"
-            { echo "rc=$rc at $(ts)"; tail -120 /tmp/fetch.log; } > /tmp/fetch_fail.log
+          push_debug_log() {
+            { echo "rc=$1 at $(ts)"; tail -120 /tmp/fetch.log; } > /tmp/fetch_fail.log
             git checkout -q --detach
             git checkout -q -B debug-logs-tmp
             cp /tmp/fetch_fail.log fetch_fail.log
             git add -f fetch_fail.log
             git commit -q -m "debug: fetch failed $(TZ=Asia/Shanghai date +%Y%m%d%H%M)"
             git push -q -f origin HEAD:refs/heads/debug-logs || echo "debug log push failed"
-            exit 1
-          fi
+          }
 
-          # 先把抓取产物备份出来，再 reset 到远端最新提交后覆盖回去，避免 reset --hard 把抓取结果冲掉
-          cp market_latest.json /tmp/snap_market_latest.json
-          cp archive.json /tmp/snap_archive.json
-          if [ -f concept_cache.json ]; then cp concept_cache.json /tmp/snap_concept_cache.json; fi
+          do_round() {
+            timeout --kill-after=10 300 python3 -u run_fetch.py market_latest.json 2>&1 | tee /tmp/fetch.log
+            rc=${PIPESTATUS[0]}
+            if [ "$rc" -ne 0 ]; then
+              echo "[$(ts)] 抓取失败 rc=$rc"
+              if [ ! -f /tmp/debug_pushed ]; then
+                push_debug_log "$rc"
+                touch /tmp/debug_pushed
+              fi
+              return 1
+            fi
 
-          for i in 1 2 3; do
-            if ! git fetch origin main; then
-              echo "[$(ts)] git fetch 失败，第 $i 次重试"
+            # 先把抓取产物备份出来，再 reset 到远端最新提交后覆盖回去
+            cp market_latest.json /tmp/snap_market_latest.json
+            cp archive.json /tmp/snap_archive.json
+            if [ -f concept_cache.json ]; then cp concept_cache.json /tmp/snap_concept_cache.json; fi
+
+            for i in 1 2 3; do
+              if ! git fetch origin main; then
+                echo "[$(ts)] git fetch 失败，第 $i 次重试"
+                sleep 3
+                continue
+              fi
+              git reset --hard origin/main
+              cp /tmp/snap_market_latest.json market_latest.json
+              cp /tmp/snap_archive.json archive.json
+              if [ -f /tmp/snap_concept_cache.json ]; then cp /tmp/snap_concept_cache.json concept_cache.json; fi
+              git add market_latest.json archive.json
+              if [ -f concept_cache.json ]; then git add concept_cache.json; fi
+              if git diff --staged --quiet; then
+                echo "[$(ts)] 数据无变化，跳过提交"
+                return 0
+              fi
+              git commit -q -m "chore: 更新盘面雷达快照 $(TZ=Asia/Shanghai date +%Y%m%d%H%M) [skip ci]"
+              if git push origin HEAD:main; then
+                echo "[$(ts)] 推送成功 $(git rev-parse --short HEAD)"
+                return 0
+              fi
+              echo "[$(ts)] git push 失败，第 $i 次重试"
               sleep 3
-              continue
-            fi
-            git reset --hard origin/main
-            cp /tmp/snap_market_latest.json market_latest.json
-            cp /tmp/snap_archive.json archive.json
-            if [ -f /tmp/snap_concept_cache.json ]; then cp /tmp/snap_concept_cache.json concept_cache.json; fi
-            git add market_latest.json archive.json
-            if [ -f concept_cache.json ]; then git add concept_cache.json; fi
-            if git diff --staged --quiet; then
-              echo "[$(ts)] 数据无变化，跳过提交"
-              exit 0
-            fi
-            git commit -m "chore: 更新盘面雷达快照 $(TZ=Asia/Shanghai date +%Y%m%d%H%M) [skip ci]"
-            if git push origin HEAD:main; then
-              echo "[$(ts)] 推送成功 $(git rev-parse --short HEAD)"
-              exit 0
-            fi
-            echo "[$(ts)] git push 失败，第 $i 次重试"
-            sleep 3
-          done
-          echo "[$(ts)] 推送连续失败，保留旧快照"
-          exit 1
+            done
+            echo "[$(ts)] 推送连续失败，保留旧快照"
+            return 1
+          }
+
+          # 交易日 08:00-15:55（北京）自持循环，约每 5.5 分钟一轮，最长 5 小时（防止撞 6 小时作业上限）
+          HM0=$((10#$(TZ=Asia/Shanghai date +%H%M)))
+          DOW0=$(TZ=Asia/Shanghai date +%u)
+          if [ "$DOW0" -le 5 ] && [ "$HM0" -ge 800 ] && [ "$HM0" -le 1555 ]; then
+            END=$(( $(date +%s) + 18000 ))
+            CLOSE=$(date -u -d "today 07:56:00" +%s)
+            [ "$CLOSE" -lt "$END" ] && END="$CLOSE"
+            while [ "$(date +%s)" -lt "$END" ]; do
+              T0=$(date +%s)
+              if do_round; then LAST_OK=1; else LAST_OK=0; fi
+              NOW=$(date +%s)
+              [ "$NOW" -ge "$END" ] && break
+              if [ "$LAST_OK" = "1" ]; then
+                S=$(( 330 - ( $(date +%s) - T0 ) ))
+              else
+                S=60
+              fi
+              [ "$S" -gt 0 ] && sleep "$S"
+            done
+            exit 0
+          else
+            # 非交易时段：单次抓取后退出，失败则以非零退出
+            if do_round; then exit 0; else exit 1; fi
+          fi
