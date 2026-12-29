@@ -4,8 +4,8 @@
 
 GitHub 托管 runner 访问国内行情接口时偶发超时；原脚本的「多天回退 + 多轮重试」
 在接口不可用时会放大成十几分钟。这里在请求层按域名做熔断：同一域名连续失败 2 次后
-本次运行直接跳过该域名，单次请求超时上限 12 秒并允许重试 1 次，让整轮抓取既有机会
-跨过慢响应，又不会在某个源彻底不可用时无限重试，其余可用数据源照常产出快照。
+本次运行直接跳过该域名；同花顺主站（核心榜单）不参与熔断并放宽到 18 秒 + 重试 1 次，
+尽量让它跨过慢响应。其余可用数据源照常产出快照。
 """
 import sys
 import threading
@@ -16,7 +16,9 @@ import requests
 import fetch_market as fm
 
 MAX_TIMEOUT = 12.0
+CRITICAL_TIMEOUT = 18.0
 FAIL_THRESHOLD = 2
+CRITICAL = ("10jqka.com.cn",)
 
 _lock = threading.Lock()
 _fail = {}
@@ -33,7 +35,13 @@ def _host_key(url):
     return ".".join(parts[-2:]) if len(parts) >= 2 else host
 
 
+def _is_critical(host):
+    return any(host == c or host.endswith("." + c) for c in CRITICAL)
+
+
 def _is_open(host):
+    if _is_critical(host):
+        return False
     with _lock:
         return _fail.get(host, 0) >= FAIL_THRESHOLD
 
@@ -48,12 +56,13 @@ def _mark_bad(host):
         _fail[host] = _fail.get(host, 0) + 1
 
 
-def _cap(timeout):
+def _cap(host, timeout):
+    limit = CRITICAL_TIMEOUT if _is_critical(host) else MAX_TIMEOUT
     if isinstance(timeout, tuple):
-        return tuple(min(float(x), MAX_TIMEOUT) for x in timeout)
+        return tuple(min(float(x), limit) for x in timeout)
     if timeout is None:
-        return MAX_TIMEOUT
-    return min(float(timeout), MAX_TIMEOUT)
+        return limit
+    return min(float(timeout), limit)
 
 
 def _request(method, url, headers, timeout, kw):
@@ -63,7 +72,7 @@ def _request(method, url, headers, timeout, kw):
         if _is_open(host):
             raise requests.exceptions.ConnectionError("circuit open: " + host)
         try:
-            r = method(url, headers=headers, timeout=_cap(timeout), **kw)
+            r = method(url, headers=headers, timeout=_cap(host, timeout), **kw)
         except Exception as e:
             _mark_bad(host)
             last = e
