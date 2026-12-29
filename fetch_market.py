@@ -1976,10 +1976,10 @@ def kpl_capacity():
         return None
     now = datetime.now(timezone(timedelta(hours=8)))
     hm = now.hour * 100 + now.minute
-    # 盘前/盘后/周末等非交易时段直接取最近交易日最后一条（15:00 收盘预测量能）
-    if hm < 930 or hm >= 1500:
-        row = trends[-1]
-    else:
+    # 仅当日交易时段按分钟截断；盘前/盘后/周末/节假日均取最近交易日最后一条（15:00 收盘预测量能）
+    rf = kpl_rise_fall() or {}
+    intraday = 930 <= hm < 1500 and rf.get('day') == now.strftime('%Y-%m-%d')
+    if intraday:
         row = None
         for x in trends:
             try:
@@ -1990,6 +1990,8 @@ def kpl_capacity():
                 row = x
             else:
                 break
+    else:
+        row = trends[-1]
     if not row or len(row) < 6:
         return None
     m = re.search(r'(\d+(?:\.\d+)?)亿\(([+-]?[\d.]+)%,(增量|缩量)(\d+(?:\.\d+)?)亿\)', str(row[5]))
