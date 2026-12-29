@@ -49,8 +49,8 @@ jobs:
             fi
           fi
 
-          # 240 秒硬超时；run_fetch.py 内部按域名熔断，正常情况下几十秒完成
-          timeout --kill-after=10 240 python3 -u run_fetch.py market_latest.json 2>&1 | tee /tmp/fetch.log
+          # 300 秒硬超时；run_fetch.py 内部按域名熔断
+          timeout --kill-after=10 300 python3 -u run_fetch.py market_latest.json 2>&1 | tee /tmp/fetch.log
           rc=${PIPESTATUS[0]}
           if [ "$rc" -ne 0 ]; then
             echo "[$(ts)] 抓取失败 rc=$rc"
@@ -64,7 +64,11 @@ jobs:
             exit 1
           fi
 
-          # 推送：基于远端最新提交覆盖快照，失败重试 3 次
+          # 先把抓取产物备份出来，再 reset 到远端最新提交后覆盖回去，避免 reset --hard 把抓取结果冲掉
+          cp market_latest.json /tmp/snap_market_latest.json
+          cp archive.json /tmp/snap_archive.json
+          if [ -f concept_cache.json ]; then cp concept_cache.json /tmp/snap_concept_cache.json; fi
+
           for i in 1 2 3; do
             if ! git fetch origin main; then
               echo "[$(ts)] git fetch 失败，第 $i 次重试"
@@ -72,6 +76,9 @@ jobs:
               continue
             fi
             git reset --hard origin/main
+            cp /tmp/snap_market_latest.json market_latest.json
+            cp /tmp/snap_archive.json archive.json
+            if [ -f /tmp/snap_concept_cache.json ]; then cp /tmp/snap_concept_cache.json concept_cache.json; fi
             git add market_latest.json archive.json
             if [ -f concept_cache.json ]; then git add concept_cache.json; fi
             if git diff --staged --quiet; then
