@@ -42,18 +42,18 @@ jobs:
           fi
           fetch_once() {
             if python3 fetch_market.py market_latest.json; then
-              git add market_latest.json archive.json
-              if [ -f concept_cache.json ]; then git add concept_cache.json; fi
-              if ! git diff --staged --quiet; then
+              for i in 1 2 3; do
+                git fetch origin main
+                # 每轮以远端最新提交为基准覆盖快照，避免与其他提交互相 rebase 冲突后长期卡死
+                git reset --hard origin/main
+                git add market_latest.json archive.json
+                if [ -f concept_cache.json ]; then git add concept_cache.json; fi
+                if git diff --staged --quiet; then return 0; fi
                 git commit -m "chore: 更新盘面雷达快照 $(TZ=Asia/Shanghai date +%Y%m%d%H%M) [skip ci]"
-                for i in 1 2 3; do
-                  git fetch origin main
-                  git rebase origin/main || { git rebase --abort; continue; }
-                  git push origin HEAD:main && return 0
-                  sleep 2
-                done
-                echo "推送冲突，保留旧快照"
-              fi
+                git push origin HEAD:main && return 0
+                sleep 2
+              done
+              echo "推送冲突，保留旧快照"
             else
               echo "抓取失败，保留旧快照"
             fi
