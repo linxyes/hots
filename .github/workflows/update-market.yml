@@ -38,12 +38,12 @@ jobs:
           git config user.email "github-actions[bot]@users.noreply.github.com"
           ts() { TZ=Asia/Shanghai date '+%F %T'; }
 
-          # 手动触发若距最近快照不足 4 分钟则直接跳过，防止连点
+          # 手动触发若距最近快照不足 1 分钟则直接跳过，防止连点
           if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
             LAST=$(git log -1 --format=%ct -- market_latest.json)
             NOW=$(date +%s)
-            if [ -n "$LAST" ] && [ $(( NOW - LAST )) -lt 240 ]; then
-              echo "[$(ts)] 最近快照不足 4 分钟，跳过本次手动触发"
+            if [ -n "$LAST" ] && [ $(( NOW - LAST )) -lt 60 ]; then
+              echo "[$(ts)] 最近快照不足 1 分钟，跳过本次手动触发"
               exit 0
             fi
           fi
