@@ -6,6 +6,11 @@ on:
     - cron: '*/15 * * * *'
     - cron: '*/5 0-7 * * 1-5'
   workflow_dispatch:
+    inputs:
+      mode:
+        description: "外部巡检填 schedule_check 走间隔门槛，留空立即抓取"
+        required: false
+        default: ""
   push:
     # 改动抓取入口或工作流时立即跑一轮，方便验证
     paths:
@@ -33,6 +38,23 @@ jobs:
         run: pip install requests
       - name: 抓取并推送快照
         run: |
+          # 外部巡检 mode=schedule_check：按档位间隔门槛判断，避免 2 分钟巡检过密
+          if [ "${{ github.event.inputs.mode }}" = "schedule_check" ]; then
+              AGE=$(python3 -c "import datetime,json,time;u=json.load(open('market_latest.json')).get('u','');bj=datetime.timezone(datetime.timedelta(hours=8));now=datetime.datetime.now(bj);t=datetime.datetime(now.year,int(u[0:2]),int(u[3:5]),int(u[6:8]),int(u[9:11]),tzinfo=bj);t=t.replace(year=now.year-1) if (now-t).total_seconds()>86400*180 else t;print(max(0,int(time.time()-t.timestamp())))" || echo 99999)
+            HM=$(TZ=Asia/Shanghai date +%H%M)
+            DOW=$(TZ=Asia/Shanghai date +%u)
+            if [ "$DOW" -le 5 ] && [ "$HM" -ge 800 ] && [ "$HM" -le 1555 ]; then
+              GAP=300
+            else
+              GAP=900
+            fi
+            if [ "$AGE" -lt "$GAP" ]; then
+              echo "[$(ts)] 巡检跳过：快照年龄 ${AGE}s < ${GAP}s"
+              exit 0
+            fi
+            echo "[$(ts)] 巡检触发：快照年龄 ${AGE}s >= ${GAP}s"
+          fi
+
           set +e
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
