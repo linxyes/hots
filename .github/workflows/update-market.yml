@@ -44,7 +44,7 @@ jobs:
             HM=$(TZ=Asia/Shanghai date +%H%M)
             DOW=$(TZ=Asia/Shanghai date +%u)
             if [ "$DOW" -le 5 ] && [ "$HM" -ge 800 ] && [ "$HM" -le 1555 ]; then
-              GAP=300
+              GAP=150
             else
               GAP=900
             fi
