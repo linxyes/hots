@@ -16,6 +16,7 @@ on:
     paths:
       - '.github/workflows/update-market.yml'
       - 'run_fetch.py'
+      - 'trade_sim.py'
 
 permissions:
   contents: write
@@ -92,10 +93,14 @@ jobs:
               return 1
             fi
 
+            # 模拟交易引擎：盘中按主线/资金/情绪执行买卖闭环，失败不阻断快照更新
+            timeout --kill-after=10 180 python3 -u trade_sim.py market_latest.json archive.json trade_state.json 2>&1 | tee -a /tmp/fetch.log
+
             # 先把抓取产物备份出来，再 reset 到远端最新提交后覆盖回去
             cp market_latest.json /tmp/snap_market_latest.json
             cp archive.json /tmp/snap_archive.json
             if [ -f concept_cache.json ]; then cp concept_cache.json /tmp/snap_concept_cache.json; fi
+            if [ -f trade_state.json ]; then cp trade_state.json /tmp/snap_trade_state.json; fi
 
             for i in 1 2 3; do
               if ! git fetch origin main; then
@@ -107,7 +112,9 @@ jobs:
               cp /tmp/snap_market_latest.json market_latest.json
               cp /tmp/snap_archive.json archive.json
               if [ -f /tmp/snap_concept_cache.json ]; then cp /tmp/snap_concept_cache.json concept_cache.json; fi
+              if [ -f /tmp/snap_trade_state.json ]; then cp /tmp/snap_trade_state.json trade_state.json; fi
               git add market_latest.json archive.json
+              if [ -f trade_state.json ]; then git add trade_state.json; fi
               if [ -f concept_cache.json ]; then git add concept_cache.json; fi
               if git diff --staged --quiet; then
                 echo "[$(ts)] 数据无变化，跳过提交"
