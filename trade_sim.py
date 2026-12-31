@@ -65,13 +65,18 @@ def save_json(path, obj):
     os.replace(tmp, path)
 
 
-def push_alert(st, dt, kind, text, key):
-    """盘中研判/机会提示留痕：同日同 key 同内容不重复写入，标注具体时间。"""
+def push_alert(st, dt, kind, text, key, gap=0):
+    """盘中研判/机会提示留痕：同日同 key 同内容不重复写入；gap 为同 key 最短推送间隔（秒）。"""
     key = day_key(dt) + ":" + key
     sigs = st.setdefault("alert_sig", {})
+    tsv = st.setdefault("alert_ts", {})
+    if gap and dt.timestamp() - tsv.get(key, 0) < gap:
+        return
     if sigs.get(key) == text:
         return
     sigs[key] = text
+    if gap:
+        tsv[key] = dt.timestamp()
     al = st.setdefault("alerts", [])
     al.append({"t": dt.strftime("%m-%d %H:%M:%S"), "k": kind, "s": text})
     st["alerts"] = al[-40:]
@@ -538,7 +543,8 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
         # 机会提示 TOP3：按开仓评分排序的当前最优前三（随轮次更新时间）
         st["top3"] = {"t": dt.strftime("%m-%d %H:%M"), "items": [
             {"code": c["code"], "name": c["name"], "theme": th,
-             "price": c["q"]["price"], "chg": c["q"]["chg"], "score": round(sc, 1)}
+             "price": c["q"]["price"], "chg": c["q"]["chg"],
+             "main": round(c["main"] / 1e8, 2), "score": round(sc, 1)}
             for sc, c, th in ranked[:3]]}
     if trade_now and entry_window and reg["max_new"] > 0 and snap_fresh:
         # 主线退潮/跌停过多直接空仓
@@ -589,20 +595,7 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
                 st["note"] = "仓位/额度已满（持仓%d只），按纪律不开新仓" % len(st["positions"])
             else:
                 st["note"] = "情绪%s，未找到同时满足主线/资金/均价/回撤条件的标的，空仓等待" % reg["name"]
-            # 满仓/额度不足时仍有达标好机会：只提示，不开仓
-            if slot <= 0 or room < 10000:
-                bought = {r["code"] for r in taken}
-                good = [(sc, c, th) for sc, c, th in ranked if sc >= 36 and c["code"] not in bought]
-                if good:
-                    sc, c, th = good[0]
-                    q = c["q"]
-                    recs = st.setdefault("rec_picks", {}).setdefault(today, [])
-                    if not any(x.get("code") == c["code"] for x in recs):
-                        recs.append({"code": c["code"], "name": c["name"],
-                                     "price": q["price"], "t": dt.strftime("%m-%d %H:%M:%S")})
-                    push_alert(st, dt, "机会", "仓位/额度已满（持仓%d只）仍有好机会：%s（%s，开仓价%.2f，现价%+.2f%%，主力净入%+.2f亿，评分%.1f），仅提示不追仓" % (
-                        len(st["positions"]), c["name"], th, q["price"], q["chg"], c["main"] / 1e8, sc),
-                        "pick:" + c["code"])
+
     elif not trade_now:
         st["note"] = "非交易时段：仅更新盘面研判与持仓状态，不产生交易"
     elif not entry_window:
@@ -611,6 +604,25 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
         st["note"] = "情绪%s，严格执行空仓纪律，不开新仓" % reg["name"]
     elif not snap_fresh:
         st["note"] = "当日主线快照尚未更新，等待下一轮再评估开仓"
+
+    # 满仓/额度不足时仍有达标好机会：按 TOP3 逐只提示，不开仓（交易时段均适用，每只30分钟内最多一条）
+    if trade_now and snap_fresh and ranked and reg["max_new"] > 0 and reg["dt"] < 42 and reg["zbl"] < 35:
+        held_v = sum((quotes.get(p["code"], {}).get("price") or p["open_price"]) * p["shares"]
+                     for p in st["positions"])
+        tot_v = st["cash"] + held_v
+        cap_v = INIT_CAPITAL * reg["pos_pct"]
+        room2 = max(0.0, min(st["cash"], cap_v - held_v, tot_v * reg["pos_pct"] - held_v))
+        slot2 = min(reg["max_new"] - len(today_picks), MAX_POSITIONS - len(st["positions"]))
+        if slot2 <= 0 or room2 < 10000:
+            for sc, c, th in [x for x in ranked if x[0] >= 36][:3]:
+                q = c["q"]
+                recs = st.setdefault("rec_picks", {}).setdefault(today, [])
+                if not any(x.get("code") == c["code"] for x in recs):
+                    recs.append({"code": c["code"], "name": c["name"],
+                                 "price": q["price"], "t": dt.strftime("%m-%d %H:%M:%S")})
+                push_alert(st, dt, "机会", "仓位/额度已满（持仓%d只）仍有好机会：%s（%s，开仓价%.2f，现价%+.2f%%，主力净入%+.2f亿，评分%.1f），仅提示不追仓" % (
+                    len(st["positions"]), c["name"], th, q["price"], q["chg"], c["main"] / 1e8, sc),
+                    "pick:" + c["code"], gap=1800)
 
     # 盘中研判留痕：情绪转弱 / 午后无新增开仓的一句话分析（标注具体时间）
     if trade_now:
