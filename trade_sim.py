@@ -54,7 +54,8 @@ STOP_COOLDOWN_DAYS = 3      # 止损后 3 个交易日冷却
 MAX_DAILY_STOPS = 2         # 当日止损 2 次后降杠杆
 DD_HALF = 0.05              # 账户回撤 5% 降杠杆
 DD_HALT = 0.12              # 账户回撤 12% 熔断
-ENTRY_START, ENTRY_END = 930, 1500   # 9:30 开盘即可买（用 9:25 竞价开盘价校验不破开盘）；含 14:57–15:00 收盘集合竞价
+OPEN_HINT_FROM = 930                 # 9:30–9:35 开盘观察期：只做机会提示、不自动开仓
+ENTRY_START, ENTRY_END = 935, 1500   # 9:35 起才允许开仓（9:35–9:45 仍校验不破 9:25 竞价开盘价）；含 14:57–15:00 收盘集合竞价
 AFTER_START, AFTER_END = 1505, 1530  # 盘后固定价格交易（15:05–15:30，按收盘价成交）
 SNAP_MAX_AGE = 20           # 快照超过 20 分钟视为过期
 TOPN_THEME = 3              # 板块可买池前 3
@@ -269,8 +270,8 @@ def live_quotes(codes):
     """腾讯实时行情：现价、涨幅、最高/最低、均价(vwap)、成交额、涨跌停价、行情时间。"""
     codes = list(dict.fromkeys(codes))
     out = {}
-    for i in range(0, len(codes), 45):
-        batch = codes[i:i + 45]
+    for i in range(0, len(codes), 200):
+        batch = codes[i:i + 200]   # 腾讯 URL 上限约 908 只；200 只/批，9:15–9:35 通常 1 次请求拿全
         q = ",".join(("sh" if c[0] == "6" else "sz" if c[0] in "03" else "bj") + c for c in batch)
         try:
             r = fm.get("https://qt.gtimg.cn/q=" + q, headers={"User-Agent": fm.UA}, timeout=8)
@@ -1060,8 +1061,15 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
     trade_now = dt.weekday() < 5 and (is_trading_session(hm) or after_hours)
     st["last_run"] = dt.strftime("%Y-%m-%d %H:%M:%S")
 
-    news_score, news_brief = fetch_news()
-    global_rows = fetch_global()
+    # 9:15–9:35 竞价/开盘观察轻量窗口：新闻/外盘/资金流沿用上一轮缓存，避免慢接口拖垮 30 秒轮
+    light = dt.weekday() < 5 and AUCTION_OPEN <= hm < ENTRY_START
+    if light:
+        news_score, news_brief = int(st.get("news_score") or 0), st.get("news_brief") or []
+        global_rows = st.get("global_brief") or []
+    else:
+        news_score, news_brief = fetch_news()
+        global_rows = fetch_global()
+    st["news_score"] = news_score
     emo = live_emotion(snap)
     reg = regime_of(emo, snap, news_score, global_rows, archive)
     st["news_brief"] = news_brief
@@ -1087,7 +1095,7 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
     codes = list(dict.fromkeys([c for c in hold_codes + cand_hint + zt_prev + au_hint
                                 if re.match(r"^(60|00|30)\d{4}$", c)]))
     quotes = live_quotes(codes)
-    funds = fm.fetch_funds(list(dict.fromkeys(hold_codes + [c["code"] for c in candidates(snap, quotes, {})])))
+    funds = {} if light else fm.fetch_funds(list(dict.fromkeys(hold_codes + [c["code"] for c in candidates(snap, quotes, {})])))
     cands = candidates(snap, quotes, funds)
     earning = earning_effect(zt_prev, quotes, archive, today)
 
@@ -1132,6 +1140,7 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
     # 2) 开仓判断：情绪/趋势/赚钱效应只做「降杠杆系数」，不再禁止开仓；可满仓可空仓
     taken = []
     entry_window = in_entry_window(hm) or after_hours
+    hint_mode = trade_now and OPEN_HINT_FROM <= hm < ENTRY_START
     day_code = last_trading_day(dt)
     today_picks = [x["code"] for x in (st["marks"].get(day_code) or [])]
     fresh = snap_fresh(snap, dt)
@@ -1172,7 +1181,7 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
     if dt.weekday() < 5 and AUCTION_OPEN <= hm <= 935:
         au_changed = auction_step(st, snap, archive, quotes, dt, today, hm, equity, held_value, scale)
 
-    if trade_now and entry_window and not hard:
+    if trade_now and (entry_window or hint_mode) and (not hard or hint_mode):
         max_total = equity * MAX_TOTAL_PCT
         room = max(0.0, min(st["cash"], max_total - held_value))
         slot = MAX_POSITIONS - len(st["positions"])
@@ -1203,8 +1212,8 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
                 continue                                   # 跌破均价不接
             if hm <= 945 and q["open"] > 0 and q["price"] < q["open"]:
                 continue                                   # 开盘 15 分钟内不破 9:25 竞价开盘价，避免高开低走
-            if q["amount"] < 3000 or main < 5e6:
-                continue                                   # 流动性+主力净入门槛
+            if q["amount"] < 3000 or (not hint_mode and main < 5e6):
+                continue                                   # 流动性+主力净入门槛（9:30–9:35 观察提示期不抓资金流，不校验主力净入）
             dd_intraday = (q["high"] - q["price"]) / q["high"] * 100
             if dd_intraday > 3.0:
                 continue
@@ -1217,6 +1226,20 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
             ranked.append((entry_score(c, reg), c, c["theme"]))
 
         ranked.sort(key=lambda x: -x[0])
+        if hint_mode:
+            # 9:30–9:35 开盘观察期：只做机会提示，不自动下单（9:35 起由正常开仓规则决定）
+            if ranked:
+                names = "、".join("%s(%s%+.2f%%)" % (c["name"], theme, c["q"]["chg"])
+                                 for _, c, theme in ranked[:3])
+                for _, c, theme in ranked[:3]:
+                    push_alert(st, dt, "机会",
+                               "开盘观察：%s（%s）进入候选，9:35 起按规则确认（仅提示，不自动下单）" % (
+                                   c["name"], theme),
+                               "open_hint_" + c["code"])
+                st["note"] = "开盘观察(9:30–9:35 仅提示不下单)：%s" % names
+            else:
+                st["note"] = "开盘观察(9:30–9:35 仅提示不下单)：暂无符合条件标的"
+            ranked = []
         if after_hours:
             # 盘后固定价格时段只做「开仓机会提示」，不自动下单：避免按收盘价 100% 成交的乐观偏差
             if ranked:
@@ -1270,6 +1293,8 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
         if taken:
             st["note"] = "开仓 %s（共%d只，仓位按 2%% 单笔风险反推）%s" % (
                 "、".join(r["name"] for r in taken), len(st["positions"]), sc_txt)
+        elif hint_mode:
+            pass                                # 9:30–9:35 开盘观察提示已写入 note，不覆盖
         elif after_hours:
             pass                                # 盘后提示已写入 note，不覆盖
         elif slot <= 0 or room < 10000:
@@ -1279,7 +1304,7 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
     elif trade_now and hard:
         st["note"] = "；".join(hard) + "，不开新仓"
     elif trade_now and not entry_window:
-        st["note"] = "非交易时段：只跟踪持仓、只减不加"
+        st["note"] = "非开仓时段：只跟踪持仓、只减不加"
     # 非交易时段不覆盖当日 note
 
     # 3) 持仓盯市（供前端展示浮盈）
