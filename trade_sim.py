@@ -326,12 +326,37 @@ def exit_reason(p, q, reg, themes_now, funds):
 
 # ---------------- 主流程 ----------------
 
+def migrate_fees(st):
+    """一次性把旧费率（佣金万2.5/最低5元、无过户费）的存量持仓与闭环重算为新费率，差额退回现金。"""
+    if st.get("fee_rev") == 2:
+        return st
+    refund = 0.0
+    for p in st.get("positions", []):
+        old = float(p.get("fee") or 0)
+        new = fee_buy(p.get("amount") or 0)
+        refund += old - new
+        p["fee"] = new
+    for c in st.get("closed", []):
+        old_b, new_b = float(c.get("fee") or 0), fee_buy(c.get("amount") or 0)
+        close_amt = c.get("close_amount") or (c.get("close_price") or 0) * (c.get("shares") or 0)
+        old_s, new_s = float(c.get("close_fee") or 0), fee_sell(close_amt)
+        refund += (old_b - new_b) + (old_s - new_s)
+        c["fee"], c["close_fee"] = new_b, new_s
+        cost = (c.get("amount") or 0) + new_b
+        c["pnl"] = round((c.get("close_amount") or 0) - new_s - cost, 2)
+        c["pnl_pct"] = round(c["pnl"] / cost * 100, 2) if cost else 0
+    st["cash"] = round(float(st.get("cash") or 0) + refund, 2)
+    st["fee_rev"] = 2
+    return st
+
+
 def run(snap_path="market_latest.json", archive_path="archive.json", state_path=STATE_PATH):
     snap = load_json(snap_path, {})
     archive = load_json(archive_path, {})
     st = load_json(state_path, None) or fresh_state()
     if st.get("init") != INIT_CAPITAL:
         st = fresh_state()
+    migrate_fees(st)
 
     dt = now_bj()
     today = day_key(dt)
