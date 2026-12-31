@@ -128,12 +128,222 @@ def push_alert(st, dt, kind, text, key):
     st["alerts"] = al[-40:]
 
 
+_REG_RANK = {"弱": 0, "中性": 1, "强": 2}
+_TREND_TXT = {"allow": "指数10日线上方", "mixed": "指数多空各半", "below": "指数10日线下方", "unknown": "指数趋势不可用"}
+
+
+def _cross_level(a, b, levels):
+    """a→b 是否跨过给定档位（不含 a、含 b）。"""
+    lo, hi = (a, b) if a <= b else (b, a)
+    return any(lo < x <= hi for x in levels)
+
+
+def _chg_push(st, dt, today, cool_key, cool_sec, kind, text):
+    """变动提示：同 key 冷却期内不重复；同文本不重复。"""
+    cool = st.setdefault("chg_cool", {})
+    now = int(dt.timestamp())
+    ck = today + ":" + cool_key
+    if now - int(cool.get(ck) or 0) < cool_sec:
+        return False
+    if (st.get("alert_sig") or {}).get(today + ":chg:" + cool_key) == text:
+        return False
+    push_alert(st, dt, kind, text, "chg:" + cool_key)
+    cool[ck] = now
+    return True
+
+
+def update_watch(st, dt, snap, reg, trend, trend_desc, earning, quotes, today):
+    """当前研判状态行（每轮覆盖）+ 多维度变动提示（只在变化时追加，不再每 30 分钟复读）。
+    维度：情绪 / 主线 / 指数（含赚钱效应）/ 候选 TOP3 / 持仓 / 板块（领涨概念）。
+    开盘 9:35 前与跨日首轮只建基线不推事件，避开昨日收盘→今日开盘的数据切换噪音。"""
+    hm = hhmm(dt)
+    ths = (snap.get("th") or [])[:3]
+    themes = [str(t[0] or "") for t in ths if t]
+    tstr = [int(t[1] or 0) for t in ths if t]
+    ctop = [str(x[0]) for x in (snap.get("ctop") or [])[:3] if x]
+    pos = st.get("positions") or []
+    earn_txt = ("均涨%+.2f%%/晋级%.0f%%" % (earning["avg"], earning["adv_rate"])) if earning else "--"
+    theme_txt = "、".join("%s%d" % (n, s) for n, s in zip(themes, tstr) if n) or "--"
+    tend = trend_desc or _TREND_TXT.get(trend, "--")
+    st["status"] = {
+        "t": dt.strftime("%m-%d %H:%M:%S"),
+        "txt": "情绪%s（分%d）· 涨停%d/跌停%d 炸板率%.0f%% · 主线 %s · %s · 赚钱效应 %s · 持仓%d只" % (
+            reg["name"], reg["score"], reg["zt"], reg["dt"], reg["zbl"], theme_txt, tend, earn_txt, len(pos)),
+        "regime": reg["name"], "score": reg["score"],
+        "zt": reg["zt"], "dt": reg["dt"], "zbl": reg["zbl"],
+        "trend": trend, "themes": themes, "theme_strength": tstr, "concept": ctop,
+    }
+    pstate = {}
+    for p in pos:
+        q = quotes.get(p["code"]) or {}
+        cost = float(p.get("open_price") or 0)
+        pr = float(q.get("price") or p.get("mark_price") or cost or 0)
+        stop = cost * (1 + STOP_LOSS)
+        high = float(p.get("high") or cost)
+        vwap = float(q.get("vwap") or 0)
+        pstate[p["code"]] = {
+            "name": p.get("name"), "theme": p.get("theme"), "cost": round(cost, 3),
+            "px": round(pr, 3),
+            "stop_gap": round((pr / stop - 1) * 100, 2) if stop else None,
+            "dd": round((high - pr) / high * 100, 2) if high else 0,
+            "peak": round((high / cost - 1) * 100, 2) if cost else 0,
+            "below_vwap": bool(vwap and pr < vwap * 0.998),
+        }
+    top3 = (st.get("top3") or {}).get("items") or []
+    cur = {
+        "day": today, "regime": reg["name"], "score": reg["score"],
+        "zt": reg["zt"], "dt": reg["dt"], "zbl": reg["zbl"],
+        "themes": themes, "theme_strength": tstr, "concept": ctop, "trend": trend,
+        "earn": round(earning["avg"], 2) if earning else None,
+        "adv": round(earning["adv_rate"], 1) if earning else None,
+        "top3": [x["code"] for x in top3],
+        "top_name": {x["code"]: x["name"] for x in top3},
+        "top_theme": {x["code"]: x.get("theme") or "" for x in top3},
+        "top_score": {x["code"]: x["score"] for x in top3},
+        "pos": pstate,
+    }
+    old = st.get("chg_state") or {}
+    if not old or old.get("day") != today or hm < 935:
+        st["chg_state"] = cur
+        st["chg_cool"] = st.get("chg_cool") or {}
+        return
+
+    # 1) 情绪
+    seg, down, up = [], 0, 0
+    r0, r1 = old.get("regime") or "", cur["regime"]
+    if r0 != r1:
+        seg.append("档位%s→%s" % (r0 or "--", r1))
+        if _REG_RANK.get(r1, 1) < _REG_RANK.get(r0, 1):
+            down += 1
+        elif _REG_RANK.get(r1, 1) > _REG_RANK.get(r0, 1):
+            up += 1
+    s0, s1 = int(old.get("score") or 0), int(cur["score"] or 0)
+    if abs(s1 - s0) >= 10:
+        seg.append("情绪分%d→%d" % (s0, s1))
+        if s1 < s0: down += 1
+        else: up += 1
+    z0, z1 = int(old.get("zt") or 0), int(cur["zt"] or 0)
+    if z0 and (abs(z1 - z0) >= 15 or abs(z1 - z0) / max(z0, 1) >= 0.2):
+        seg.append("涨停%d→%d" % (z0, z1))
+        if z1 < z0: down += 1
+        else: up += 1
+    d0, d1 = int(old.get("dt") or 0), int(cur["dt"] or 0)
+    if _cross_level(d0, d1, (20, 30, 42)):
+        seg.append("跌停%d→%d" % (d0, d1))
+        if d1 > d0: down += 1
+        else: up += 1
+    b0, b1 = float(old.get("zbl") or 0), float(cur["zbl"] or 0)
+    if _cross_level(b0, b1, (25, 35, 45)):
+        seg.append("炸板率%.0f%%→%.0f%%" % (b0, b1))
+        if b1 > b0: down += 1
+        else: up += 1
+    if seg:
+        head = "情绪转弱" if down > up else ("情绪回暖" if up > down else "情绪变化")
+        _chg_push(st, dt, today, "emo", 900, "情绪", "%s：%s" % (head, "、".join(seg)))
+
+    # 2) 主线
+    h0, h1 = old.get("themes") or [], themes
+    seg = []
+    if h0 or h1:
+        if h0 and h1 and h0[0] != h1[0]:
+            o_s = (old.get("theme_strength") or [0])[0]
+            seg.append("第一 %s→%s（强度%d→%d）" % (h0[0] or "--", h1[0] or "--", o_s, tstr[0] if tstr else 0))
+        elif h0 != h1:
+            seg.append("前3 %s → %s" % ("、".join(h0) or "空", "、".join(h1) or "空"))
+        else:
+            for i, n in enumerate(h1):
+                if i < len(old.get("theme_strength") or []):
+                    o_s = old["theme_strength"][i]
+                    c_s = tstr[i] if i < len(tstr) else 0
+                    if abs(c_s - o_s) >= 15:
+                        seg.append("%s强度%d→%d" % (n, o_s, c_s))
+        if seg:
+            _chg_push(st, dt, today, "theme", 900, "主线", "主线变化：" + "；".join(seg))
+
+    # 3) 指数 / 赚钱效应
+    seg = []
+    if old.get("trend") != cur["trend"]:
+        seg.append("指数 %s→%s" % (_TREND_TXT.get(old.get("trend") or "", "--"), _TREND_TXT.get(cur["trend"], "--")))
+    e0, e1 = old.get("earn"), cur.get("earn")
+    ea = []
+    if e0 is not None and e1 is not None and ((e0 >= 0) != (e1 >= 0) or abs(e1 - e0) >= 1.5):
+        ea.append("均涨 %+.2f%%→%+.2f%%" % (e0, e1))
+    a0, a1 = old.get("adv"), cur.get("adv")
+    if a0 is not None and a1 is not None and abs(a1 - a0) >= 15:
+        ea.append("晋级率 %.0f%%→%.0f%%" % (a0, a1))
+    if ea:
+        seg.append("赚钱效应 " + "、".join(ea))
+    if seg:
+        _chg_push(st, dt, today, "idx", 1800, "指数", "；".join(seg))
+
+    # 4) 候选 TOP3
+    o3, n3 = old.get("top3") or [], cur["top3"]
+    if o3 or n3:
+        seg = []
+        added = [c for c in n3 if c not in o3]
+        removed = [c for c in o3 if c not in n3]
+        if added:
+            seg.append("新进 " + "、".join("%s（%s %.1f）" % (
+                cur["top_name"].get(c, c), cur["top_theme"].get(c, "") or "--", cur["top_score"].get(c) or 0)
+                for c in added))
+        if removed:
+            seg.append("掉出 " + "、".join((old.get("top_name") or {}).get(c, c) for c in removed))
+        if o3 and n3 and o3[0] != n3[0]:
+            seg.append("第一 %s→%s" % ((old.get("top_name") or {}).get(o3[0], o3[0]),
+                                         cur["top_name"].get(n3[0], n3[0])))
+        for c in n3:
+            os_ = (old.get("top_score") or {}).get(c)
+            if os_ is not None and abs(float(cur["top_score"].get(c) or 0) - float(os_)) >= 8:
+                seg.append("%s评分%.1f→%.1f" % (cur["top_name"].get(c, c), float(os_), float(cur["top_score"].get(c) or 0)))
+        if seg:
+            _chg_push(st, dt, today, "top3", 300, "候选", "候选TOP3：" + "；".join(seg))
+
+    # 5) 持仓预警
+    pe = []
+    opos = old.get("pos") or {}
+
+    def _band(g):
+        if g is None:
+            return None
+        return 0 if g <= 1 else (1 if g <= 2 else 2)
+
+    for code, c in pstate.items():
+        o = opos.get(code)
+        if not o:
+            continue
+        nm = c.get("name") or code
+        if _band(c.get("stop_gap")) is not None and _band(o.get("stop_gap")) is not None \
+                and _band(c.get("stop_gap")) < _band(o.get("stop_gap")):
+            pe.append("%s 距止损线%.1f%%（现价%.2f/成本%.2f）" % (nm, c["stop_gap"], c["px"], c["cost"]))
+        if float(c.get("peak") or 0) >= TAKE_HALF * 100 and float(o.get("peak") or 0) >= TAKE_HALF * 100 \
+                and float(c.get("dd") or 0) >= 2 and float(o.get("dd") or 0) < 2:
+            pe.append("%s 自高点回撤%.1f%%（浮盈%+.1f%%）" % (nm, c["dd"], c["peak"]))
+        if c.get("below_vwap") and not o.get("below_vwap"):
+            pe.append("%s 跌破分时均价" % nm)
+        th = c.get("theme")
+        if th and th in h0 and th not in h1:
+            pe.append("%s 所属主线「%s」掉出前3" % (nm, th))
+    if pe:
+        _chg_push(st, dt, today, "pos:" + "|".join(sorted(pe))[:80], 600, "持仓", "持仓预警：" + "；".join(pe[:3]))
+
+    # 6) 板块 / 领涨概念
+    c0, c1 = old.get("concept") or [], ctop
+    if c0 and c1 and c0[:3] != c1[:3]:
+        _chg_push(st, dt, today, "ctop", 1200, "板块",
+                  "领涨概念 %s → %s" % ("、".join(c0[:3]), "、".join(c1[:3])))
+
+    st["chg_state"] = cur
+    now = int(dt.timestamp())
+    st["chg_cool"] = {k: v for k, v in (st.get("chg_cool") or {}).items() if now - int(v or 0) < 8 * 3600}
+
+
 def fresh_state():
     return {
         "init": INIT_CAPITAL, "cash": INIT_CAPITAL, "positions": [], "closed": [],
         "marks": {}, "daily": [], "news_brief": [], "global_brief": [],
         "alerts": [], "alert_sig": {}, "cool": {}, "peak": INIT_CAPITAL,
         "auction": [],
+        "top3": {"t": "", "items": []}, "status": {}, "chg_state": {}, "chg_cool": {},
         "regime": "盘前待开", "last_run": "", "note": "", "ver": STATE_VER,
     }
 
@@ -1478,6 +1688,11 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
             ranked.append((entry_score(c, reg), c, c["theme"]))
 
         ranked.sort(key=lambda x: -x[0])
+        # 机会提示 TOP3：当轮可买候选前 3（状态，随轮更新，不刷屏；变动事件另走 update_watch）
+        st["top3"] = {"t": dt.strftime("%m-%d %H:%M"), "items": [
+            {"code": c["code"], "name": c["name"], "theme": th,
+             "price": round(c["q"]["price"], 2), "chg": round(c["q"]["chg"], 2),
+             "score": round(sc, 1)} for sc, c, th in ranked[:3]]}
         if hint_mode:
             # 9:30–9:36 开盘观察期：只做机会提示，不自动下单（9:36 起由正常开仓规则决定）
             if ranked:
@@ -1587,6 +1802,10 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
             # 持仓「盈亏」不含手续费（与券商持仓口径一致），手续费在成交时从现金扣除
             p["mark_pnl"] = round((q["price"] - p["open_price"]) * p["shares"], 2)
             p["mark_pct"] = round((q["price"] / p["open_price"] - 1) * 100, 2)
+
+    # 3.5) 当前研判状态行 + 多维度变动提示（只在变化时追加，9:35 前只建基线）
+    if trade_now and hm >= 930:
+        update_watch(st, dt, snap, reg, trend, trend_desc, earning, quotes, today)
 
     # 4) 每日情绪与决策留痕
     daily = {"date": today, "regime": reg["name"], "score": reg["score"],
