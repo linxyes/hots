@@ -254,6 +254,22 @@ h+='</tbody></table></div>';
 h+=closed.slice(-30).reverse().map(function(c){return '<div class="tlogic"><b>'+esc(c.name)+'</b> 开仓：'+esc(c.logic||'')+'；卖出：'+esc(c.reason||'')+'</div>';}).join('');
 }
 if(!pos.length&&!closed.length)h+='<div class="tlogic">严格开仓条件下暂未成交，宁可空仓也不强开仓；★ 为当日选中并标注在「今日热点方向」的个股。</div>';
+// 复盘统计（按买点/来源/情绪档位：胜率、盈亏比、最大回撤）
+var rs=st.review_stats||{};
+if(rs&&rs.n){
+var aggTxt=function(a){return a&&a.n?(a.n+'笔 胜率'+Number(a.win_rate||0).toFixed(0)+'%'+(a.pl_ratio!=null?' 盈亏比'+Number(a.pl_ratio).toFixed(2):'')+(a.total_pnl!=null?(' 盈亏'+(a.total_pnl>=0?'+':'')+fmtMoney(a.total_pnl)):'')):'';};
+var secTxt=function(t,m){var ks=Object.keys(m||{});return ks.length?'<div class="tlogic"><b>'+t+'</b> '+ks.map(function(k){return esc(k)+'：'+esc(aggTxt(m[k]))}).join('；')+'</div>':'';};
+h+='<div class="ttab"><b>复盘统计</b>'+(rs.t?' '+esc(rs.t):'')+'（按买点/来源/开仓情绪档位，用于阈值校准）</div>';
+h+='<div class="tlogic">整体：'+esc(aggTxt(rs.overall))+'；权益最大回撤 '+Number(rs.max_dd_pct||0).toFixed(2)+'%</div>';
+h+=secTxt('按买点',rs.by_setup)+secTxt('按来源',rs.by_src)+secTxt('按开仓情绪',rs.by_regime);
+}
+// 龙头战法独立观察池（连板≥2 板，仅提示不自动开仓）
+var dg=st.dragon||{};
+if(dg&&dg.items&&dg.items.length){
+h+='<div class="ttab"><b>龙头战法观察池</b>'+(dg.t?' '+esc(dg.t):'')+'（连板≥2 板，独立通道仅提示不自动开仓）</div>';
+h+='<div class="tlogic">'+esc(dg.note||'')+'</div>';
+h+='<div class="ttop">'+dg.items.map(function(x){return '<span class="tpi" title="'+esc(x.reason||'')+'"><em>'+Number(x.boards||0)+'板</em>'+esc(x.name)+'<u>'+esc(x.theme||'')+'</u>'+(x.zbc?'<s>炸'+Number(x.zbc)+'</s>':'')+'<b>'+esc(x.fbt||'--')+'</b></span>';}).join('')+'</div>';
+}
 var al=st.alerts||[];
 if(st.prebase&&st.prebase.s&&!al.some(function(a){return a.k==='盘前'&&a.s===st.prebase.s;}))al=[st.prebase].concat(al);
 h+='<div class="ttab"><b>盘中变动提示</b>（只报变化：情绪/主线/指数/候选TOP3/持仓/板块）</div>';

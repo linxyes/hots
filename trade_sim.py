@@ -20,6 +20,7 @@ import os
 import re
 import shutil
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
 import requests
@@ -71,7 +72,16 @@ HOT_SCAN_GAP = 120          # 热榜票买点扫描最小间隔（秒），避�
 HOT_SCAN_N = 100            # 热榜取前 N（1h 榜 + 日榜各前 N，去重后约 100–170 只）
 HOT_ALERT_MAX = 3           # 单轮最多推送几条热榜买点提示（同票同日只推一次）
 HOT_SLOT_EXTRA = 3          # 好的热榜游资买点票可在 3 个常规仓位之外再加 3 个仓位（总持仓上限 = MAX_POSITIONS + 3 = 6）
-HOT_RISK_TIERS = (0.018, 0.022, 0.025)   # 热榜游资买点单笔风险：1式1.8% / 2式2.2% / 3式及以上2.5%（多式共振给更大仓位，单票仍封顶 50%）
+HOT_RISK_TIERS = (0.018, 0.022, 0.025)   # 热榜游资买点单笔风险：1式1.8% / 2式2.2% / 3式及以上2.5%（多式共振给更大仓位）
+HOT_MAX_POS_PCT = 0.40      # 热榜单票仓位上限（低于主线 50%：T+1 跳空下控制单票隔夜集中度，多式共振也不再顶到 50%）
+TOTAL_SCALE_MIN = 0.25      # 总仓降杠杆下限：弱市/回撤/连续止损叠加后总仓最低保留 25%（不会压到 10% 以下形同空仓）
+BREAKOUT_SETUPS = ("竞价抢筹", "二次突破")   # 右侧突破型买点（放宽涨幅额度，主板 7% / 20cm 12%）
+BREAKOUT_CAP_MAIN = 7.0
+BREAKOUT_CAP_20CM = 12.0
+ATR_N = 14                  # ATR 周期
+ATR_MULT = 1.2              # R = 1.2 × ATR / 价格（止损距离）
+ATR_STOP_MIN, ATR_STOP_MAX = 0.04, 0.09           # 主板动态止损距离限制 4%–9%
+ATR_STOP_MIN_20CM, ATR_STOP_MAX_20CM = 0.05, 0.12  # 创业板 20cm 单独放宽 5%–12%
 
 # ---- 开盘集合竞价（9:15–9:25）----
 AUCTION_OPEN = 915                      # 9:15 起有竞价行情（9:15–9:20 可撤单，仅作行情接收下限）
@@ -412,6 +422,7 @@ def fresh_state():
         "auction": [], "close_orders": [],
         "top3": {"t": "", "items": []}, "theme_top3": {"t": "", "items": []},
         "intraday": {}, "hot_scan": {},
+        "review_stats": {}, "dragon": {},
         "status": {}, "chg_state": {}, "chg_cool": {},
         "prebase_day": "", "prebase": {},
         "regime": "盘前待开", "last_run": "", "note": "", "ver": STATE_VER,
@@ -502,6 +513,21 @@ def last_trading_day(dt=None):
     while dt.weekday() >= 5:
         dt -= timedelta(days=1)
     return dt.strftime("%Y%m%d")
+
+
+def is_trade_day(snap, archive, dt, hm):
+    """是否交易日：周末直接否；快照/归档有今日记录即交易日；
+    9:45 后快照仍非今日且归档无今日 → 法定节假日（快照源未更新），只做维护不提示不竞价。"""
+    if dt.weekday() >= 5:
+        return False
+    today = day_key(dt)
+    if snap.get("td") == dt.strftime("%m-%d"):
+        return True
+    if today in archive:
+        return True
+    if hm >= ENTRY_START:
+        return False
+    return True
 
 
 def prev_archive_day(archive, today):
@@ -776,20 +802,61 @@ def live_emotion(snap):
     }
 
 
-# ---------------- 10 日线（腾讯日K，失败自动跳过） ----------------
+# ---------------- 日K：10 日线 + ATR(14) 动态止损 ----------------
 
-def _kline_closes(sym, need=15):
+_BARS_CACHE = {}   # {(sym, day): [{"d","o","c","h","l"}]}，当日缓存；失败缓存空列表避免重复请求
+
+
+def _fetch_bars(sym, need=20):
+    """腾讯前复权日K（不含当日），返回 [{d,o,c,h,l}]；失败返回 []。"""
+    key = (sym, day_key())
+    if key in _BARS_CACHE:
+        return _BARS_CACHE[key]
     url = ("https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get"
            "?param=%s,day,,,%d,qfq" % (sym, need))
+    bars = []
     try:
         r = requests.get(url, headers={"User-Agent": fm.UA}, timeout=8)
         j = r.json()
         node = j["data"][sym]
         rows = node.get("qfqday") or node.get("day") or []
         today = now_bj().strftime("%Y-%m-%d")
-        return [float(x[2]) for x in rows if x[0] != today]
+        for x in rows:
+            if x[0] == today or len(x) < 5:
+                continue
+            try:
+                bars.append({"d": x[0], "o": float(x[1]), "c": float(x[2]),
+                             "h": float(x[3]), "l": float(x[4])})
+            except (TypeError, ValueError):
+                continue
     except Exception:
-        return []
+        bars = []
+    _BARS_CACHE[key] = bars
+    return bars
+
+
+def _kline_closes(sym, need=15):
+    return [b["c"] for b in _fetch_bars(sym, max(need, 20))]
+
+
+def prefetch_klines(codes, max_n=8):
+    """开仓前并发预取候选日K（MA10 与 ATR 共用缓存）：只取排序靠前的 max_n 只，避免逐票串行 HTTP 拖慢轮询。"""
+    todo = []
+    for code in list(dict.fromkeys(str(c) for c in codes if c))[:max_n]:
+        sym = _sym(code)
+        if (sym, day_key()) not in _BARS_CACHE:
+            todo.append(sym)
+    if not todo:
+        return
+    if len(todo) == 1:
+        _fetch_bars(todo[0])
+        return
+    try:
+        with ThreadPoolExecutor(max_workers=min(4, len(todo))) as ex:
+            list(ex.map(_fetch_bars, todo))
+    except Exception:
+        for s in todo:
+            _fetch_bars(s)
 
 
 def ma10(sym, price):
@@ -806,6 +873,26 @@ def ma10(sym, price):
 def stock_above_ma10(code, price):
     ma = ma10(_sym(code), price)
     return None if ma is None else price > ma
+
+
+def atr_stop_pct(code, price):
+    """ATR(14) 动态止损距离 R = 1.2×ATR/价格，主板限制 4%–9%、20cm 5%–12%；日K不足返回 None（回退固定值）。"""
+    if not price or price <= 0:
+        return None
+    bars = _fetch_bars(_sym(str(code)))
+    if len(bars) < ATR_N + 1:
+        return None
+    trs = []
+    for i in range(1, len(bars)):
+        h, l, pc = bars[i]["h"], bars[i]["l"], bars[i - 1]["c"]
+        trs.append(max(h - l, abs(h - pc), abs(l - pc)))
+    atr = sum(trs[-ATR_N:]) / ATR_N
+    r = ATR_MULT * atr / price
+    if str(code).startswith("30"):
+        lo, hi = ATR_STOP_MIN_20CM, ATR_STOP_MAX_20CM
+    else:
+        lo, hi = ATR_STOP_MIN, ATR_STOP_MAX
+    return round(min(max(r, lo), hi), 4)
 
 
 def index_state():
@@ -918,6 +1005,21 @@ def earning_effect(zt_codes, quotes, archive, today):
 
 # ---------------- 候选池与打分 ----------------
 
+def chg_cap(code, q, breakout=False):
+    """当日涨幅额度上限（%）：常规 = 涨停幅度 × CHASE_RATIO（主板约 5%、20cm 约 10%）；
+    breakout=True 时右侧突破型买点（竞价抢筹/二次突破）放宽到主板 7%、20cm 12%，且不超过涨停前 0.4%。"""
+    prev = q.get("prev") or 0
+    if prev <= 0:
+        return 3.3
+    lim = q.get("limit_up") or prev * (1.2 if str(code).startswith("30") else 1.1)
+    hard = (lim / prev - 1) * 100
+    base = hard * CHASE_RATIO
+    if not breakout:
+        return base
+    bk = BREAKOUT_CAP_20CM if str(code).startswith("30") else BREAKOUT_CAP_MAIN
+    return min(max(base, bk), hard - 0.4)
+
+
 def candidates(snap, quotes, funds):
     """从今日热点方向前 3 主线提取候选，并计算板块内「可买池」涨幅排名。"""
     themes = (snap.get("th") or [])[:3]
@@ -954,7 +1056,7 @@ def candidates(snap, quotes, funds):
                     "rank": ti + 1, "main": main, "q": q,
                     "boards": parse_boards(str(r[4] or r[2] or "")),
                     "layer_order": 9, "theme": name,
-                    "theme_rank": 99, "theme_buyable": 0,
+                    "theme_rank": 99, "theme_rank_std": 99, "theme_buyable": 0,
                     "hot": int(hot.get(code) or 0),       # 0=不在热榜前100
                 })
                 if name not in rec["themes"]:
@@ -966,17 +1068,25 @@ def candidates(snap, quotes, funds):
                 rec["strength"] = max(rec["strength"], strength)
                 if main <= 0 and r[5]:
                     rec["main"] = r[5]
-        # 可买池：涨幅在新额度（涨停幅度 1/3）以内且非涨停的标的，按涨幅排序
-        buyable = []
+        # 可买池：涨幅在额度内且非涨停的标的，按涨幅排序
+        #  · theme_rank_std：常规额度（涨停幅度 ×0.5），给非突破型买点用
+        #  · theme_rank：放宽额度（含突破型 主板 7%/20cm 12%），给突破型买点用
+        buyable_std, buyable_bk = [], []
         for code, rec in rows.items():
             q = rec["q"]
-            lim = q.get("limit_up") or q["prev"] * (1.2 if code.startswith("30") else 1.1)
-            cap = (lim / q["prev"] - 1) * 100 * CHASE_RATIO if q.get("prev") else 5
-            if 0.0 < q["chg"] <= cap + 0.05:
-                buyable.append((q["chg"], code))
-        buyable.sort(reverse=True)
-        theme_buyable[name] = len(buyable)
-        for rk, (_, code) in enumerate(buyable, 1):
+            chg = q.get("chg") or 0
+            if chg <= 0:
+                continue
+            if chg <= chg_cap(code, q, False) + 0.05:
+                buyable_std.append((chg, code))
+            if chg <= chg_cap(code, q, True) + 0.05:
+                buyable_bk.append((chg, code))
+        buyable_std.sort(reverse=True)
+        buyable_bk.sort(reverse=True)
+        theme_buyable[name] = len(buyable_std)
+        for rk, (_, code) in enumerate(buyable_std, 1):
+            rows[code]["theme_rank_std"] = rk
+        for rk, (_, code) in enumerate(buyable_bk, 1):
             rows[code]["theme_rank"] = rk
         for code, rec in rows.items():
             cur = out.get(code)
@@ -990,6 +1100,8 @@ def candidates(snap, quotes, funds):
             if rec["theme_rank"] < cur["theme_rank"]:
                 cur["theme_rank"] = rec["theme_rank"]
                 cur["theme"] = rec["theme"]
+            if rec.get("theme_rank_std", 99) < cur.get("theme_rank_std", 99):
+                cur["theme_rank_std"] = rec.get("theme_rank_std", 99)
             if rec["layer_order"] < cur["layer_order"]:
                 cur["layer"] = rec["layer"]
                 cur["layer_order"] = rec["layer_order"]
@@ -1007,20 +1119,27 @@ def candidates(snap, quotes, funds):
 
 
 def _intraday_track(st, code, q, today, hm):
-    """跨轮维护候选股当日分时统计（快照级近似分时形态）：前高与前高时点成交额、自前高回踩低点成交额、前轮价格。
-    返回上一轮状态快照（无历史返回 {}）；leg2 = 回踩低点以来增量成交额 / 前高累计成交额，用于判断第二波是否放量。"""
+    """跨轮维护候选股当日分时统计（快照级近似分时形态）：前高与前高时点成交额、自前高回踩低点成交额、
+    上一波起点成交额（base_amt）与上一轮价格。
+    返回上一轮状态快照（无历史返回 {}）；leg2 = 回踩低点以来增量成交额 / 本波增量成交额（前高累计 − 本波起点累计），
+    用于判断第二波是否放量（不再用开盘以来全部成交做分母，避免早盘/活跃票分母虚大导致永不触发）。"""
     book = st.setdefault("intraday", {})
     r = book.get(code)
     if not r or r.get("d") != today:
         book[code] = {"d": today, "px": q["price"], "hi": q["high"], "hi_amt": q["amount"],
-                      "dip": None, "dip_amt": None}
+                      "dip": None, "dip_amt": None, "base_amt": 0.0}
         return {}
     ps = {"px": r["px"], "hi": r["hi"], "hi_amt": r["hi_amt"],
           "dip": r.get("dip"), "leg2": None}
     hi = max(r["hi"], q["high"])
     if hi > r["hi"] * 1.0005:                     # 创出新高：结算上一波回踩的量能比
         if r.get("dip_amt") is not None and r["hi_amt"]:
-            ps["leg2"] = round((q["amount"] - r["dip_amt"]) / max(r["hi_amt"], 1.0), 2)
+            base = float(r.get("base_amt") or 0.0)
+            den = r["hi_amt"] - base
+            if den <= 0:
+                den = r["hi_amt"]                # 首次记录/无起点数据时回退全量
+            ps["leg2"] = round((q["amount"] - r["dip_amt"]) / max(den, 1.0), 2)
+        r["base_amt"] = r["dip_amt"] if r.get("dip_amt") is not None else 0.0
         r["hi"], r["hi_amt"], r["dip"], r["dip_amt"] = hi, q["amount"], None, None
     else:
         dd = (r["hi"] - q["price"]) / r["hi"] * 100 if r["hi"] else 0
@@ -1125,9 +1244,10 @@ def scan_hot_setups(st, snap, dt, today, hm, theme_chg, skip_codes=()):
             continue
         lim_up = q.get("limit_up") or prev * (1.2 if code.startswith("30") else 1.1)
         chg = q.get("chg") or 0
-        cap = (lim_up / prev - 1) * 100 * CHASE_RATIO
-        if chg < 0.8 or chg > cap + 0.05 or chg >= (lim_up / prev - 1) * 100 - 0.4:
-            continue                               # 涨幅额度：不追半山腰、不追涨停/接近涨停
+        std_cap = chg_cap(code, q, False)
+        bk_cap = chg_cap(code, q, True)
+        if chg < 0.8 or chg > bk_cap + 0.05 or chg >= (lim_up / prev - 1) * 100 - 0.4:
+            continue                               # 涨幅额度：常规按 5%/10%，突破型买点放宽到 7%/12%；不追涨停/接近涨停
         if px < vwap * 0.995 or (hi - px) / hi * 100 > 3.0:
             continue                               # 跌破均价不接；日内回撤 >3% 不追
         if (q.get("amount") or 0) < 5000:
@@ -1141,6 +1261,9 @@ def scan_hot_setups(st, snap, dt, today, hm, theme_chg, skip_codes=()):
         setups = buy_setup({"code": code}, q, hm, ps, sector_up=up)
         if not setups:
             continue
+        is_bk = any(s in BREAKOUT_SETUPS for s in setups)
+        if chg > (bk_cap if is_bk else std_cap) + 0.05:
+            continue                               # 突破型买点（竞价抢筹/二次突破）放宽额度，其余仍受常规 5%/10% 限制
         hits.append({"code": code, "name": info["n"], "theme": (info["cs"][0] if info["cs"] else ""),
                      "themes": list(info["cs"][:2]), "rank": info["r"], "list": info["lb"],
                      "price": round(px, 2), "chg": round(chg, 2), "setup": "/".join(setups),
@@ -1161,6 +1284,42 @@ def scan_hot_setups(st, snap, dt, today, hm, theme_chg, skip_codes=()):
     return hits
 
 
+def dragon_watch(snap, quotes, today, hm):
+    """龙头战法观察池（独立通道，只提示不自动开仓）：连板天梯 ≥2 板 + 今日主线方向，
+    输出连板高度、首封时间、炸板次数与所属主线。高标接力（打板/竞价/断板止损）口径与低吸不同，
+    这里只做观察与留痕，不混入主线/热榜低吸的阈值与仓位。"""
+    th = (snap.get("th") or [])[:3]
+    theme_names = [str(t[0] or "") for t in th]
+    top_board = max([int(t[4] or 0) for t in th] or [0])
+    rows = []
+    for r in (snap.get("hn") or []):
+        if len(r) < 3:
+            continue
+        code = str(r[1] or "")
+        if not re.match(r"^(60|00|30)\d{4}$", code):
+            continue
+        nm = str(r[0] or "")
+        if "ST" in nm.upper() or "退" in nm:
+            continue
+        boards = int(r[2] or 0)
+        if boards < 2:
+            continue
+        q = quotes.get(code) or {}
+        reason = str(r[5] or "") if len(r) > 5 else ""
+        theme = next((t for t in theme_names if t and t in reason), "")
+        rows.append({"code": code, "name": nm, "boards": boards,
+                     "fbt": str(r[3] or "") if len(r) > 3 else "",
+                     "zbc": int(r[4] or 0) if len(r) > 4 else 0,
+                     "theme": theme or "高标", "reason": reason[:40],
+                     "price": round(float(q.get("price") or 0), 2),
+                     "chg": round(float(q.get("chg") or 0), 2),
+                     "seal": (int(r[8]) if len(r) > 8 and r[8] is not None else None)})
+    rows.sort(key=lambda x: (-x["boards"], x["zbc"]))
+    return {"t": "", "top_board": top_board, "themes": theme_names, "items": rows[:10],
+            "note": "龙头战法独立观察通道（仅提示）：%d 板高度，梯队 %d 只；打板/接力需单独风控，不自动开仓" % (
+                top_board, len(rows))}
+
+
 def hot_risk(h):
     """热榜游资买点单笔风险档位：命中买点越多风险预算越高（1式 1.8% / 2式 2.2% / 3式及以上 2.5%）。"""
     n = int(h.get("n_setup") or len(h.get("setups") or []) or 1)
@@ -1170,19 +1329,23 @@ def hot_risk(h):
 def hot_reason(h, reg):
     """热榜游资买点仓位的开仓逻辑一句话。"""
     return ("游资买点[%s]；热榜%s榜第%d、%s概念，现价%+.2f%%站上分时均价，承接/突破由六式形态确认，%s，"
-            "按 %d 式共振单笔风险 %.1f%% 反推仓位（优先占用仓位）" % (
+            "按 %d 式共振单笔风险 %.1f%% 反推仓位（单票上限%.0f%%，优先占用仓位）" % (
                 "/".join(h.get("setups") or []), h.get("list") or "", h.get("rank") or 0,
                 "、".join(h.get("themes") or [h.get("theme") or "--"]), h.get("chg") or 0,
-                reg.get("name") or "", int(h.get("n_setup") or 1), hot_risk(h) * 100))
+                reg.get("name") or "", int(h.get("n_setup") or 1), hot_risk(h) * 100,
+                HOT_MAX_POS_PCT * 100))
 
 
-def _book_buy(st, c, sc, dt, today, equity, room, scale, logic, slip, risk=None):
+def _book_buy(st, c, sc, dt, today, equity, room, scale, logic, slip, risk=None, max_pct=None):
     """按单笔风险预算模拟买入并记账（10 日线下方/预算不足/现金不足返回 (None, 0, 0)）。
-    risk 缺省用 RISK_PER_TRADE，热榜游资买点按多式共振档位传入更高单笔风险。返回 (持仓记录, 成交额, 费用)。"""
+    risk 缺省用 RISK_PER_TRADE，热榜游资买点按多式共振档位传入更高单笔风险；
+    max_pct 缺省 50%，热榜通道传 HOT_MAX_POS_PCT(40%)；止损距离用 ATR(14) 动态值（失败回退固定 5%/7.5%）。"""
     code, q = c["code"], c["q"]
     if stock_above_ma10(code, q["price"]) is False:
         return None, 0.0, 0.0                        # 个股在 10 日线下方不入场
-    budget = order_budget(equity, code, min(room, st["cash"] * 0.995), scale, risk=risk)
+    sp = stop_pct_for(code, q["price"])
+    budget = order_budget(equity, code, min(room, st["cash"] * 0.995), scale,
+                          stop_pct=sp, risk=risk, max_pct=max_pct)
     fill = round(q["price"] * (1 + slip), 2)
     shares = round100(budget / fill)
     if shares < 100:
@@ -1200,8 +1363,10 @@ def _book_buy(st, c, sc, dt, today, equity, room, scale, logic, slip, risk=None)
         "open_low": q["low"], "score": sc, "logic": logic, "hold_days": 0,
         "high": fill, "tp_stage": 0, "boards": c.get("boards") or 0,
         "setups": list(c.get("setups") or []),
-        "stop_pct": stop_pct_for(code), "themes": list(c.get("themes") or []),
+        "stop_pct": sp, "themes": list(c.get("themes") or []),
         "src": c.get("src") or "main",          # 持仓来源：main=主线常规仓 / hot=热榜游资买点仓
+        "open_regime": c.get("open_regime") or c.get("regime") or "",
+        "open_strength": c.get("open_strength") or c.get("strength") or 0,
     }
     st["positions"].append(p)
     return p, amount, f
@@ -1276,6 +1441,8 @@ def _sell(st, p, shares, price, reason, today, dt, sl=False, extra=None):
         "pnl": pnl, "pnl_pct": round(pnl / (shares * per_cost) * 100, 2) if per_cost else 0,
         "reason": reason, "hold_days": p.get("hold_days", 0), "sl": bool(sl),
         "logic": p.get("logic", ""),
+        "src": p.get("src") or "main", "setups": list(p.get("setups") or []),
+        "open_regime": p.get("open_regime") or "", "open_strength": p.get("open_strength") or 0,
     }
     st["closed"].append(rec)
     st["cash"] = round(st["cash"] + gross - sfee, 2)
@@ -1316,8 +1483,10 @@ def manage_position(st, p, q, ctx):
     price = q["price"]
     sp = float(p.get("stop_pct") or stop_pct_for(p.get("code")))
     sl = -sp
+    # 跌停排队未成交（收盘竞价封死跌停保留持仓）→ 次日开盘卖出加额外滑点（2×SLIP），9:35 后恢复正常
+    extra_slip = float(p.get("queue_slip") or 0) if hm <= 935 else 0.0
     # 盘后固定价格交易/15:00 收盘后按收盘价成交，无滑点
-    sell_px = price if (ctx.get("after_hours") or hm >= 1500) else price * (1 - SLIP)
+    sell_px = price if (ctx.get("after_hours") or hm >= 1500) else price * (1 - SLIP - extra_slip)
     if price > float(p.get("high") or cost):
         p["high"], p["high_hm"], p["high_d"] = price, hm, today
         # high_hm/high_d：最高价出现时刻与日期（高位停滞只按当日最高时点算）
@@ -1364,6 +1533,9 @@ def manage_position(st, p, q, ctx):
     # 1) 低开破止损（竞价/开盘价直接判）；跌停封死只能挂单排队
     if q["open"] > 0 and q["open"] / cost - 1 <= sl:
         fill = q["open"] if hm <= 930 else sell_px   # 仅 9:30 开盘首分钟可按开盘价离场，之后按现价，避免回填开盘价偏差
+        if hm <= 930 and extra_slip:
+            fill = round(q["open"] * (1 - extra_slip), 2)   # 前日收盘跌停排队未成交 → 次日开盘再加滑点
+            p.pop("queue_slip", None)
         return _stop(fill, "低开跌破 -%.1f%% 止损线，开盘离场" % (sp * 100), "低开止损")
     # 2) 已触发止损 → 无条件离场（跌停时继续尝试）
     if p.get("armed"):
@@ -1501,6 +1673,15 @@ def _settle_close_orders(st, quotes, dt, today, hm):
                 o["status"], o["reason"] = "unfilled", "收盘结算时主线常规仓已满（%d只）" % MAX_POSITIONS
                 changed = True
                 continue
+            limit_up = q.get("limit_up") or (prev * (1.2 if str(o["code"]).startswith("30") else 1.1))
+            if limit_up and close >= limit_up * 0.999:
+                o["status"], o["reason"] = "unfilled", "收盘涨停封板：涨停价买单集合竞价按时间优先排不到，按未成交处理"
+                push_alert(st, dt, "成交",
+                           "收盘竞价未成交：%s 收盘封死涨停（%.2f），涨停价买单集合竞价排队排不到，按未成交处理" % (
+                               o.get("name") or o["code"], close),
+                           "close_auc_limit_buy_" + o["code"])
+                changed = True
+                continue
             budget = min(float(o.get("budget") or 0), st["cash"] * 0.995)
             shares = round100(budget / close) if close > 0 else 0
             if shares < 100:
@@ -1531,6 +1712,7 @@ def _settle_close_orders(st, quotes, dt, today, hm):
                 "mode": "收盘竞价", "stop_pct": float(o.get("stop_pct") or stop_pct_for(code)),
                 "themes": list(o.get("themes") or [o.get("theme")]),
                 "src": o.get("src") or "main",
+                "open_regime": o.get("regime") or "", "open_strength": o.get("strength") or 0,
             }
             st["positions"].append(rec)
             marks = st.setdefault("marks", {}).setdefault(today, [])
@@ -1553,8 +1735,9 @@ def _settle_close_orders(st, quotes, dt, today, hm):
             limit_dn = q.get("limit_down") or (prev * (0.8 if str(o["code"]).startswith("30") else 0.9))
             if close <= limit_dn * 1.001:
                 o["status"], o["reason"] = "unfilled", "收盘跌停封死，跌停价卖出排队未成交"
+                p["queue_slip"] = round(2 * SLIP, 4)      # 次日开盘卖出加额外滑点（跌停排队打开即成交的滑点模型）
                 push_alert(st, dt, "持仓",
-                           "收盘竞价未成交：%s 收盘封死跌停，卖单排队未成交，保留持仓次日开盘继续离场" % o["name"],
+                           "收盘竞价未成交：%s 收盘封死跌停，卖单排队未成交，保留持仓次日开盘按排队滑点继续离场" % o["name"],
                            "close_auc_unfilled_" + o["code"])
                 changed = True
                 continue
@@ -1576,6 +1759,81 @@ def _settle_close_orders(st, quotes, dt, today, hm):
                 changed = True
     st["close_orders"] = orders[-60:]
     return changed
+
+
+def _auction_confirm_sells(st, quotes, dt, today):
+    """9:25 实际开盘价确认：竞价虚拟价触发的止损锁定（armed）在开盘价回到止损线上方时撤销，
+    避免 9:20–9:24 虚拟撮合价把隔夜持仓误杀；开盘价仍跌破 -R 的由 9:30 低开止损分支正常离场。"""
+    changed = False
+    for p in st.get("positions") or []:
+        if not p.get("auction_sell_alert") or not p.get("armed") or p.get("auction_checked") == today:
+            continue
+        q = quotes.get(p["code"])
+        if not q or float(q.get("open") or 0) <= 0:
+            continue
+        sp = float(p.get("stop_pct") or stop_pct_for(p.get("code")))
+        op = float(q["open"])
+        p["auction_checked"] = today
+        if op > p["open_price"] * (1 - sp):
+            p["armed"] = False
+            p["auction_sell_alert"] = False
+            push_alert(st, dt, "隔夜止损",
+                       "竞价确认：%s 9:25 开盘价 %.2f 回到止损线上方%s，撤销竞价虚拟价触发的止损锁定（仅保留提示，开盘不强制卖出）" % (
+                           p["name"], op, "且未破成本" if op >= p["open_price"] else "（低开但未触止损）"),
+                       "auction_sell_cancel_" + p["code"])
+            changed = True
+    return changed
+
+
+def _agg_trades(rows):
+    """闭环统计：笔数/胜率/盈亏比/盈亏总额。"""
+    n = len(rows)
+    if not n:
+        return {"n": 0, "win": 0, "win_rate": 0.0, "total_pnl": 0.0, "avg_pnl": 0.0,
+                "avg_win": 0.0, "avg_loss": 0.0, "pl_ratio": None, "profit_factor": None}
+    wins = [float(r.get("pnl") or 0) for r in rows if float(r.get("pnl") or 0) > 0]
+    losses = [float(r.get("pnl") or 0) for r in rows if float(r.get("pnl") or 0) <= 0]
+    avg_win = sum(wins) / len(wins) if wins else 0.0
+    avg_loss = sum(losses) / len(losses) if losses else 0.0
+    return {
+        "n": n, "win": len(wins), "win_rate": round(len(wins) / n * 100, 1),
+        "total_pnl": round(sum(float(r.get("pnl") or 0) for r in rows), 2),
+        "avg_pnl": round(sum(float(r.get("pnl") or 0) for r in rows) / n, 2),
+        "avg_win": round(avg_win, 2), "avg_loss": round(avg_loss, 2),
+        "pl_ratio": round(avg_win / abs(avg_loss), 2) if avg_loss < 0 else None,
+        "profit_factor": round(sum(wins) / abs(sum(losses)), 2) if losses and sum(losses) < 0 else None,
+    }
+
+
+def build_review_stats(st, dt=None):
+    """复盘闭环统计（按买点类型/来源/开仓情绪档位）：胜率、盈亏比、盈亏总额 + 权益曲线最大回撤。
+    写入 st["review_stats"]，供前端展示与后续参数校准（风险档位/买点门槛用实盘闭环数据检验）。"""
+    closed = [c for c in (st.get("closed") or []) if c.get("pnl") is not None]
+    by_setup, by_src, by_regime = {}, {}, {}
+    for c in closed:
+        setups = c.get("setups") or []
+        if isinstance(setups, str):
+            setups = [s for s in setups.split("/") if s]
+        for s in (setups or ["无买点(旧)"]):
+            by_setup.setdefault(s, []).append(c)
+        src = c.get("src") or "main"
+        by_src.setdefault("热榜游资" if src == "hot" else "主线常规", []).append(c)
+        reg = c.get("open_regime") or "未知"
+        by_regime.setdefault(reg, []).append(c)
+    eq = [float(d.get("equity") or 0) for d in (st.get("daily") or []) if d.get("equity")]
+    mdd, pk = 0.0, 0.0
+    for v in eq:
+        pk = max(pk, v)
+        if pk > 0:
+            mdd = max(mdd, (pk - v) / pk * 100)
+    return {
+        "t": dt.strftime("%Y-%m-%d %H:%M") if dt else "",
+        "n": len(closed), "overall": _agg_trades(closed),
+        "by_setup": {k: _agg_trades(v) for k, v in sorted(by_setup.items(), key=lambda kv: -len(kv[1]))},
+        "by_src": {k: _agg_trades(v) for k, v in by_src.items()},
+        "by_regime": {k: _agg_trades(v) for k, v in by_regime.items()},
+        "max_dd_pct": round(mdd, 2),
+    }
 
 
 # ---------------- 主流程 ----------------
@@ -1608,18 +1866,24 @@ def migrate_fees(st):
     return st
 
 
-def stop_pct_for(code):
-    """硬止损距离：主板 5%；创业板 20cm 波动大，放宽到 7.5%，与单笔风险反推仓位口径一致。"""
+def stop_pct_for(code, price=None):
+    """硬止损距离 R：优先 ATR(14) 动态值（1.2×ATR/价格，主板 4%–9%、20cm 5%–12%）；
+    price 未提供或日K不足时回退固定值（主板 5%、创业板 7.5%），与单笔风险反推仓位口径一致。"""
+    if price:
+        sp = atr_stop_pct(code, price)
+        if sp:
+            return sp
     return 0.05 if str(code)[:2] in ("60", "00") else 0.075
 
 
-def order_budget(equity, code, room=None, scale=1.0, stop_pct=None, risk=None):
+def order_budget(equity, code, room=None, scale=1.0, stop_pct=None, risk=None, max_pct=None):
     """单笔预算 = 单笔风险额 ÷ 止损距离（默认 1.5%：主板 30%、20cm 20%；热榜游资买点按 HOT_RISK_TIERS
-    给 1.8%/2.2%/2.5%，主板最高 50%、20cm 33.3%），再乘降杠杆系数、受单票 50% 与剩余额度约束。"""
+    给 1.8%/2.2%/2.5%），再乘降杠杆系数、受单票上限（默认 50%，热榜 40%）与剩余额度约束。"""
     if stop_pct is None:
         stop_pct = stop_pct_for(code)
     risk = RISK_PER_TRADE if risk is None else risk
-    b = min(equity * risk * scale / stop_pct, equity * MAX_POS_PCT)
+    cap_pct = MAX_POS_PCT if max_pct is None else min(MAX_POS_PCT, max_pct)
+    b = min(equity * risk * scale / stop_pct, equity * cap_pct)
     if room is not None:
         b = min(b, room)
     return max(0.0, b)
@@ -1885,15 +2149,16 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
     today = day_key(dt)
     hm = hhmm(dt)
     after_hours = is_after_hours(hm)
-    post_close = dt.weekday() < 5 and POST_CLOSE_START <= hm <= POST_CLOSE_END
-    close_auc = dt.weekday() < 5 and CLOSE_AUC_START <= hm < CLOSE_AUC_END
-    trade_now = dt.weekday() < 5 and (is_trading_session(hm) or after_hours)
+    trade_day = is_trade_day(snap, archive, dt, hm)   # 周末/法定节假日（快照非今日且归档无今日）→ 只维护不提示不竞价
+    post_close = trade_day and POST_CLOSE_START <= hm <= POST_CLOSE_END
+    close_auc = trade_day and CLOSE_AUC_START <= hm < CLOSE_AUC_END
+    trade_now = trade_day and (is_trading_session(hm) or after_hours)
     st["last_run"] = dt.strftime("%Y-%m-%d %H:%M:%S")
 
     # 9:44 第一轮全量由工作流置 OPEN_OBSERVE=1：只更新快照做观察提示、不开仓，确保 9:45 第二轮全量跑完再动手
     observe_round = os.environ.get("OPEN_OBSERVE") == "1"
     # 9:15–9:45 竞价/开盘观察轻量窗口：新闻/外盘/资金流沿用上一轮缓存，避免慢接口拖垮 30 秒轮
-    light = dt.weekday() < 5 and (AUCTION_OPEN <= hm < ENTRY_START or observe_round)
+    light = trade_day and (AUCTION_OPEN <= hm < ENTRY_START or observe_round)
     if light:
         news_score, news_brief = int(st.get("news_score") or 0), st.get("news_brief") or []
         global_rows = st.get("global_brief") or []
@@ -1932,7 +2197,7 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
     # 区间 + 去重 = 首轮失败/超时下一轮自动补抓；9:25–9:30 与 9:32–9:34 两次顺带抓同花顺概念/行业板块榜判断领涨方向；
     # 其余时段只抓约 140 只候选
     mk_phase = None
-    if dt.weekday() < 5:
+    if trade_day:
         if 921 <= hm <= 923:
             mk_phase = "auc"
         elif AUCTION_END <= hm < MKT_OPEN_END:
@@ -1940,7 +2205,7 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
         elif 932 <= hm <= 934:
             mk_phase = "m1"
     mk_done = (st.get("mkt_auc") or {}).get(today) or {}
-    if dt.weekday() < 5 and AUCTION_OPEN <= hm < AUCTION_START:
+    if trade_day and AUCTION_OPEN <= hm < AUCTION_START:
         all_market_codes()                    # 9:15–9:20 预热全市场代码表（约 24 页），避免 9:20 首轮临时抓拖慢
     quotes = {}
     if mk_phase and mk_phase not in mk_done:
@@ -1983,7 +2248,7 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
     earning = earning_effect(zt_prev, quotes, archive, today)
 
     # 0) 15:00 后结算 14:57–15:00 收盘集合竞价申报（按 15:00 撮合出的收盘价成交，不按虚拟价）
-    if dt.weekday() < 5 and hm >= 1500 and st.get("close_orders"):
+    if trade_day and hm >= 1500 and st.get("close_orders"):
         _settle_close_orders(st, quotes, dt, today, hm)
 
     # 账户权益 / 峰值 / 回撤
@@ -1998,6 +2263,9 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
     stops_today = sum(1 for c in st["closed"] if c.get("close_date") == today and c.get("sl"))
 
     # 1) 持仓检查与卖出闭环
+    # 0.5) 9:25 后实际开盘价确认竞价虚拟价触发的止损锁定（开盘价回到止损线上方 → 撤销误锁）
+    if trade_day and 925 <= hm <= 945 and st["positions"]:
+        _auction_confirm_sells(st, quotes, dt, today)
     if trade_now and st["positions"]:
         themes_now = [t[0] for t in (snap.get("th") or [])[:5]]
         ma_map = {}
@@ -2053,7 +2321,8 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
     elif trend == "mixed":
         scale *= 0.8
         scale_notes.append("指数多空各半×0.8")
-    if earning and (earning["avg"] < -1.5 or (earning["avg"] < 0.5 and earning["adv_rate"] < 20)):
+    if earning and hm >= 1000 and (earning["avg"] < -1.5 or (earning["avg"] < 0.5 and earning["adv_rate"] < 20)):
+        # 早盘 9:45–10:00 昨日涨停尚未走出来，赚钱效应数据失真，不据此降杠杆
         scale *= 0.5
         scale_notes.append("赚钱效应为负×0.5")
     if dd >= DD_HALF:
@@ -2063,6 +2332,23 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
         scale *= 0.5
         scale_notes.append("当日止损%d次×0.5" % stops_today)
 
+    # 总仓系数：指数趋势/账户回撤/当日连续止损同时压总仓（不只压单笔），下限 TOTAL_SCALE_MIN
+    total_scale = 1.0
+    total_notes = []
+    if trend == "below":
+        total_scale *= 0.5
+        total_notes.append("指数10日线下方总仓×0.5")
+    elif trend == "mixed":
+        total_scale *= 0.8
+        total_notes.append("指数多空各半总仓×0.8")
+    if dd >= DD_HALF:
+        total_scale *= 0.5
+        total_notes.append("回撤%.1f%%总仓×0.5" % (dd * 100))
+    if stops_today >= MAX_DAILY_STOPS:
+        total_scale *= 0.5
+        total_notes.append("当日止损%d次总仓×0.5" % stops_today)
+    total_scale = max(TOTAL_SCALE_MIN, min(1.0, total_scale))
+
     hard = []
     if dd >= DD_HALT:
         hard.append("账户回撤%.1f%% 达到熔断线，停止开仓" % (dd * 100))
@@ -2071,12 +2357,13 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
 
     # 1.5) 开盘集合竞价：9:15–9:25 评估方向与龙头并 9:24 涨停价申报；9:25–9:45 按开盘价结算/开盘观察
     au_changed = False
-    if dt.weekday() < 5 and AUCTION_OPEN <= hm <= 945:
+    if trade_day and AUCTION_OPEN <= hm <= 945:
         au_changed = auction_step(st, snap, archive, quotes, dt, today, hm)
 
     can_enter = trade_now and (entry_window or hint_mode) and (not hard or hint_mode)
     if (post_close and not hard) or can_enter:
-        max_total = equity * min(MAX_TOTAL_PCT, float(reg.get("pos_pct") or 1.0))   # 情绪档位对应的总仓上限（强100%/中性80%/弱50%）
+        max_total = (equity * min(MAX_TOTAL_PCT, float(reg.get("pos_pct") or 1.0)) * total_scale)
+        # 情绪档位总仓上限（强100%/中性80%/弱50%）× 总仓降杠杆系数（趋势/回撤/连续止损，下限 25%）
         room = max(0.0, min(st["cash"], max_total - held_value))
         slot = MAX_POSITIONS + HOT_SLOT_EXTRA - len(st["positions"])   # 总剩余仓位数（常规 3 + 热榜 3）
         n_main_held = sum(1 for x in st["positions"] if (x.get("src") or "main") != "hot")
@@ -2097,14 +2384,15 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
                 continue
             ps = _intraday_track(st, code, q, today, hm)
             lim_up = q["limit_up"] or q["prev"] * (1.2 if code.startswith("30") else 1.1)
-            cap = (lim_up / q["prev"] - 1) * 100 * CHASE_RATIO if q.get("prev") else 3.3
+            cap = chg_cap(code, q, False)              # 常规涨幅额度（主板约5%、20cm约10%）
+            cap_bk = chg_cap(code, q, True)            # 突破型买点放宽额度（主板7%、20cm12%）
             chg = q["chg"]
             if chg >= (lim_up / q["prev"] - 1) * 100 - 0.4:
                 continue                                   # 已涨停/接近涨停
             if post_close and q["price"] >= lim_up * 0.999:
                 continue                                   # 涨停封板：收盘后/盘后提示不纳入追板候选
-            if chg < 0.8 or chg > cap + 0.05:
-                continue                                   # 涨幅额度 ≤ 当日涨停幅度×0.5（主板约5%、创业板约10%），不追半山腰
+            if chg < 0.8 or chg > cap_bk + 0.05:
+                continue                                   # 超过突破型放宽额度（7%/12%）不追；常规/突破型区分在买点确认后
             if q["price"] < q["vwap"] * 0.995:
                 continue                                   # 跌破均价不接
             if hm <= 1000 and q["open"] > 0 and q["price"] < q["open"]:
@@ -2120,11 +2408,15 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
                 continue                                   # 不做 3 板及以上
             if c["boards"] == 2 and max_board <= 3:
                 continue                                   # 最高板不高时不做 2 板
-            if c["theme_rank"] > TOPN_THEME:
-                continue                                   # 只做板块可买池前 3（前排）
             setups = buy_setup(c, q, hm, ps, sector_up=(c["theme"] in theme_up))
             if not setups:
                 continue                                   # 未走出游资六式买点不追（等确认，不买半山腰）
+            is_bk = any(s in BREAKOUT_SETUPS for s in setups)
+            if not is_bk and chg > cap + 0.05:
+                continue                                   # 常规涨幅额度 ≤ 涨停幅度×0.5（主板约5%、20cm约10%）
+            rank_ok = c.get("theme_rank") if is_bk else c.get("theme_rank_std", c.get("theme_rank", 99))
+            if rank_ok > TOPN_THEME:
+                continue                                   # 只做板块可买池前 3（前排；突破型按放宽后可买池排名）
             if snap_hot and not snap_hot.get(code):
                 # 人气榜前100之外（榜外）：不硬剔除、也不加人气分，但须满足补偿条件才做——
                 # 主线核心层（涨停基因/双榜前30，非纯涨幅/资金跟风）+ 成交额≥1亿 + 主力净入≥3000万（观察期不抓资金流，跳过该项）
@@ -2139,7 +2431,7 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
         # 2.5) 热榜票盘中买点扫描（放在 rec 之后：只跳过持仓/今日已买/已进主线推荐 rec 的票，
         #      不再把整个主线候选池（cands 含被过滤掉的跟风票）都跳过——避免热榜通道被白占）
         hot_hits = []
-        if trade_now and dt.weekday() < 5 and HOT_SCAN_FROM <= hm < HOT_SCAN_END and not (1130 <= hm < 1300):
+        if trade_now and HOT_SCAN_FROM <= hm < HOT_SCAN_END and not (1130 <= hm < 1300):
             hot_hits = scan_hot_setups(
                 st, snap, dt, today, hm, theme_chg,
                 skip_codes=set(hold_codes) | set(today_picks) | {c["code"] for sc, c, _th in rec})
@@ -2149,6 +2441,10 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
                   if c["code"] not in hold_codes and c["code"] not in today_picks
                   and not (c["code"] in cool
                            and tdays_between(cool[c["code"]], today, archive) <= STOP_COOLDOWN_DAYS)]
+        # 开仓前并发预取候选日K（MA10 + ATR 止损共用）：只取排序靠前的候选，避免逐票串行 HTTP 拖慢轮询
+        if can_enter and not hint_mode and not post_close:
+            prefetch_klines([h["code"] for h in hot_hits] + [c["code"] for _sc, c, _th in ranked][:8],
+                            max_n=12)
 
         # 机会提示 TOP3：纯市场标准的前 3（不受模拟盘持仓/已买影响；状态随轮更新，变动事件另走 update_watch）
         # 排序：游资买点命中数优先 → 综合评分（见 rec_key）
@@ -2227,17 +2523,18 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
                 ma_ok = stock_above_ma10(code, c["q"]["price"])
                 if ma_ok is False:
                     continue                               # 个股在 10 日线下方不入场
-                budget = order_budget(equity, code, min(room, st["cash"] * 0.995), scale)
+                q = c["q"]
+                sp = stop_pct_for(code, q["price"])        # ATR(14) 动态止损距离（失败回退固定值）
+                budget = order_budget(equity, code, min(room, st["cash"] * 0.995), scale, stop_pct=sp)
                 if budget < 10000:
                     continue
-                q = c["q"]
                 lu = q.get("limit_up") or q["prev"] * (1.2 if code.startswith("30") else 1.1)
                 o = {"date": today, "side": "buy", "code": code, "name": c["name"], "theme": theme,
                      "themes": c_themes, "score": round(sc, 1), "boards": c["boards"],
                      "setups": list(c.get("setups") or []),
                      "logic": entry_reason(c, reg), "budget": round(budget, 2),
-                     "stop_pct": stop_pct_for(code), "bid_price": round(lu, 2),
-                     "src": "main",
+                     "stop_pct": sp, "bid_price": round(lu, 2),
+                     "src": "main", "regime": reg["name"], "strength": c.get("strength") or 0,
                      "at": dt.strftime("%H:%M:%S"), "status": "pending"}
                 st.setdefault("close_orders", []).append(o)
                 pending_buys.append(o)
@@ -2279,10 +2576,12 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
                      "layer_order": 1, "src": "hot"}       # 热榜票来自人气榜前100，视同人气层（关注度达标）
                 rec, amount, f = _book_buy(st, c, entry_score(c), dt, today, equity, room, scale,
                                            hot_reason(h, reg), 0 if after_hours else SLIP,
-                                           risk=hot_risk(h))
+                                           risk=hot_risk(h), max_pct=HOT_MAX_POS_PCT)
                 if not rec:
                     continue
                 rec["themes"] = ths or [rec["theme"]]
+                rec["open_regime"] = reg["name"]
+                rec["open_strength"] = 0
                 taken.append(rec)
                 today_picks.append(code)
                 hot_open.append(rec["name"])
@@ -2308,6 +2607,8 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
             if not rec.get("theme"):
                 rec["theme"] = theme
             rec["themes"] = c_themes
+            rec["open_regime"] = reg["name"]
+            rec["open_strength"] = c.get("strength") or 0
             taken.append(rec)
             main_open += 1
             today_picks.append(rec["code"])
@@ -2316,7 +2617,7 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
             held_value += amount
         st["marks"][day_code] = ([{"code": r["code"], "name": r["name"], "logic": r["logic"]} for r in taken]
                                  + (st["marks"].get(day_code) or []))[:20]
-        sc_txt = ("，降杠杆：" + "/".join(scale_notes)) if scale_notes else ""
+        sc_txt = ("，降杠杆：" + "/".join(scale_notes + total_notes)) if (scale_notes or total_notes) else ""
         if taken:
             st["note"] = "开仓 %s（共%d只，%s）%s" % (
                 "、".join(r["name"] for r in taken), len(st["positions"]),
@@ -2361,8 +2662,12 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
             p["mark_pct"] = round((q["price"] / p["open_price"] - 1) * 100, 2)
 
     # 3.5) 当前研判状态行 + 多维度变动提示（只在变化时追加；9:20 前只建基线，9:20 起开始记录）
-    if dt.weekday() < 5 and (915 <= hm < 930 or trade_now):
+    if trade_day and (915 <= hm < 930 or trade_now):
         update_watch(st, dt, snap, reg, trend, trend_desc, earning, quotes, today)
+    # 3.6) 龙头战法独立观察池（连板天梯 ≥2 板，只提示不自动开仓，与低吸阈值分离）
+    if trade_day and 915 <= hm < 1500:
+        st["dragon"] = dragon_watch(snap, quotes, today, hm)
+        st["dragon"]["t"] = dt.strftime("%m-%d %H:%M")
 
     # 4) 每日情绪与决策留痕
     daily = {"date": today, "regime": reg["name"], "score": reg["score"],
@@ -2374,6 +2679,8 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
     else:
         st["daily"].append(daily)
     st["daily"] = st["daily"][-120:]
+    # 4.5) 复盘闭环统计（按买点/来源/情绪档位：胜率、盈亏比、最大回撤），写入 state 供前端展示与参数校准
+    st["review_stats"] = build_review_stats(st, dt)
     st["closed"] = st["closed"][-200:]
     st["auction"] = (st.get("auction") or [])[-60:]
     st["auc_flow"] = dict(sorted((st.get("auc_flow") or {}).items())[-5:])
