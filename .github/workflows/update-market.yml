@@ -84,16 +84,17 @@ jobs:
 
           do_round() {
             QUICK="${1:-0}"
+            FETCH_TIMEOUT="${2:-300}"
             TH=$((10#$(TZ=Asia/Shanghai date +%H%M)))
             if [ "$QUICK" = "1" ]; then
               # 集合竞价窗口：跳过全量抓取（耗时 30-90s 会错过 9:24 涨停价申报），只跑交易引擎
               timeout --kill-after=10 60 python3 -u trade_sim.py market_latest.json archive.json trade_state.json 2>&1 | tee -a /tmp/fetch.log
             else
-              timeout --kill-after=10 300 python3 -u run_fetch.py market_latest.json 2>&1 | tee /tmp/fetch.log
+              timeout --kill-after=10 "$FETCH_TIMEOUT" python3 -u run_fetch.py market_latest.json 2>&1 | tee /tmp/fetch.log
               rc=${PIPESTATUS[0]}
               if [ "$rc" -ne 0 ]; then
                 echo "[$(ts)] 抓取失败 rc=$rc"
-                if [ ! -f /tmp/debug_pushed ]; then
+                if [ ! -f /tmp/debug_pushed ] && [ "${SKIP_DEBUG:-0}" != "1" ]; then
                   push_debug_log "$rc"
                   touch /tmp/debug_pushed
                 fi
@@ -159,12 +160,30 @@ jobs:
               T0=$(date +%s)
               HM=$((10#$(TZ=Asia/Shanghai date +%H%M)))
               if [ "$HM" -ge 916 ] && [ "$HM" -le 934 ]; then
-                # 09:16–09:34 轻量窗口：只跑交易引擎（不抓全量快照），30 秒一轮。
-                # 覆盖 9:20:00–9:24:59 不可撤单期竞价机会提示/隔夜止损判断、9:25–9:27 按开盘价结算、
+                # 09:16–09:34 轻量窗口：默认 30 秒一轮只跑交易引擎；但三个快照点各跑一次全量抓取（刷新 market_latest，
+                # 「今日热点方向」主线卡随之重算，页面快照时间也跟着变）：
+                #   9:21–9:23（竞价中段，超时 60s，避免挤掉 9:24 竞价末段采样）
+                #   9:25–9:30（开盘价定格，超时 120s） 9:32–9:34（开盘满 2 分钟，超时 120s）
+                # 每帧只跑一次（/tmp/full_*_done 标记），失败不重试、不推 debug 分支，后续仍按 quick 轮跑。
+                # 覆盖 9:20:00–9:24:59 竞价机会提示/隔夜止损判断、9:25–9:30 按开盘价结算、
                 # 9:30–9:36 开盘观察提示（只提示不下单）；09:35 起恢复全量抓取+引擎：
                 # 9:35、9:36 两轮全量间隔 60 秒（9:35 轮 OPEN_OBSERVE 只提示不下单），9:36 轮起按规则自动开仓。
                 # 9:16 起进入是为了保证 9:20 前没有在途的全量抓取把竞价窗口挤掉。
-                if do_round 1; then LAST_OK=1; else LAST_OK=0; fi
+                FFRAME=""; FTMO=120
+                if [ "$HM" -ge 921 ] && [ "$HM" -le 923 ] && [ ! -f /tmp/full_auc_done ]; then
+                  FFRAME="auc"; FTMO=60
+                elif [ "$HM" -ge 925 ] && [ "$HM" -le 929 ] && [ ! -f /tmp/full_open_done ]; then
+                  FFRAME="open"; FTMO=120
+                elif [ "$HM" -ge 932 ] && [ "$HM" -le 934 ] && [ ! -f /tmp/full_m1_done ]; then
+                  FFRAME="m1"; FTMO=120
+                fi
+                if [ -n "$FFRAME" ]; then
+                  touch "/tmp/full_${FFRAME}_done"
+                  echo "[$(ts)] 快照点 ${FFRAME}：跑一次全量抓取刷新快照（超时 ${FTMO}s）"
+                  if SKIP_DEBUG=1 do_round 0 "$FTMO"; then LAST_OK=1; else LAST_OK=0; fi
+                else
+                  if do_round 1; then LAST_OK=1; else LAST_OK=0; fi
+                fi
                 S=$(( 30 - ( $(date +%s) - T0 ) ))
                 [ "$S" -lt 5 ] && S=5
                 sleep "$S"
