@@ -489,6 +489,8 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
         if q:
             p["mark_price"] = q["price"]
             p["mark_chg"] = q["chg"]
+            p["day_chg"] = q["chg"]
+            p["day_pnl"] = round((q["price"] - q["prev"]) * p["shares"], 2)
             p["mark_pnl"] = round((q["price"] - p["open_price"]) * p["shares"] - fee_sell(q["price"] * p["shares"]) - p["fee"], 2)
             p["mark_pct"] = round((q["price"] / p["open_price"] - 1) * 100, 2)
 
