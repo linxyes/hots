@@ -87,6 +87,17 @@ def is_trading_session(hm=None):
     return (930 <= hm <= 1130) or (1300 <= hm <= 1500)
 
 
+def quote_time_ok(ts, today, hm=None):
+    """行情时间戳须为当日交易时段内且不晚于当前时刻，排除盘后更新等异常时间。"""
+    if not ts or len(ts) != 14 or ts[:8] != today:
+        return False
+    qhm = int(ts[8:10]) * 100 + int(ts[10:12])
+    if not is_trading_session(qhm):
+        return False
+    cur = hm if hm is not None else hhmm()
+    return qhm <= cur + 1
+
+
 def last_trading_day(dt=None):
     dt = dt or now_bj()
     while dt.weekday() >= 5:
@@ -351,7 +362,7 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
         themes_now = [t[0] for t in (snap.get("th") or [])[:5]]
         for p in list(st["positions"]):
             q = quotes.get(p["code"])
-            if not q or q["volume"] <= 0 or not q["time"].startswith(today):
+            if not q or q["volume"] <= 0 or not quote_time_ok(q["time"], today, hm):
                 continue
             p["hold_days"] = max(0, (dt.date() - datetime.strptime(p["open_date"], "%Y%m%d").date()).days)
             # T+1：当日买入不可卖；停牌/跌停无法成交跳过
@@ -369,8 +380,7 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
                 pnl = round(proceeds - sfee - cost, 2)
                 closed = dict(p)
                 closed.update({
-                    "close_time": (q["time"] if len(q["time"]) == 14 and q["time"][:8] == today
-                                   else dt.strftime("%Y%m%d%H%M%S")),
+                    "close_time": dt.strftime("%Y%m%d%H%M%S"),
                     "close_date": today, "close_price": q["price"], "close_chg": q["chg"],
                     "close_amount": round(proceeds, 2), "close_fee": sfee,
                     "pnl": pnl, "pnl_pct": round(pnl / cost * 100, 2),
@@ -405,7 +415,7 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
             for c in cands:
                 q, main = c["q"], c["main"]
                 code = c["code"]
-                if code in hold_codes or code in today_picks or q["volume"] <= 0 or not q["time"].startswith(today):
+                if code in hold_codes or code in today_picks or q["volume"] <= 0 or not quote_time_ok(q["time"], today, hm):
                     continue
                 chg = q["chg"]
                 lim_up = q["limit_up"] or q["prev"] * (1.2 if code.startswith("30") else 1.1)
@@ -445,8 +455,7 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
                 rec = {
                     "code": c["code"], "name": c["name"], "theme": theme,
                     "open_date": today,
-                    "open_time": (q["time"] if len(q["time"]) == 14 and q["time"][:8] == today
-                                  else dt.strftime("%Y%m%d%H%M%S")),
+                    "open_time": dt.strftime("%Y%m%d%H%M%S"),
                     "open_price": q["price"], "open_chg": q["chg"],
                     "shares": shares, "amount": amount, "fee": f,
                     "open_low": q["low"], "score": sc,
