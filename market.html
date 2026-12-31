@@ -223,10 +223,10 @@ h+='<div class="tw"><table class="tt ttsim"><thead><tr><th>个股 / 开仓时间
 h+=pos.map(function(p){var c=posCalc(p,total);return '<tr><td class="nm">'+c.star+esc(p.name)+'<span class="tsub">'+fmtTradeTime(p.open_time)+'</span></td>'
 +'<td class="r">'+fmtMoney(c.val)+'<span class="v2">仓位 '+c.w.toFixed(1)+'%</span></td>'
 +'<td class="r '+cl(c.pnl)+'">'+sgnMoney(c.pnl)+'<span class="v2 '+cl(c.pnl)+'">'+sgnPct(c.pct)+'</span></td>'
-+'<td class="r">'+p.shares+'<span class="v2">0</span></td>'
++'<td class="r">'+p.shares+'<span class="v2">'+(p.open_date===todayKey()?0:p.shares)+'</span></td>'
 +'<td class="r">'+Number(p.open_price).toFixed(3)+'<span class="v2">'+Number(c.mp).toFixed(3)+'</span></td>'
 +'<td class="r '+cl(c.dp)+'">'+sgnMoney(c.dp)+'<span class="v2 '+cl(c.dp)+'">'+sgnPct(c.dc)+'</span></td>'
-+'<td class="r">'+(p.hold_days||0)+'天<span class="v2">+8%/-5%</span></td>'
++'<td class="r">'+(p.hold_days||0)+'天<span class="v2">+4/+8%·-5%</span></td>'
 +'<td class="code">'+esc(p.code)+'</td></tr>';}).join('');
 h+='</tbody></table></div>';
 h+=pos.map(function(p){var star=TRADE_PICKS.has(String(p.code))?'<span class="tstar">★</span>':'';return '<div class="tlogic">'+star+'<b>'+esc(p.name)+'</b> 开仓逻辑：'+esc(p.logic||'')+'</div>';}).join('');
