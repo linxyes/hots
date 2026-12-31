@@ -1462,6 +1462,15 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
         st.setdefault(k, v)
     st["ver"] = STATE_VER
     migrate_fees(st)
+    # 清理旧版「午后研判」复读与「满仓仍有好机会」重复提示（已由状态行+TOP3+变动提示替代；幂等）
+    if st.get("alerts"):
+        st["alerts"] = [a for a in st["alerts"]
+                        if a.get("k") != "研判" and "仍有好机会" not in (a.get("s") or "")]
+    if st.get("alert_sig"):
+        st["alert_sig"] = {k: v for k, v in st["alert_sig"].items()
+                           if not k.split(":", 1)[-1].startswith(("pm:", "pick:"))}
+    for k in ("top3", "status", "chg_state", "chg_cool"):
+        st.setdefault(k, fresh_state()[k])
 
     dt = now_bj()
     today = day_key(dt)
