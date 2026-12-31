@@ -7,9 +7,8 @@
   2. 主动查询腾讯实时行情、新浪主力资金、开盘啦情绪、东财快讯、隔夜外盘、腾讯日K(MA10)
   3. 先处理持仓卖出（低开/止损/分批止盈/移动止盈/主线退潮/时间止损），形成闭环
   4. 再按严格条件决定是否开新仓：
-       · 单票 2 万(20%)、总仓 ≤60%、单笔风险 ≤1%
-       · 10 日线趋势开关（指数+个股）
-       · 赚钱效应否决（昨日涨停今日均涨幅/晋级率）、账户熔断、当日止损次数上限
+       · 单笔风险 2% 反推仓位（主板 5% 止损 → 40%、20cm 7.5% → 26.7%），单票 ≤50%，总仓可满仓
+       · 情绪/趋势/赚钱效应只做「降杠杆系数」不禁止开仓（仅账户极端回撤熔断）
        · 涨幅额度 ≤ 涨停幅度 1/3、连板过滤、板块可买池前 3、同主线只做一只
   5. 持久化 trade_state.json（自动备份 .bak）供前端展示
 """
@@ -29,31 +28,30 @@ INIT_CAPITAL = 100000.0
 STATE_PATH = "trade_state.json"
 STATE_VER = 3
 
-# ---- 真实成本：佣金万 2.5、最低 5 元；过户费万 0.1；印花税万 5（卖出）；滑点 0.15%/边 ----
-FEE_COMM_RATE = 0.00025
-FEE_MIN_COMM = 5.0
+# ---- 成本：佣金万 1（无最低 5 元）；过户费万 0.1；印花税万 5（卖出）；滑点 0.15%/边 ----
+FEE_COMM_RATE = 0.0001
+FEE_MIN_COMM = 0.0
 FEE_TRANSFER = 0.00001
 FEE_STAMP = 0.0005
 SLIP = 0.0015
 
-# ---- 仓位与风控（对齐《小林交易执行手册》V1.1）----
-PER_ORDER_PCT = 0.20        # 单票 2 万（20%）
-MAX_TOTAL_PCT = 0.60        # 总仓 ≤60%，留 40% 现金
-MAX_TOTAL_PCT_MIXED = 0.45  # 指数多空各半时降到 45%
-RISK_PER_TRADE = 0.01       # 单笔风险 ≤1%
-MAX_POSITIONS = 3
-MAX_DAY_PICKS = 3
-MAX_HOLD_DAYS = 3           # 交易日
+# ---- 仓位与风控：单笔风险 2% 反推仓位，可满仓可空仓 ----
+RISK_PER_TRADE = 0.02       # 单笔最大风险（成本价到止损价的亏损上限）
+MAX_POS_PCT = 0.50          # 单票仓位上限
+MAX_TOTAL_PCT = 1.00        # 总仓可满仓
+MAX_POSITIONS = 4           # 最多同时持有
+MAX_DAY_PICKS = 4
+MAX_HOLD_DAYS = 5           # 时间止损：交易日
+MAX_HOLD_DAYS_TREND = 10    # 趋势未破（站上 10 日线且浮盈）可延长持有
 STOP_LOSS = -0.05
-TAKE_PROFIT_1 = 0.04        # 第一批止盈 +4% 卖 1/3
-TAKE_PROFIT_2 = 0.08        # 第二批止盈 +8% 再卖 1/3
-TRAIL_FROM_HIGH = 0.03      # 到过 +8% 后，从最高点回撤 3% 清余仓
-GIVEBACK_EXIT = 0.03        # 到过 +8% 又跌回 +3% 全清
+TRAIL_ON = 0.04             # 曾涨到 +4% 才启用回撤止盈
+TRAIL_TIERS = ((0.15, 0.06), (0.08, 0.04), (0.04, 0.03))   # 最大浮盈 → 允许回撤
+TRAIL_FLOOR = 0.01          # 回撤止盈价不得低于成本 +1%，否则不触发（交给趋势/止损）
 STOP_COOLDOWN_DAYS = 3      # 止损后 3 个交易日冷却
-MAX_DAILY_STOPS = 2         # 当日止损 2 次停手
-DD_HALF = 0.05              # 账户回撤 5% 半仓
-DD_HALT = 0.08              # 账户回撤 8% 熔断
-ENTRY_START, ENTRY_END = 945, 1420   # 9:45 前只看不买，14:20 后只减不加
+MAX_DAILY_STOPS = 2         # 当日止损 2 次后降杠杆
+DD_HALF = 0.05              # 账户回撤 5% 降杠杆
+DD_HALT = 0.12              # 账户回撤 12% 熔断
+ENTRY_START, ENTRY_END = 935, 1455   # 09:35 开盘均价稳定后才买；14:55 后尾盘不追
 SNAP_MAX_AGE = 20           # 快照超过 20 分钟视为过期
 TOPN_THEME = 3              # 板块可买池前 3
 
@@ -132,6 +130,27 @@ def fee_sell(amount):
 
 def round100(n):
     return int(n // 100 * 100)
+
+
+def in_entry_window(hm):
+    """开仓窗口：09:35–11:30、13:00–14:55（午休与尾盘 5 分钟集合竞价不买）。"""
+    return (ENTRY_START <= hm <= 1130) or (1300 <= hm <= ENTRY_END)
+
+
+def trailing_ratio(high, cost):
+    """冲高回落止盈：按曾达到的最大浮盈给回撤容忍度，返回 (回撤比例, 触发价)。"""
+    peak_gain = high / cost - 1 if cost else 0
+    ratio = 0.0
+    for g, r in TRAIL_TIERS:
+        if peak_gain >= g:
+            ratio = r
+            break
+    if peak_gain < TRAIL_ON or ratio <= 0:
+        return 0.0, 0.0
+    trig = high * (1 - ratio)
+    if trig < cost * (1 + TRAIL_FLOOR):
+        return 0.0, 0.0          # 回撤价已落到成本附近，不按回撤止盈，交给趋势/止损
+    return ratio, trig
 
 
 def is_trading_session(hm=None):
@@ -395,11 +414,11 @@ def regime_of(emo, snap, news_score, global_rows, archive):
     score += 1 if news_score >= 4 else -1 if news_score <= -4 else 0
 
     if score >= 4 and dt <= 30 and zbl <= 30:
-        name, max_new, pos_pct = "强", MAX_DAY_PICKS, 0.60
+        name, max_new, pos_pct = "强", MAX_POSITIONS, 1.0
     elif score <= 0 or dt >= 45 or zbl >= 38 or news_score <= -6:
-        name, max_new, pos_pct = "弱", 0, 0.0
+        name, max_new, pos_pct = "弱", MAX_POSITIONS, 0.5
     else:
-        name, max_new, pos_pct = "中性", 2, 0.40
+        name, max_new, pos_pct = "中性", MAX_POSITIONS, 0.8
     return {
         "name": name, "score": score, "max_new": max_new, "pos_pct": pos_pct,
         "zt": zt, "dt": dt, "zb": zb, "zbl": zbl, "prev_zt": round(prev_zt, 1),
@@ -626,39 +645,34 @@ def manage_position(st, p, q, ctx):
         _sell(st, p, p["shares"], price * (1 - SLIP), "跌破开仓日低点，承接失效止损", today, dt, sl=True,
               extra={"chg": q["chg"]})
         return ["结构止损"]
-    # 4) 到过 +8% 后回落 +3% 全清 / 高点回撤 3% 移动止盈
-    if high >= cost * (1 + TAKE_PROFIT_2) and price <= cost * (1 + GIVEBACK_EXIT):
-        _sell(st, p, p["shares"], price * (1 - SLIP), "冲高回落至 +3% 以下，利润全清", today, dt,
-              extra={"chg": q["chg"]})
-        return ["利润回吐清仓"]
-    if high >= cost * (1 + TAKE_PROFIT_2) and price <= high * (1 - TRAIL_FROM_HIGH):
-        _sell(st, p, p["shares"], price * (1 - SLIP), "移动止盈：自高点回撤 3%", today, dt,
-              extra={"chg": q["chg"]})
-        return ["移动止盈"]
-    # 5) 分批止盈：+4% 卖 1/3，+8% 再卖 1/3
-    if int(p.get("tp_stage") or 0) == 1 and price >= cost * (1 + TAKE_PROFIT_2):
-        sh = round100(p["shares"] * 0.5)
-        if 100 <= sh < p["shares"]:
-            _sell(st, p, sh, price * (1 - SLIP), "第二批止盈 +8% 再卖 1/3", today, dt,
-                  extra={"chg": q["chg"]})
-            p["tp_stage"] = 2
-            return ["分批止盈2"]
-    if int(p.get("tp_stage") or 0) == 0 and price >= cost * (1 + TAKE_PROFIT_1):
-        sh = round100(p["shares"] * 0.34)
-        if 100 <= sh < p["shares"]:
-            _sell(st, p, sh, price * (1 - SLIP), "第一批止盈 +4% 卖 1/3", today, dt,
-                  extra={"chg": q["chg"]})
-            p["tp_stage"] = 1
-            return ["分批止盈1"]
-    # 6) 主线退潮 + 主力流出
+    # 4) 冲高回落跟踪止盈：不按固定 +4%/+8% 止盈，趋势未破（10 日线上方）就继续拿
+    ratio, trig = trailing_ratio(high, cost)
+    if ratio and price <= trig:
+        _sell(st, p, p["shares"], price * (1 - SLIP),
+              "冲高回落：最大浮盈%.1f%%后回撤%.1f%%（高点%.2f→%.2f）" % (
+                  (high / cost - 1) * 100, ratio * 100, high, price),
+              today, dt, extra={"chg": q["chg"]})
+        return ["冲高回落止盈"]
+    # 4b) 趋势线：曾有过浮盈且已跌破 10 日线 → 趋势结束离场（先于回撤阈值，避免坐过山车）
+    ma = (ctx.get("ma10") or {}).get(p["code"])
+    if ma and high >= cost * (1 + TRAIL_ON) and ret > 0.005 and price < ma:
+        _sell(st, p, p["shares"], price * (1 - SLIP),
+              "获利后跌破10日线（%.2f）趋势转弱，趋势止盈离场" % ma,
+              today, dt, extra={"chg": q["chg"]})
+        return ["跌破趋势线止盈"]
+    # 5) 主线退潮 + 主力流出
     if p.get("theme") not in ctx["themes_now"] and ret < -0.02 and \
             (ctx["funds"].get(p["code"]) or {}).get("main", 0) < -2e7:
         _sell(st, p, p["shares"], price * (1 - SLIP), "所属主线退潮且主力大幅流出，主动止损",
               today, dt, sl=True, extra={"chg": q["chg"]})
         return ["主线退潮止损"]
-    # 7) 时间止损：交易日满 3 天，14:30 后
-    if p.get("hold_days", 0) >= MAX_HOLD_DAYS and hm >= 1430:
-        _sell(st, p, p["shares"], price * (1 - SLIP), "持有满 %d 个交易日未达目标，时间止损离场" % MAX_HOLD_DAYS,
+    # 6) 时间止损：交易日满 5 天（14:30 后）；站上 10 日线且浮盈可延长到 10 天
+    hold_limit = MAX_HOLD_DAYS
+    if ma and price >= ma and ret > 0:
+        hold_limit = MAX_HOLD_DAYS_TREND
+    if p.get("hold_days", 0) >= hold_limit and hm >= 1430:
+        _sell(st, p, p["shares"], price * (1 - SLIP),
+              "持有满 %d 个交易日未达目标且趋势走平，时间止损离场" % hold_limit,
               today, dt, extra={"chg": q["chg"]})
         return ["时间止损"]
     return []
@@ -667,37 +681,40 @@ def manage_position(st, p, q, ctx):
 # ---------------- 主流程 ----------------
 
 def migrate_fees(st):
-    """一次性把旧费率（佣金万2.5/最低5元、无过户费）的存量持仓与闭环重算为新费率，差额退回现金。"""
-    if st.get("fee_rev") == 2:
+    """一次性把旧费率（万2.5+最低5元 / 万1+最低5元）存量持仓与闭环重算为当前费率，差额退回现金。"""
+    if st.get("fee_rev") == 3:
         return st
     refund = 0.0
     for p in st.get("positions", []):
         old = float(p.get("fee") or 0)
         amt = float(p.get("amount") or 0)
-        new = round(amt * FEE_COMM_RATE + amt * FEE_TRANSFER, 2)
+        new = fee_buy(amt)
         refund += old - new
         p["fee"] = new
     for c in st.get("closed", []):
         old_b = float(c.get("fee") or 0)
         amt = float(c.get("amount") or 0)
-        new_b = round(amt * FEE_COMM_RATE + amt * FEE_TRANSFER, 2)
+        new_b = fee_buy(amt)
         close_amt = c.get("close_amount") or (c.get("close_price") or 0) * (c.get("shares") or 0)
         old_s = float(c.get("close_fee") or 0)
-        new_s = round(close_amt * FEE_COMM_RATE + close_amt * FEE_TRANSFER + close_amt * FEE_STAMP, 2)
+        new_s = fee_sell(close_amt)
         refund += (old_b - new_b) + (old_s - new_s)
         c["fee"], c["close_fee"] = new_b, new_s
         cost = amt + new_b
         c["pnl"] = round((c.get("close_amount") or 0) - new_s - cost, 2)
         c["pnl_pct"] = round(c["pnl"] / cost * 100, 2) if cost else 0
     st["cash"] = round(float(st.get("cash") or 0) + refund, 2)
-    st["fee_rev"] = 2
+    st["fee_rev"] = 3
     return st
 
 
-def order_budget(equity, code):
-    """单笔预算：min(2 万, 1% 风险 ÷ 有效止损距离)；20cm 票按 7.5% 止损距离自动减半。"""
+def order_budget(equity, code, room=None, scale=1.0):
+    """单笔预算 = 单笔风险额 ÷ 止损距离：主板 2%/5%=40%，20cm 票 2%/7.5%=26.7%，再乘降杠杆系数、受单票 50% 与剩余额度约束。"""
     stop_pct = 0.05 if code[:2] in ("60", "00") else 0.075
-    return min(equity * PER_ORDER_PCT, equity * RISK_PER_TRADE / stop_pct)
+    b = min(equity * RISK_PER_TRADE * scale / stop_pct, equity * MAX_POS_PCT)
+    if room is not None:
+        b = min(b, room)
+    return max(0.0, b)
 
 
 def run(snap_path="market_latest.json", archive_path="archive.json", state_path=STATE_PATH):
@@ -756,7 +773,16 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
     # 1) 持仓检查与卖出闭环
     if trade_now and st["positions"]:
         themes_now = [t[0] for t in (snap.get("th") or [])[:5]]
-        ctx = {"dt": dt, "today": today, "hm": hm, "themes_now": themes_now, "funds": funds}
+        ma_map = {}
+        for p in st["positions"]:
+            px = (quotes.get(p["code"]) or {}).get("price") or 0
+            sym = ("sh" if p["code"][0] == "6" else "sz") + p["code"]
+            try:
+                ma_map[p["code"]] = ma10(sym, px) if px else None
+            except Exception:
+                ma_map[p["code"]] = None
+        ctx = {"dt": dt, "today": today, "hm": hm, "themes_now": themes_now,
+               "funds": funds, "ma10": ma_map}
         for p in list(st["positions"]):
             q = quotes.get(p["code"])
             if not q or q["volume"] <= 0 or not quote_time_ok(q["time"], today, hm):
@@ -771,37 +797,48 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
             if any(a in ("硬止损", "结构止损", "低开止损", "止损离场") for a in acts):
                 st.setdefault("cool", {})[p["code"]] = today
 
-    # 2) 开仓判断（趋势开关 + 赚钱效应否决 + 额度 + 板块前排）
+    # 2) 开仓判断：情绪/趋势/赚钱效应只做「降杠杆系数」，不再禁止开仓；可满仓可空仓
     taken = []
-    entry_window = ENTRY_START <= hm <= ENTRY_END
+    entry_window = in_entry_window(hm)
     day_code = last_trading_day(dt)
     today_picks = [x["code"] for x in (st["marks"].get(day_code) or [])]
     fresh = snap_fresh(snap, dt)
     trend, trend_desc, _ = index_state()
 
-    vetoes = []
+    scale = 1.0
+    scale_notes = []
     if reg["name"] == "弱":
-        vetoes.append("情绪弱，严格执行空仓纪律")
+        scale *= 0.5
+        scale_notes.append("情绪弱×0.5")
     if reg["dt"] >= 42 or reg["zbl"] >= 35:
-        vetoes.append("跌停%d/炸板率%.0f%% 超阈值，不开新仓" % (reg["dt"], reg["zbl"]))
+        scale *= 0.6
+        scale_notes.append("跌停%d/炸板%.0f%%×0.6" % (reg["dt"], reg["zbl"]))
     if trend == "below":
-        vetoes.append("指数位于10日线下方，只减不加")
+        scale *= 0.5
+        scale_notes.append("指数10日线下方×0.5")
+    elif trend == "mixed":
+        scale *= 0.8
+        scale_notes.append("指数多空各半×0.8")
     if earning and (earning["avg"] < -1.5 or (earning["avg"] < 0.5 and earning["adv_rate"] < 20)):
-        vetoes.append("赚钱效应为负（昨日涨停今日均涨%.2f%%、晋级率%.1f%%）" % (earning["avg"], earning["adv_rate"]))
-    if dd >= DD_HALT:
-        vetoes.append("账户回撤%.1f%% 触发熔断，停止开仓" % (dd * 100))
+        scale *= 0.5
+        scale_notes.append("赚钱效应为负×0.5")
+    if dd >= DD_HALF:
+        scale *= 0.5
+        scale_notes.append("账户回撤%.1f%%×0.5" % (dd * 100))
     if stops_today >= MAX_DAILY_STOPS:
-        vetoes.append("当日止损已达%d次，停手" % stops_today)
-    if not fresh:
-        vetoes.append("当日主线快照已过期")
+        scale *= 0.5
+        scale_notes.append("当日止损%d次×0.5" % stops_today)
 
-    if trade_now and entry_window and not vetoes:
-        pos_cap = MAX_TOTAL_PCT_MIXED if trend == "mixed" else MAX_TOTAL_PCT
-        if dd >= DD_HALF:
-            pos_cap = min(pos_cap, MAX_TOTAL_PCT * 0.5)  # 回撤 5% 半仓
-        max_total = equity * pos_cap
+    hard = []
+    if dd >= DD_HALT:
+        hard.append("账户回撤%.1f%% 达到熔断线，停止开仓" % (dd * 100))
+    if not fresh:
+        hard.append("当日主线快照已过期")
+
+    if trade_now and entry_window and not hard:
+        max_total = equity * MAX_TOTAL_PCT
         room = max(0.0, min(st["cash"], max_total - held_value))
-        slot = min(reg["max_new"] - len(today_picks), MAX_POSITIONS - len(st["positions"]))
+        slot = MAX_POSITIONS - len(st["positions"])
         used_theme = {}
         for p in st["positions"]:
             used_theme[p.get("theme")] = 1
@@ -848,7 +885,7 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
             ma_ok = stock_above_ma10(code, c["q"]["price"])
             if ma_ok is False:
                 continue                                   # 个股在 10 日线下方不入场
-            budget = min(order_budget(equity, code), room, st["cash"] * 0.9)
+            budget = order_budget(equity, code, min(room, st["cash"] * 0.995), scale)
             fill = round(c["q"]["price"] * (1 + SLIP), 3)
             shares = round100(budget / fill)
             if shares < 100:
@@ -876,17 +913,18 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
             held_value += amount
         st["marks"][day_code] = ([{"code": r["code"], "name": r["name"], "logic": r["logic"]} for r in taken]
                                  + (st["marks"].get(day_code) or []))[:20]
+        sc_txt = ("，降杠杆：" + "/".join(scale_notes)) if scale_notes else ""
         if taken:
-            st["note"] = "开仓 %s；情绪%s，仓位按纪律控制" % (
-                "、".join(r["name"] for r in taken), reg["name"])
+            st["note"] = "开仓 %s（共%d只，仓位按 2%% 单笔风险反推）%s" % (
+                "、".join(r["name"] for r in taken), len(st["positions"]), sc_txt)
         elif slot <= 0 or room < 10000:
-            st["note"] = "仓位/额度已满（持仓%d只），按纪律不开新仓" % len(st["positions"])
+            st["note"] = "仓位已满（持仓%d只），不开新仓" % len(st["positions"])
         else:
-            st["note"] = "情绪%s，未找到同时满足主线/资金/均价/回撤/板块前排的标的，空仓等待" % reg["name"]
-    elif trade_now and vetoes:
-        st["note"] = "；".join(vetoes) + "，不开新仓"
+            st["note"] = "未找到同时满足主线/资金/均价/回撤/板块前排的标的，空仓等待%s" % sc_txt
+    elif trade_now and hard:
+        st["note"] = "；".join(hard) + "，不开新仓"
     elif trade_now and not entry_window:
-        st["note"] = "非开仓窗口（09:45–14:20）：只跟踪持仓、只减不加"
+        st["note"] = "非开仓窗口（09:35–11:30 / 13:00–14:55）：只跟踪持仓、只减不加"
     # 非交易时段不覆盖当日 note
 
     # 3) 持仓盯市（供前端展示浮盈）
