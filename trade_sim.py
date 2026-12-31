@@ -82,6 +82,7 @@ def fresh_state():
         "init": INIT_CAPITAL, "cash": INIT_CAPITAL, "positions": [], "closed": [],
         "marks": {}, "daily": [], "news_brief": [], "global_brief": [],
         "alerts": [], "alert_sig": {}, "rec_picks": {},
+        "top3": {"t": "", "items": []},
         "regime": "盘前待开", "last_run": "", "note": "",
     }
 
@@ -309,6 +310,35 @@ def entry_score(c, reg):
     return round(s, 1)
 
 
+def rank_candidates(cands, reg, snap, today, hm, hold_codes, today_picks, used_theme):
+    """严格开仓条件下的候选排序（开仓与机会提示 TOP3 共用同一套过滤）。"""
+    ranked = []
+    for c in cands:
+        q, main = c["q"], c["main"]
+        code = c["code"]
+        if code in hold_codes or code in today_picks or q["volume"] <= 0 or not quote_time_ok(q["time"], today, hm):
+            continue
+        chg = q["chg"]
+        lim_up = q["limit_up"] or q["prev"] * (1.2 if code.startswith("30") else 1.1)
+        if chg >= (lim_up / q["prev"] - 1) * 100 - 0.4:
+            continue                                   # 已涨停/接近涨停，买不到
+        if chg < 0.8 or chg > (11.5 if code.startswith("30") else 6.8):
+            continue                                   # 不追高、不接弱势
+        if q["price"] < q["vwap"] * 0.995:
+            continue                                   # 跌破均价不接
+        if q["amount"] < 3000 or main < 5e6:
+            continue                                   # 流动性+主力净入门槛
+        dd = (q["high"] - q["price"]) / q["high"] * 100
+        if dd > 3.0:
+            continue                                   # 日内尖顶回落
+        theme = c["themes"][0]
+        if used_theme.get(theme, 0) >= 1 and len((snap.get("th") or [])) >= 3:
+            continue                                   # 同主线不重复开仓
+        ranked.append((entry_score(c, reg), c, theme))
+    ranked.sort(key=lambda x: -x[0])
+    return ranked
+
+
 def entry_reason(c, reg):
     q, main = c["q"], c["main"] / 1e8
     return ("%s主线(强度%d/%d涨停)核心票，现价+%.2f%%站上均价、主力净入%+.2f亿，"
@@ -499,6 +529,17 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
     day_code = last_trading_day(dt)
     today_picks = [x["code"] for x in (st["marks"].get(day_code) or [])]
     snap_fresh = snap.get("td") == dt.strftime("%m-%d")  # 主线快照必须是当日
+    used_theme = {}
+    for p in st["positions"]:
+        used_theme[p["theme"]] = used_theme.get(p["theme"], 0) + 1
+    ranked = (rank_candidates(cands, reg, snap, today, hm, hold_codes, today_picks, used_theme)
+              if trade_now else [])
+    if trade_now and ranked:
+        # 机会提示 TOP3：按开仓评分排序的当前最优前三（随轮次更新时间）
+        st["top3"] = {"t": dt.strftime("%m-%d %H:%M"), "items": [
+            {"code": c["code"], "name": c["name"], "theme": th,
+             "price": c["q"]["price"], "chg": c["q"]["chg"], "score": round(sc, 1)}
+            for sc, c, th in ranked[:3]]}
     if trade_now and entry_window and reg["max_new"] > 0 and snap_fresh:
         # 主线退潮/跌停过多直接空仓
         if reg["dt"] >= 42 or reg["zbl"] >= 35 or reg["name"] == "弱":
@@ -510,36 +551,7 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
             total_asset = st["cash"] + held_value
             room = max(0.0, min(st["cash"], max_total - held_value, total_asset * reg["pos_pct"] - held_value))
             slot = min(reg["max_new"] - len(today_picks), MAX_POSITIONS - len(st["positions"]))
-            used_theme = {}
-            for p in st["positions"]:
-                used_theme[p["theme"]] = used_theme.get(p["theme"], 0) + 1
             per_order = INIT_CAPITAL * (0.32 if reg["name"] == "强" else 0.25)
-
-            ranked = []
-            for c in cands:
-                q, main = c["q"], c["main"]
-                code = c["code"]
-                if code in hold_codes or code in today_picks or q["volume"] <= 0 or not quote_time_ok(q["time"], today, hm):
-                    continue
-                chg = q["chg"]
-                lim_up = q["limit_up"] or q["prev"] * (1.2 if code.startswith("30") else 1.1)
-                if chg >= (lim_up / q["prev"] - 1) * 100 - 0.4:
-                    continue                                   # 已涨停/接近涨停，买不到
-                if chg < 0.8 or chg > (11.5 if code.startswith("30") else 6.8):
-                    continue                                   # 不追高、不接弱势
-                if q["price"] < q["vwap"] * 0.995:
-                    continue                                   # 跌破均价不接
-                if q["amount"] < 3000 or main < 5e6:
-                    continue                                   # 流动性+主力净入门槛
-                dd = (q["high"] - q["price"]) / q["high"] * 100
-                if dd > 3.0:
-                    continue                                   # 日内尖顶回落
-                theme = c["themes"][0]
-                if used_theme.get(theme, 0) >= 1 and len((snap.get("th") or [])) >= 3:
-                    continue                                   # 同主线不重复开仓
-                ranked.append((entry_score(c, reg), c, theme))  # 满仓时也保留优质候选用于机会提示
-
-            ranked.sort(key=lambda x: -x[0])
             for sc, c, theme in ranked:
                 if len(taken) >= slot or room < 10000:
                     break
