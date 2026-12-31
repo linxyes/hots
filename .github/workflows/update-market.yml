@@ -189,6 +189,21 @@ jobs:
                 sleep "$S"
                 continue
               fi
+              if [ "$HM" -ge 1454 ] && [ "$HM" -le 1459 ]; then
+                # 尾盘窗口：14:54–14:59 每 30 秒轻量轮（竞价 14:57–15:00 不再跑全量，避免挤掉收盘竞价行情）；
+                # 14:54–14:55 首轮插一次全量（超时 60s，确保 14:57 前完成），15:00 后第一轮恢复全量刷新收盘快照。
+                if [ "$HM" -ge 1454 ] && [ "$HM" -le 1455 ] && [ ! -f /tmp/full_tail_pre_done ]; then
+                  touch /tmp/full_tail_pre_done
+                  echo "[$(ts)] 尾盘竞价前快照点：跑一次全量抓取刷新快照（超时 60s）"
+                  if SKIP_DEBUG=1 do_round 0 60; then LAST_OK=1; else LAST_OK=0; fi
+                else
+                  if do_round 1; then LAST_OK=1; else LAST_OK=0; fi
+                fi
+                S=$(( 30 - ( $(date +%s) - T0 ) ))
+                [ "$S" -lt 5 ] && S=5
+                sleep "$S"
+                continue
+              fi
               if do_round 0; then LAST_OK=1; else LAST_OK=0; fi
               NOW=$(date +%s)
               [ "$NOW" -ge "$END" ] && break

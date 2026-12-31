@@ -255,10 +255,13 @@ h+=closed.slice(-30).reverse().map(function(c){return '<div class="tlogic"><b>'+
 }
 if(!pos.length&&!closed.length)h+='<div class="tlogic">严格开仓条件下暂未成交，宁可空仓也不强开仓；★ 为当日选中并标注在「今日热点方向」的个股。</div>';
 var al=st.alerts||[];
+if(st.prebase&&st.prebase.s&&!al.some(function(a){return a.k==='盘前'&&a.s===st.prebase.s;}))al=[st.prebase].concat(al);
 h+='<div class="ttab"><b>盘中变动提示</b>（只报变化：情绪/主线/指数/候选TOP3/持仓/板块）</div>';
 if(al.length){
-h+='<div class="tal">'+al.slice(-12).reverse().map(function(a){var k=a.k||'变动',cls=(k==='机会'||k==='竞价机会'||k==='竞价打板'||k==='成交')?'rec':(k==='情绪'?'weak':(k==='持仓'||k==='隔夜止损'?'risk':'pm'));return '<div class="ta '+cls+'"><span class="tat">'+esc(a.t||'')+'</span><span class="tak">'+esc(k)+'</span><span class="tas">'+esc(a.s||'')+'</span></div>';}).join('')+'</div>';
-}else h+='<div class="tlogic">9:20 起出现情绪/主线/指数/候选TOP3/持仓/板块的变化时逐条记录（只报变化，不重复复读；9:20 盘前→9:25 竞价→9:32 开盘，带【竞价】/【开盘】标签）；9:30–9:36 开盘观察提示与盘后候选提示也列在这里。</div>';
+var alv=al.slice(-30);
+if(st.prebase&&st.prebase.s&&!alv.some(function(a){return a.k==='盘前'&&a.s===st.prebase.s;}))alv=[st.prebase].concat(alv);
+h+='<div class="tal">'+alv.reverse().map(function(a){var k=a.k||'变动',cls=(k==='机会'||k==='竞价机会'||k==='竞价打板'||k==='成交')?'rec':(k==='情绪'?'weak':(k==='持仓'||k==='隔夜止损'?'risk':'pm'));return '<div class="ta '+cls+'"><span class="tat">'+esc(a.t||'')+'</span><span class="tak">'+esc(k)+'</span><span class="tas">'+esc(a.s||'')+'</span></div>';}).join('')+'</div>';
+}else h+='<div class="tlogic">9:16 先记录一条昨日热点方向（盘前基线）；9:20 起出现情绪/主线/指数/候选TOP3/持仓/板块的变化时逐条记录（只报变化，不重复复读；9:20 盘前→9:25 竞价→9:32 开盘，带【竞价】/【开盘】标签）；9:30–9:36 开盘观察提示与 15:00–15:30 盘后候选提示也列在这里（与机会提示 TOP3 同源）。</div>';
 $('tbox').innerHTML=h;
 }
 function loadTrade(){

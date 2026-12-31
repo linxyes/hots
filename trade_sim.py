@@ -57,6 +57,7 @@ DD_HALT = 0.12              # 账户回撤 12% 熔断
 OPEN_HINT_FROM = 930                 # 9:30–9:36 开盘观察期：只做机会提示、不自动开仓
 ENTRY_START, ENTRY_END = 936, 1500   # 9:36 起才允许开仓（9:36–9:45 仍校验不破 9:25 竞价开盘价）；含 14:57–15:00 收盘集合竞价
 AFTER_START, AFTER_END = 1505, 1530  # 盘后固定价格交易（15:05–15:30，按收盘价成交）
+POST_CLOSE_START, POST_CLOSE_END = 1500, 1530  # 收盘后候选机会提示窗口（15:00–15:30，只提示不下单）
 SNAP_MAX_AGE = 20           # 快照超过 20 分钟视为过期
 TOPN_THEME = 3              # 板块可买池前 3
 
@@ -125,7 +126,7 @@ def push_alert(st, dt, kind, text, key):
     sigs[key] = text
     al = st.setdefault("alerts", [])
     al.append({"t": dt.strftime("%m-%d %H:%M:%S"), "k": kind, "s": text})
-    st["alerts"] = al[-40:]
+    st["alerts"] = al[-80:]
 
 
 _REG_RANK = {"弱": 0, "中性": 1, "强": 2}
@@ -221,6 +222,25 @@ def update_watch(st, dt, snap, reg, trend, trend_desc, earning, quotes, today):
                    - datetime.strptime(str(old.get("day")), "%Y%m%d")).days
         except Exception:
             gap = 999
+    # 9:16 盘前基线：把昨日热点方向概况写入记录（每日一次；优先取昨日收盘 chg_state，否则取盘前快照）
+    if hm < 930 and st.get("prebase_day") != today:
+        src = old if (old and 0 < gap <= 10) else cur
+        th_txt = "、".join("%s%d" % (n, int(sv or 0)) for n, sv in
+                           zip(src.get("themes") or [], src.get("theme_strength") or [])) or "--"
+        con_txt = "、".join((src.get("concept") or [])[:3]) or "--"
+        ea = ""
+        if src.get("earn") is not None:
+            ea = "；赚钱效应 均涨%+.2f%%" % float(src["earn"])
+            if src.get("adv") is not None:
+                ea += "/晋级%.0f%%" % float(src["adv"])
+        pb_text = ("昨日热点方向（盘前基线 %s）：主线 %s；领涨概念 %s；涨停%d/跌停%d 炸板率%.0f%%；情绪%s（分%d）%s" % (
+            dt.strftime("%H:%M"), th_txt, con_txt,
+            int(src.get("zt") or 0), int(src.get("dt") or 0), float(src.get("zbl") or 0),
+            src.get("regime") or "--", int(src.get("score") or 0), ea))
+        push_alert(st, dt, "盘前", pb_text, "prebase")
+        st["prebase"] = {"t": dt.strftime("%m-%d %H:%M:%S"), "k": "盘前", "s": pb_text}
+        st["prebase_day"] = today
+
     # 9:20 前只建基线；跨日首轮若已在 9:20 后，则用昨日状态作「昨日→竞价」的对比基准（超过 10 天视为过期只建基线）
     if not old or hm < 920 or gap < 0 or gap > 10:
         st["chg_state"] = cur
@@ -363,6 +383,7 @@ def fresh_state():
         "alerts": [], "alert_sig": {}, "cool": {}, "peak": INIT_CAPITAL,
         "auction": [],
         "top3": {"t": "", "items": []}, "status": {}, "chg_state": {}, "chg_cool": {},
+        "prebase_day": "", "prebase": {},
         "regime": "盘前待开", "last_run": "", "note": "", "ver": STATE_VER,
     }
 
@@ -1495,6 +1516,7 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
     today = day_key(dt)
     hm = hhmm(dt)
     after_hours = is_after_hours(hm)
+    post_close = dt.weekday() < 5 and POST_CLOSE_START <= hm <= POST_CLOSE_END
     trade_now = dt.weekday() < 5 and (is_trading_session(hm) or after_hours)
     st["last_run"] = dt.strftime("%Y-%m-%d %H:%M:%S")
 
@@ -1671,7 +1693,7 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
     if dt.weekday() < 5 and AUCTION_OPEN <= hm <= 936:
         au_changed = auction_step(st, snap, archive, quotes, dt, today, hm, equity, held_value, scale)
 
-    if trade_now and (entry_window or hint_mode) and (not hard or hint_mode):
+    if (post_close and not hard) or (trade_now and (entry_window or hint_mode) and (not hard or hint_mode)):
         max_total = equity * MAX_TOTAL_PCT
         room = max(0.0, min(st["cash"], max_total - held_value))
         slot = MAX_POSITIONS - len(st["positions"])
@@ -1694,8 +1716,8 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
             chg = q["chg"]
             if chg >= (lim_up / q["prev"] - 1) * 100 - 0.4:
                 continue                                   # 已涨停/接近涨停
-            if after_hours and q["price"] >= lim_up * 0.999:
-                continue                                   # 涨停封板：盘后固定价格买入排不到单
+            if post_close and q["price"] >= lim_up * 0.999:
+                continue                                   # 涨停封板：收盘后/盘后提示不纳入追板候选
             if chg < 0.8 or chg > cap + 0.05:
                 continue                                   # 涨幅额度 ≤ 涨停幅度 1/3，不追半山腰
             if q["price"] < q["vwap"] * 0.995:
@@ -1748,17 +1770,20 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
                     if hot1.get("cx"):
                         st["note"] += "（概念集中：" + "、".join("%s×%d" % (k, v) for k, v in hot1["cx"][:2]) + "）"
             ranked = []
-        if after_hours:
-            # 盘后固定价格时段只做「开仓机会提示」，不自动下单：避免按收盘价 100% 成交的乐观偏差
-            if ranked:
-                names = "、".join("%s(%s%+.2f%%)" % (c["name"], theme, c["q"]["chg"])
-                                 for _, c, theme in ranked[:3])
+        if post_close:
+            # 15:00 收盘后–15:30 只做「开仓机会提示」，不自动下单：避免按收盘价/盘后价 100% 成交的乐观偏差。
+            # 直接取上方刚写入的 top3（与页面「机会提示 TOP3」同一份 ranked[:3]，顺序/名称/评分完全一致）
+            tp = (st.get("top3") or {}).get("items") or []
+            if tp:
+                names = "、".join("%s(%s %+.2f%% 评分%.1f)" % (
+                    x.get("name") or "", x.get("theme") or "--",
+                    float(x.get("chg") or 0), float(x.get("score") or 0)) for x in tp)
                 push_alert(st, dt, "机会",
-                           "盘后固定价格时段候选：" + names + "，可作次日开盘观察（仅提示，不自动下单）",
+                           "盘后(15:00-15:30)候选提示：" + names + "（与机会提示TOP3同源，仅提示，不自动下单）",
                            "after_hours_hint")
-                st["note"] = "盘后(15:05-15:30)候选提示：" + names + "（仅提示，不自动下单）"
+                st["note"] = "盘后(15:00-15:30)候选提示：" + names + "（仅提示，不自动下单）"
             else:
-                st["note"] = "盘后(15:05-15:30)无符合条件候选"
+                st["note"] = "盘后(15:00-15:30)无符合条件候选"
             ranked = []
         for sc, c, theme in ranked:
             if len(taken) >= slot or room < 10000:
@@ -1803,8 +1828,8 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
                 "、".join(r["name"] for r in taken), len(st["positions"]), sc_txt)
         elif hint_mode:
             pass                                # 9:30–9:36 开盘观察提示已写入 note，不覆盖
-        elif after_hours:
-            pass                                # 盘后提示已写入 note，不覆盖
+        elif post_close:
+            pass                                # 收盘后/盘后提示已写入 note，不覆盖
         elif slot <= 0 or room < 10000:
             st["note"] = "仓位已满（持仓%d只），不开新仓" % len(st["positions"])
         else:
