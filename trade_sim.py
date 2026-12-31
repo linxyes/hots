@@ -81,7 +81,7 @@ def fresh_state():
     return {
         "init": INIT_CAPITAL, "cash": INIT_CAPITAL, "positions": [], "closed": [],
         "marks": {}, "daily": [], "news_brief": [], "global_brief": [],
-        "alerts": [], "alert_sig": {},
+        "alerts": [], "alert_sig": {}, "rec_picks": {},
         "regime": "盘前待开", "last_run": "", "note": "",
     }
 
@@ -389,6 +389,40 @@ def migrate_alerts(st, quotes=None):
     return st
 
 
+def migrate_recs(st, snap=None):
+    """从历史机会提示回填推荐标的（供热点方向蓝星标注），幂等。"""
+    name_code = {}
+    for t in ((snap or {}).get("th") or []):
+        for arr in (t[8] if len(t) > 8 else [], t[10] if len(t) > 10 else [],
+                    t[14] if len(t) > 14 else [], t[15] if len(t) > 15 else []):
+            for r in arr:
+                if len(r) > 6 and r[0] and r[6]:
+                    name_code[str(r[0])] = str(r[6])
+    year = now_bj().year
+    book = st.setdefault("rec_codebook", {})
+    recs = st.setdefault("rec_picks", {})
+    for a in st.get("alerts", []):
+        if a.get("k") != "机会":
+            continue
+        m = re.search(r"仍有好机会：([^（]+)（", a.get("s") or "")
+        if not m:
+            continue
+        nm = m.group(1).strip()
+        tm = re.match(r"(\d\d)-(\d\d) ", a.get("t") or "")
+        day = "%04d%s%s" % (year, tm.group(1), tm.group(2)) if tm else day_key(now_bj())
+        arr = recs.setdefault(day, [])
+        code = name_code.get(nm) or book.get(nm) or ""
+        if code:
+            book[nm] = code
+        keys = {code, nm} if code else {nm}
+        for x in arr:
+            if x.get("name") == nm and not x.get("code") and code:
+                x["code"] = code
+        if not any((x.get("code") in keys or x.get("name") == nm) for x in arr):
+            arr.append({"code": code, "name": nm, "t": a.get("t", "")})
+    return st
+
+
 def run(snap_path="market_latest.json", archive_path="archive.json", state_path=STATE_PATH):
     snap = load_json(snap_path, {})
     archive = load_json(archive_path, {})
@@ -421,6 +455,7 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
     codes = list(dict.fromkeys([c for c in hold_codes + cand_hint if re.match(r"^(60|00|30)\d{4}$", c)]))
     quotes = live_quotes(codes)
     migrate_alerts(st, quotes)
+    migrate_recs(st, snap)
     funds = fm.fetch_funds(list(dict.fromkeys(hold_codes + [c["code"] for c in candidates(snap, quotes, {})])))
     # 同步候选资金
     cands = candidates(snap, quotes, funds)
@@ -549,6 +584,10 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
                 if good:
                     sc, c, th = good[0]
                     q = c["q"]
+                    recs = st.setdefault("rec_picks", {}).setdefault(today, [])
+                    if not any(x.get("code") == c["code"] for x in recs):
+                        recs.append({"code": c["code"], "name": c["name"],
+                                     "price": q["price"], "t": dt.strftime("%m-%d %H:%M:%S")})
                     push_alert(st, dt, "机会", "仓位/额度已满（持仓%d只）仍有好机会：%s（%s，开仓价%.2f，现价%+.2f%%，主力净入%+.2f亿，评分%.1f），仅提示不追仓" % (
                         len(st["positions"]), c["name"], th, q["price"], q["chg"], c["main"] / 1e8, sc),
                         "pick:" + c["code"])
