@@ -989,7 +989,6 @@ def earning_effect(zt_codes, quotes, archive, today):
     """昨日涨停今日表现（赚钱效应）：用 archive 前一日 zt_codes + 实时行情现算；失败回退 prev_perf。
     同时给出「昨日涨停今日竞价高开率」（开盘价 > 昨收家数占比）与平均高开幅度，9:45–10:00 早盘窗口用它判赚钱效应。"""
     vals = []
-    gaps = []
     for c in zt_codes or []:
         q = quotes.get(c)
         if not q or q.get("prev", 0) <= 0:
@@ -998,11 +997,9 @@ def earning_effect(zt_codes, quotes, archive, today):
         lim = q.get("limit_up") or prev * (1.2 if c.startswith("30") else 1.1)
         adv = q["chg"] >= (lim / prev - 1) * 100 - 0.3
         vals.append((q["chg"], adv))
-        if q.get("open", 0) > 0:
-            gaps.append((q["open"] / prev - 1) * 100)
-    gap = {"gap_n": len(gaps),
-           "gap_rate": round(sum(1 for g in gaps if g > 0) / len(gaps) * 100, 1) if gaps else None,
-           "gap_avg": round(sum(gaps) / len(gaps), 2) if gaps else None}
+    g = fm.auction_gap_stats(zt_codes, quotes) or {}     # 竞价高开率同口径：复用快照侧函数，实时行情现算
+    gap = {"gap_n": g.get("n") or 0, "gap_hi": g.get("hi"),
+           "gap_rate": g.get("rate"), "gap_avg": g.get("avg")}
     if len(vals) >= 8:
         n = len(vals)
         adv = sum(1 for _, a in vals if a)
@@ -1023,19 +1020,41 @@ def earning_effect(zt_codes, quotes, archive, today):
 
 def auction_gap(snap, earning=None):
     """竞价高开率（%）：昨日涨停股今日竞价高开（开盘价 > 昨收）家数占比 + 平均高开幅度。
-    优先用实时行情现算（earning.gap_rate），缺失时回退快照 kp.go（fetch_market 同口径）；都无返回 None。"""
+    优先用实时行情现算（earning，9:25 开盘后每轮刷新），缺失时回退快照 kp.go（fetch_market 同口径）；都无返回 None。"""
     if earning and earning.get("gap_rate") is not None:
-        return {"n": earning.get("gap_n") or 0, "rate": float(earning["gap_rate"]),
-                "avg": earning.get("gap_avg")}
+        return {"n": earning.get("gap_n") or 0, "hi": earning.get("gap_hi"),
+                "rate": float(earning["gap_rate"]), "avg": earning.get("gap_avg")}
     kp = (snap or {}).get("kp") or {}
     if kp.get("go") is not None:
-        g = kp.get("ga")
         try:
-            g = None if g is None else float(g)
+            avg = None if kp.get("ga") is None else float(kp["ga"])
         except (TypeError, ValueError):
-            g = None
-        return {"n": int(kp.get("gn") or 0), "rate": float(kp["go"]), "avg": g}
+            avg = None
+        return {"n": int(kp.get("gn") or 0), "hi": kp.get("gh"),
+                "rate": float(kp["go"]), "avg": avg}
     return None
+
+
+def _sync_snap_gap(snap_path, gap):
+    """把实时行情现算的竞价高开率回写快照 kp（值有变化才写，原子替换）：
+    9:25 开盘后每轮交易引擎即可刷新，页面「全市场涨跌家数」卡片无需等下一轮全量抓取（更不用等 9:45）。"""
+    if not gap or not snap_path or not os.path.exists(snap_path):
+        return
+    try:
+        raw = load_json(snap_path, {})
+        kp = raw.get("kp") or {}
+        val = {"go": round(float(gap["rate"]), 1), "ga": gap.get("avg"),
+               "gn": gap.get("n"), "gh": gap.get("hi")}
+        if all(kp.get(k) == v for k, v in val.items()):
+            return
+        kp.update(val)
+        raw["kp"] = kp
+        tmp = snap_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(raw, f, ensure_ascii=False, separators=(",", ":"))
+        os.replace(tmp, snap_path)
+    except Exception:
+        pass
 
 
 # ---------------- 候选池与打分 ----------------
@@ -2357,6 +2376,8 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
         scale *= 0.8
         scale_notes.append("指数多空各半×0.8")
     gap = auction_gap(snap, earning)
+    if trade_day and earning and earning.get("gap_rate") is not None:
+        _sync_snap_gap(snap_path, gap)                   # 实时行情回写快照，卡片开盘即刷新
     if hm < AUCTION_GAP_FROM:
         # 早盘 9:45–10:00：昨日涨停尚未走出来（均涨/晋级率失真），改用「昨日涨停今日竞价高开率」判赚钱效应
         if gap and (gap["rate"] < AUCTION_GAP_WEAK_RATE

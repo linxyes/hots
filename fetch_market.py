@@ -384,17 +384,18 @@ def fetch_tencent(qq_codes, batch=55):
     return out
 
 
-def auction_gap_stats(codes):
+def auction_gap_stats(codes, quotes=None):
     """昨日涨停今日竞价高开率（%）：样本=昨日涨停股，高开=今日开盘价 > 昨收。
-    9:25 后开盘价才有值（盘前 open=0 自动跳过）；有效样本 < 5 只返回 None。
+    quotes 传入实时行情字典 {代码: {prev, open, ...}} 时直接现算（交易引擎每轮按实时行情刷新）；
+    缺省则用腾讯行情现抓（快照）。9:25 后开盘价才有值（盘前 open=0 自动跳过），有效样本 < 5 只返回 None。
     返回 {'n': 有效样本, 'hi': 高开家数, 'rate': 高开率%, 'avg': 平均高开幅度%}。"""
     codes = [str(c) for c in (codes or []) if re.match(r"^\d{6}$", str(c))]
     if len(codes) < 5:
         return None
-    qs = fetch_tencent([to_qq(c) for c in codes])
+    qs = None if quotes is not None else fetch_tencent([to_qq(c) for c in codes])
     gaps = []
     for c in codes:
-        q = qs.get(to_qq(c)) or {}
+        q = (quotes.get(c) if quotes is not None else qs.get(to_qq(c))) or {}
         prev, op = q.get("prev") or 0, q.get("open") or 0
         if prev > 0 and op > 0:
             gaps.append((op / prev - 1) * 100)
