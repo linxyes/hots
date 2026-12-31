@@ -399,7 +399,7 @@ def fetch_one_fund(code):
         prefix = "bj"
     try:
         r = get("https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/"
-                "MoneyFlow.ssi_ssfx_flzjtj?daima=" + prefix + code, headers=SINA_HEAD, timeout=10)
+                "MoneyFlow.ssi_ssfx_flzjtj?daima=" + prefix + code, headers=SINA_HEAD, timeout=8)
         j = json.loads(r.text)
         def f(k):
             try: return float(j.get(k) or 0)
@@ -420,7 +420,7 @@ def fetch_one_fund(code):
 
 def fetch_funds(codes):
     out = {}
-    with ThreadPoolExecutor(6) as ex:
+    with ThreadPoolExecutor(10) as ex:
         for code, v in ex.map(fetch_one_fund, list(dict.fromkeys(codes))):
             if v:
                 out[code] = v
@@ -1326,8 +1326,16 @@ def main(out_path="market_latest.json"):
     if _miss2:
         _sm = sina_group_members(_miss2)
         if _sm:
-            _sc = [r['code'] for rows in _sm.values() for r in rows
-                   if (r['chg'] is not None and 0 < r['chg'] < 9.9)]
+            # 新浪资金流接口在 runner 上很慢：兜底阶段按概念组抽样（每组最多 18 只），
+            # 避免 600-900 只概念股逐只请求把单轮拖过 300s 硬超时
+            _sc, _seen = [], set()
+            for rows in _sm.values():
+                cnt = 0
+                for r in rows:
+                    if r['chg'] is not None and 0 < r['chg'] < 9.9 and r['code'] not in _seen:
+                        _sc.append(r['code']); _seen.add(r['code']); cnt += 1
+                        if cnt >= 18:
+                            break
             _sf = fetch_funds(_sc)
             for rows in _sm.values():
                 for r in rows:
