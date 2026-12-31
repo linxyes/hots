@@ -476,6 +476,17 @@ def parse_pick_alert(text):
     return out
 
 
+def pick_alert_day(mmdd, now=None):
+    """把提示时间里的「MM-DD」换算为 YYYYMMDD：跨年（如 1 月看 12-31 的提示）归到上一年，避免误写成未来年份。"""
+    now = now or now_bj()
+    try:
+        mm, dd = int(mmdd[:2]), int(mmdd[3:5])
+    except (ValueError, TypeError):
+        return day_key(now)
+    y = now.year - 1 if (mm, dd) > (now.month, now.day) else now.year
+    return "%04d%02d%02d" % (y, mm, dd)
+
+
 def migrate_recs(st, snap=None, quotes=None):
     """从历史机会提示/TOP3 回填推荐标的（代码/主题/参考价，供热点方向星标与机会推荐行展示），幂等。"""
     name_code, code_theme = {}, {}
@@ -499,6 +510,18 @@ def migrate_recs(st, snap=None, quotes=None):
     year = now_bj().year
     book = st.setdefault("rec_codebook", {})
     recs = st.setdefault("rec_picks", {})
+    # 归一化：历史跨年误写到未来年份的推荐池（如 2027-01-01 写入的 20271231）并回上一年
+    for k0 in list(recs.keys()):
+        if len(k0) == 8 and k0.isdigit() and int(k0[:4]) == year and int(k0[4:6]) > now_bj().month:
+            nk = "%04d%s" % (year - 1, k0[4:])
+            base = recs.setdefault(nk, [])
+            for it in recs.pop(k0) or []:
+                cur = next((x for x in base if (it.get("code") and x.get("code") == it.get("code"))
+                            or (it.get("name") and x.get("name") == it.get("name"))), None)
+                if cur is None:
+                    base.append(it)
+                else:
+                    cur.update({kk: vv for kk, vv in it.items() if vv not in (None, "")})
     for a in st.get("alerts", []):
         if a.get("k") != "机会":
             continue
@@ -507,7 +530,7 @@ def migrate_recs(st, snap=None, quotes=None):
             continue
         nm = info["name"]
         tm = re.match(r"(\d\d)-(\d\d) ", a.get("t") or "")
-        day = "%04d%s%s" % (year, tm.group(1), tm.group(2)) if tm else day_key(now_bj())
+        day = pick_alert_day(a.get("t") or "", now_bj()) if tm else day_key(now_bj())
         arr = recs.setdefault(day, [])
         code = name_code.get(nm) or book.get(nm) or ""
         if code:
@@ -536,7 +559,7 @@ def migrate_recs(st, snap=None, quotes=None):
     t3 = st.get("top3") or {}
     if t3.get("items"):
         tm3 = re.match(r"(\d\d)-(\d\d) (\d\d):(\d\d)", t3.get("t") or "")
-        day3 = "%04d%s%s" % (year, tm3.group(1), tm3.group(2)) if tm3 else day_key(now_bj())
+        day3 = pick_alert_day(t3.get("t") or "", now_bj()) if tm3 else day_key(now_bj())
         arr3 = recs.setdefault(day3, [])
         for it in t3["items"]:
             code, nm = str(it.get("code") or ""), str(it.get("name") or "")
@@ -1717,8 +1740,21 @@ def manage_position(st, p, q, ctx):
     def _exit(shares, px, reason, sl_flag=False, act="", half=False):
         if close_auc:
             _queue_close_sell(st, p, shares, reason, sl_flag, dt, today, half=half)
+            push_alert(st, dt, "持仓",
+                       "收盘竞价申报卖出 %s：%s，%d 股（15:00 按收盘价结算）" % (
+                           p.get("name") or p["code"], reason, shares),
+                       "auc_sell_" + str(p["code"]))
             return "收盘竞价申报"
-        _sell(st, p, shares, px, reason, today, dt, sl=sl_flag, extra={"chg": q["chg"]})
+        rec = _sell(st, p, shares, px, reason, today, dt, sl=sl_flag, extra={"chg": q["chg"]})
+        if rec:
+            # 卖出留痕到「盘中研判 / 机会提示」记录框（止损/游资卖点/止盈/移动止盈都进记录）
+            push_alert(st, dt, "持仓" if sl_flag else "成交",
+                       "卖出 %s（%s）：%s，%.2f×%d股，盈亏%+.2f元(%+.2f%%)%s" % (
+                           p.get("name") or p["code"], "止损" if sl_flag else "止盈/风控",
+                           reason, px, int(rec.get("shares") or shares), float(rec.get("pnl") or 0),
+                           float(rec.get("pnl_pct") or 0),
+                           (" · 游资买点[%s]" % "/".join(p.get("setups") or [])) if p.get("setups") else ""),
+                       "sell_%s_%d" % (p.get("code"), hm))
         return act
 
     limit_dn = q.get("limit_down") or (q["prev"] * (0.8 if str(p.get("code", "")).startswith("30") else 0.9))

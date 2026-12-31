@@ -129,7 +129,13 @@ jobs:
               cp /tmp/snap_archive.json archive.json
               if [ -f /tmp/snap_concept_cache.json ]; then cp /tmp/snap_concept_cache.json concept_cache.json; fi
               if [ -f /tmp/snap_all_codes.json ]; then cp /tmp/snap_all_codes.json all_codes.json; fi
+              # 线上最新 trade_state 先备份：与本轮快照合并 alerts/rec_picks（防历史提示记录/手工回填被覆盖）
+              rm -f /tmp/remote_trade_state.json
+              if [ -f trade_state.json ]; then cp trade_state.json /tmp/remote_trade_state.json; fi
               if [ -f /tmp/snap_trade_state.json ]; then cp /tmp/snap_trade_state.json trade_state.json; fi
+              if [ -f merge_state.py ] && [ -f /tmp/remote_trade_state.json ] && [ -f /tmp/snap_trade_state.json ]; then
+                python3 merge_state.py /tmp/remote_trade_state.json /tmp/snap_trade_state.json trade_state.json || echo "[$(ts)] trade_state 合并失败，使用本轮快照"
+              fi
               git add market_latest.json archive.json
               if [ -f trade_state.json ]; then git add trade_state.json; fi
               if [ -f concept_cache.json ]; then git add concept_cache.json; fi

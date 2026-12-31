@@ -1391,9 +1391,16 @@ def main(out_path="market_latest.json"):
     if _miss:
         _codes = list(dict.fromkeys(r['code'] for k in _miss for r in _cc[k]))
         _cmap = tx_quotes(_codes)
-        # 主资金样本已抓过的直接复用，只对缺失代码补抓（避免概念兜底重复请求新浪）
-        _need = [c for c in _codes if (_cmap.get(c) is not None and _cmap.get(c) > 0)
-                 and c not in funds_raw]
+        # 主资金样本已抓过的直接复用，只对缺失代码补抓（避免概念兜底重复请求新浪）；按组抽样 ≤18 只，防单轮超时
+        _need, _need_seen = [], set()
+        for k in _miss:
+            cnt = 0
+            for r in _cc[k]:
+                c = r['code']
+                if cnt >= 18 or c in _need_seen or c in funds_raw:
+                    continue
+                if _cmap.get(c) is not None and _cmap.get(c) > 0:
+                    _need.append(c); _need_seen.add(c); cnt += 1
         _fmap = fetch_funds(_need) if _need else {}
         for k in _miss:
             for r in _cc[k]:
@@ -1408,16 +1415,15 @@ def main(out_path="market_latest.json"):
     if _miss2:
         _sm = sina_group_members(_miss2)
         if _sm:
-            _sc = [r['code'] for rows in _sm.values() for r in rows
-                   if (r['chg'] is not None and 0 < r['chg'] < 9.9) and r['code'] not in funds_raw]
-            _sf = fetch_funds(_sc) if _sc else {}
+            # 新浪概念兜底只补成分与涨幅，不再逐只请求资金流（几百只请求会拖垮单轮）；本轮主资金流样本已有的直接复用
             for rows in _sm.values():
                 for r in rows:
-                    fr = _sf.get(r['code']) or funds_raw.get(r['code'])
+                    fr = funds_raw.get(r['code'])
                     r['main'] = fr['main'] if fr else None
             em_members_by_key.update(_sm)
-            print("sina concept fallback: %d groups %s, %d stocks, fund %d" % (
-                len(_sm), list(_sm.keys()), sum(len(v) for v in _sm.values()), len(_sf)), flush=True)
+            _sf_n = sum(1 for rows in _sm.values() for r in rows if r['main'] is not None)
+            print("sina concept fallback: %d groups %s, %d stocks, fund reused %d" % (
+                len(_sm), list(_sm.keys()), sum(len(v) for v in _sm.values()), _sf_n), flush=True)
     print("themes all:", [(t["key"], t["name"], t["rating"], t["seats"], t["limits"], t["max_board"]) for t in themes_all[:9]])
 
     # ---------- 个股概念标签（双榜整合 / 主力资金透视 概念列） ----------
