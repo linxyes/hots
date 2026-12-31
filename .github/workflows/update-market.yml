@@ -83,19 +83,25 @@ jobs:
           }
 
           do_round() {
-            timeout --kill-after=10 300 python3 -u run_fetch.py market_latest.json 2>&1 | tee /tmp/fetch.log
-            rc=${PIPESTATUS[0]}
-            if [ "$rc" -ne 0 ]; then
-              echo "[$(ts)] 抓取失败 rc=$rc"
-              if [ ! -f /tmp/debug_pushed ]; then
-                push_debug_log "$rc"
-                touch /tmp/debug_pushed
+            QUICK="${1:-0}"
+            if [ "$QUICK" = "1" ]; then
+              # 集合竞价窗口：跳过全量抓取（耗时 30-90s 会错过 9:24 涨停价申报），只跑交易引擎
+              timeout --kill-after=10 60 python3 -u trade_sim.py market_latest.json archive.json trade_state.json 2>&1 | tee -a /tmp/fetch.log
+            else
+              timeout --kill-after=10 300 python3 -u run_fetch.py market_latest.json 2>&1 | tee /tmp/fetch.log
+              rc=${PIPESTATUS[0]}
+              if [ "$rc" -ne 0 ]; then
+                echo "[$(ts)] 抓取失败 rc=$rc"
+                if [ ! -f /tmp/debug_pushed ]; then
+                  push_debug_log "$rc"
+                  touch /tmp/debug_pushed
+                fi
+                return 1
               fi
-              return 1
-            fi
 
-            # 模拟交易引擎：盘中按主线/资金/情绪执行买卖闭环，失败不阻断快照更新
-            timeout --kill-after=10 180 python3 -u trade_sim.py market_latest.json archive.json trade_state.json 2>&1 | tee -a /tmp/fetch.log
+              # 模拟交易引擎：盘中按主线/资金/情绪执行买卖闭环，失败不阻断快照更新
+              timeout --kill-after=10 180 python3 -u trade_sim.py market_latest.json archive.json trade_state.json 2>&1 | tee -a /tmp/fetch.log
+            fi
 
             # 先把抓取产物备份出来，再 reset 到远端最新提交后覆盖回去
             cp market_latest.json /tmp/snap_market_latest.json
@@ -142,7 +148,16 @@ jobs:
             [ "$CLOSE" -lt "$END" ] && END="$CLOSE"
             while [ "$(date +%s)" -lt "$END" ]; do
               T0=$(date +%s)
-              if do_round; then LAST_OK=1; else LAST_OK=0; fi
+              HM=$((10#$(TZ=Asia/Shanghai date +%H%M)))
+              if [ "$HM" -ge 910 ] && [ "$HM" -le 935 ]; then
+                # 集合竞价窗口（9:15–9:25 竞价、9:24 涨停价申报、9:25–9:35 按开盘价结算）：30 秒一轮
+                if do_round 1; then LAST_OK=1; else LAST_OK=0; fi
+                S=$(( 30 - ( $(date +%s) - T0 ) ))
+                [ "$S" -lt 5 ] && S=5
+                sleep "$S"
+                continue
+              fi
+              if do_round 0; then LAST_OK=1; else LAST_OK=0; fi
               NOW=$(date +%s)
               [ "$NOW" -ge "$END" ] && break
               if [ "$LAST_OK" = "1" ]; then

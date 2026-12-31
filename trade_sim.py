@@ -59,6 +59,15 @@ AFTER_START, AFTER_END = 1505, 1530  # 盘后固定价格交易（15:05–15:30�
 SNAP_MAX_AGE = 20           # 快照超过 20 分钟视为过期
 TOPN_THEME = 3              # 板块可买池前 3
 
+# ---- 开盘集合竞价（9:15–9:25）----
+AUCTION_START, AUCTION_END = 915, 925   # 9:15–9:20 可撤单期；9:20–9:25 不可撤单期（有效竞价信息）
+AUCTION_ORDER_FROM = 924                # 9:24 起以涨停价申报打板（竞价阶段无价格笼子）
+PRICE_CAGE_FROM = 925                   # 9:25 后（含 9:25–9:30 暂存单）申报受 ±2% 价格笼子约束，涨停价报单无效
+AUCTION_SLOTS = 2                       # 竞价打板最多 2 只
+AUCTION_MIN_CHG = 2.0                   # 龙头竞价涨幅下限 %
+AUCTION_BOARDS_MAX = 3                  # 竞价打板不做 4 板及以上
+AUCTION_STOP_MAIN, AUCTION_STOP_20 = 0.08, 0.12   # 打板止损距离，仓位按 2% 风险反推
+
 NEWS_POS = ("利好", "增持", "回购", "降准", "降息", "稳市", "支持", "获批", "超预期",
             "回暖", "净流入", "政策", "反弹", "提振", "签约", "中标")
 NEWS_NEG = ("利空", "减持", "监管", "处罚", "风险", "下滑", "不及预期", "制裁",
@@ -119,6 +128,7 @@ def fresh_state():
         "init": INIT_CAPITAL, "cash": INIT_CAPITAL, "positions": [], "closed": [],
         "marks": {}, "daily": [], "news_brief": [], "global_brief": [],
         "alerts": [], "alert_sig": {}, "cool": {}, "peak": INIT_CAPITAL,
+        "auction": [],
         "regime": "盘前待开", "last_run": "", "note": "", "ver": STATE_VER,
     }
 
@@ -168,6 +178,18 @@ def is_trading_session(hm=None):
     return (930 <= hm <= 1130) or (1300 <= hm <= 1500)
 
 
+def is_call_auction(hm=None):
+    """开盘集合竞价：9:15–9:25（9:15–9:20 可撤单，9:20–9:25 不可撤单，9:25 撮合出开盘价）。"""
+    hm = hm if hm is not None else hhmm()
+    return AUCTION_START <= hm <= AUCTION_END
+
+
+def is_pre_open(hm=None):
+    """9:25–9:30 撮合等待：申报只能暂存至 9:30，且按连续竞价 ±2% 价格笼子校验，涨停价报单无效。"""
+    hm = hm if hm is not None else hhmm()
+    return 925 < hm < 930
+
+
 def _hm_min(hm):
     """把 HHMM 压成交易分钟（午休不计），用于比较行情新鲜度。"""
     h, m = divmod(int(hm), 100)
@@ -185,6 +207,9 @@ def quote_time_ok(ts, today, hm=None):
     cur = hm if hm is not None else hhmm()
     if is_after_hours(cur):
         return 1500 <= qhm <= cur + 1
+    if AUCTION_START <= cur <= 930:
+        # 集合竞价 / 撮合等待：接受当日 9:15 之后、不晚于当前（+1 分钟容差）的竞价虚拟撮合行情
+        return 915 <= qhm <= cur + 1
     if not is_trading_session(qhm):
         return False
     gap = _hm_min(cur) - _hm_min(qhm)
@@ -275,6 +300,7 @@ def live_quotes(codes):
                     "open_chg": round((op / prev - 1) * 100, 2) if op > 0 else 0,
                     "vol_ratio": num(49), "turnover": num(38),
                     "amount": amt, "volume": vol, "time": f[30],
+                    "bid1": num(9), "bid1_vol": num(10), "ask1": num(19), "ask1_vol": num(20),
                     "limit_up": num(47), "limit_down": num(48),
                 }
         except Exception:
@@ -758,13 +784,229 @@ def migrate_fees(st):
     return st
 
 
-def order_budget(equity, code, room=None, scale=1.0):
+def order_budget(equity, code, room=None, scale=1.0, stop_pct=None):
     """单笔预算 = 单笔风险额 ÷ 止损距离：主板 2%/5%=40%，20cm 票 2%/7.5%=26.7%，再乘降杠杆系数、受单票 50% 与剩余额度约束。"""
-    stop_pct = 0.05 if code[:2] in ("60", "00") else 0.075
+    if stop_pct is None:
+        stop_pct = 0.05 if code[:2] in ("60", "00") else 0.075
     b = min(equity * RISK_PER_TRADE * scale / stop_pct, equity * MAX_POS_PCT)
     if room is not None:
         b = min(b, room)
     return max(0.0, b)
+
+
+# ---------------- 开盘集合竞价（9:15–9:25）打板 ----------------
+
+def theme_auction_strength(pool, quotes):
+    """按昨日主线分组统计竞价强度：竞价涨幅中位数、高开≥3% 家数、一字板家数、竞价额合计。"""
+    groups = {}
+    for c in pool:
+        q = quotes.get(c["code"])
+        if not q or q["price"] <= 0:
+            continue
+        g = groups.setdefault(c["theme"], {"name": c["theme"], "n": 0, "chgs": [],
+                                           "high": 0, "limit": 0, "amt": 0.0})
+        lu = q.get("limit_up") or q["prev"] * (1.2 if c["code"].startswith("30") else 1.1)
+        chg = q["chg"]
+        g["n"] += 1
+        g["chgs"].append(chg)
+        if chg >= 3:
+            g["high"] += 1
+        if q["price"] >= lu * 0.999:
+            g["limit"] += 1
+        g["amt"] += q.get("amount") or 0
+    out = []
+    for g in groups.values():
+        s = sorted(g["chgs"])
+        g["med"] = round(s[len(s) // 2], 2) if s else 0.0
+        g["score"] = round(g["med"] + g["high"] * 1.5 + g["limit"] * 3.0, 1)
+        out.append(g)
+    out.sort(key=lambda x: -x["score"])
+    return out
+
+
+def auction_pool(snap, archive, prev_key, quotes):
+    """竞价候选池：昨日归档 3 条主线的候选票（核心/人气/涨幅/资金层）；缺失则回退当日快照主线。"""
+    th = ((archive.get(prev_key) or {}).get("th") or [])[:3]
+    if not th:
+        th = (snap.get("th") or [])[:3]
+    if not th:
+        return []
+    return candidates({"th": th}, quotes, {})
+
+
+def auction_pick(pool, quotes, st, today, archive):
+    """在最强竞价方向里选买得到的最强龙头（竞价涨幅高、非一字、非持仓/今日已选/冷却中、≤3 板）。"""
+    groups = theme_auction_strength(pool, quotes)
+    hold = {p["code"] for p in st["positions"]}
+    used_theme = {p.get("theme") for p in st["positions"]}
+    picked = {x["code"] for x in (st.get("marks", {}).get(today) or [])}
+    cool = st.get("cool") or {}
+    for g in groups:
+        if g["n"] < 2 or g["high"] < 2 or g["name"] in used_theme:
+            continue                    # 板块内至少 2 只竞价高开 ≥3% 才算强度
+        rows = []
+        for c in pool:
+            if c["theme"] != g["name"]:
+                continue
+            q = quotes.get(c["code"])
+            if not q or q["price"] <= 0:
+                continue
+            code = c["code"]
+            if code in hold or code in picked:
+                continue
+            if code in cool and tdays_between(cool[code], today, archive) <= STOP_COOLDOWN_DAYS:
+                continue
+            if c["boards"] > AUCTION_BOARDS_MAX:
+                continue
+            rows.append((q["chg"], c, q))
+        rows.sort(key=lambda x: -x[0])
+        for chg, c, q in rows:
+            lu = q.get("limit_up") or q["prev"] * (1.2 if c["code"].startswith("30") else 1.1)
+            if q["price"] >= lu * 0.999:
+                continue                # 一字板：涨停价排不到单
+            if chg < AUCTION_MIN_CHG:
+                continue
+            return {"group": g, "c": c, "q": q, "limit_up": lu}, groups
+    return None, groups
+
+
+def _auction_buy(st, o, fill, q, dt, today, equity, room, scale):
+    """竞价打板成交建仓：止损距离按打板放宽（主板 8%、20cm 12%），仓位随之缩小。"""
+    code = o["code"]
+    stop_pct = AUCTION_STOP_MAIN if code[:2] in ("60", "00") else AUCTION_STOP_20
+    budget = order_budget(equity, code, min(room, st["cash"] * 0.995), scale, stop_pct=stop_pct)
+    shares = round100(budget / fill)
+    if shares < 100:
+        return None
+    amount = round(shares * fill, 2)
+    f = fee_buy(amount)
+    if amount + f > st["cash"]:
+        return None
+    st["cash"] = round(st["cash"] - amount - f, 2)
+    prev = q.get("prev") or fill
+    rec = {
+        "code": code, "name": o["name"], "theme": o["theme"],
+        "open_date": today, "open_time": dt.strftime("%Y%m%d%H%M%S"),
+        "open_price": fill, "open_chg": round((fill / prev - 1) * 100, 2),
+        "shares": shares, "amount": amount, "fee": f,
+        "open_low": min(q.get("low") or fill, fill), "score": o.get("score") or 0,
+        "logic": o.get("logic") or "", "hold_days": 0,
+        "high": fill, "tp_stage": 0, "boards": o.get("boards") or 0,
+        "mode": "竞价打板",
+    }
+    st["positions"].append(rec)
+    return rec
+
+
+def auction_step(st, snap, archive, quotes, dt, today, hm, equity, held_value, scale):
+    """集合竞价：9:15–9:25 评估方向与龙头并 9:24 以涨停价申报；9:25–9:35 按开盘价结算成交。"""
+    changed = False
+    quotes = {k: v for k, v in quotes.items() if quote_time_ok(v.get("time"), today, hm)}
+    orders = st.setdefault("auction", [])
+    for o in orders:
+        if o.get("status") == "pending" and o.get("date") != today:
+            o["status"] = "expired"
+
+    # 1) 结算：9:25 后开盘价已出，对今日 pending 申报确认成交
+    if hm >= 925:
+        for o in orders:
+            if o.get("status") != "pending" or o.get("date") != today:
+                continue
+            q = quotes.get(o["code"])
+            if not q or not q.get("open"):
+                continue
+            lu, op = o["bid_price"], q["open"]
+            if op < lu * 0.999:
+                fill = op                       # 涨停价买入、开盘价更低 → 按开盘价成交
+            elif (q.get("low") or q["price"]) < lu * 0.999:
+                fill = lu                       # 开盘涨停后开板 → 排队按涨停价成交
+            else:
+                o["status"] = "unfilled"
+                o["reason"] = "一字板封死，涨停价排不到单"
+                st["note"] = "竞价打板未成交：%s 开盘即涨停封死，涨停价排队排不到" % o["name"]
+                changed = True
+                continue
+            room = max(0.0, min(st["cash"], equity * MAX_TOTAL_PCT - held_value))
+            rec = _auction_buy(st, o, fill, q, dt, today, equity, room, scale)
+            if not rec:
+                o["status"] = "rejected"
+                o["reason"] = "资金不足或不足 100 股"
+                changed = True
+                continue
+            o["status"] = "filled"
+            o["fill_price"] = fill
+            o["fill_time"] = dt.strftime("%H:%M:%S")
+            held_value += rec["amount"]
+            marks = st.setdefault("marks", {}).setdefault(today, [])
+            marks.insert(0, {"code": rec["code"], "name": rec["name"], "logic": rec["logic"]})
+            st["marks"][today] = marks[:20]
+            push_alert(st, dt, "成交",
+                       "竞价打板成交：%s（%s）按开盘价 %.2f 成交（涨停价 %.2f），仓位 %.1f%%" % (
+                           rec["name"], rec["theme"], fill, lu,
+                           rec["amount"] / equity * 100 if equity else 0),
+                       "auction_fill_" + o["code"])
+            st["note"] = "竞价打板成交：%s 按开盘价 %.2f 成交（涨停价 %.2f，仓位 %.1f%%）" % (
+                rec["name"], fill, lu, rec["amount"] / equity * 100 if equity else 0)
+            changed = True
+
+    # 2) 9:15–9:25 竞价评估与申报
+    if AUCTION_START <= hm <= AUCTION_END:
+        prev_key = prev_archive_day(archive, today)
+        pool = auction_pool(snap, archive, prev_key, quotes)
+        today_orders = [o for o in orders if o.get("date") == today]
+        pick, groups = (auction_pick(pool, quotes, st, today, archive) if pool else (None, []))
+        top_txt = "；".join("%s 竞价均涨%+.1f%%/高开≥3%% %d只/一字%d只" % (
+            g["name"], g["med"], g["high"], g["limit"]) for g in groups[:2]) if groups else "无行情"
+        if not pool:
+            st["note"] = "集合竞价：昨日主线候选池为空，不参与竞价打板"
+        elif hm < 920:
+            st["note"] = "集合竞价 9:15–9:20 可撤单期（观察，不申报）：%s" % top_txt
+        elif not pick:
+            st["note"] = "竞价不可撤单期：%s，无「高开≥3%% 满 2 只」的方向，不参与打板" % top_txt
+        elif hm < AUCTION_ORDER_FROM:
+            st["note"] = "竞价不可撤单期：%s；龙头 %s 竞价%+.2f%%，9:24 以涨停价 %.2f 申报" % (
+                top_txt, pick["c"]["name"], pick["q"]["chg"], pick["limit_up"])
+        else:
+            c, q, lu, g = pick["c"], pick["q"], pick["limit_up"], pick["group"]
+            if len(today_orders) >= AUCTION_SLOTS:
+                st["note"] = "竞价打板已报 %d 只（上限），不再新增" % AUCTION_SLOTS
+            elif any(o.get("theme") == g["name"] for o in today_orders):
+                st["note"] = "竞价方向 %s 已有申报，同方向只做一只" % g["name"]
+            else:
+                logic = ("竞价打板：%s 昨日主线，竞价均涨%+.1f%%/高开≥3%% %d只/一字%d只，%s 竞价%+.2f%% 板块最强，"
+                         "9:24 以涨停价 %.2f 申报（竞价阶段无价格笼子）" % (
+                             g["name"], g["med"], g["high"], g["limit"], c["name"], q["chg"], lu))
+                o = {"date": today, "code": c["code"], "name": c["name"], "theme": g["name"],
+                     "at": dt.strftime("%H:%M:%S"), "auction_chg": round(q["chg"], 2),
+                     "auction_amt": round(q.get("amount") or 0, 1), "bid_price": lu,
+                     "score": g["score"], "boards": c["boards"], "logic": logic,
+                     "status": "pending"}
+                orders.append(o)
+                push_alert(st, dt, "竞价打板",
+                           "%s 以涨停价 %.2f 申报 %s（%s 方向竞价最强%+.2f%%，竞价额%.0f万），9:25 按开盘价确认" % (
+                               o["at"], lu, c["name"], g["name"], q["chg"], q.get("amount") or 0),
+                           "auction_bid_" + c["code"])
+                st["note"] = "已以涨停价 %.2f 申报 %s（%s，竞价%+.2f%%），9:25 按开盘价确认" % (
+                    lu, c["name"], g["name"], q["chg"])
+                changed = True
+        # 持仓竞价止损预判：虚拟价跌破 -5% → 9:25 按跌停价挂卖（开盘价成交），与 9:30 低开止损同一路径
+        for p in st["positions"]:
+            if p.get("open_date") == today or p.get("auction_sell_alert"):
+                continue
+            q = quotes.get(p["code"])
+            if not q or q["price"] <= 0:
+                continue
+            if q["price"] / p["open_price"] - 1 <= STOP_LOSS:
+                p["auction_sell_alert"] = True
+                push_alert(st, dt, "竞价止损",
+                           "%s 竞价虚拟价 %.2f（%.1f%%）跌破 -5%%，已按跌停价挂卖，9:25 按开盘价成交" % (
+                               p["name"], q["price"], (q["price"] / p["open_price"] - 1) * 100),
+                           "auction_sell_" + p["code"])
+                changed = True
+    elif 925 < hm < 930 and not any(o.get("date") == today and o.get("status") in ("filled", "unfilled", "rejected")
+                                    for o in orders):
+        st["note"] = "9:25–9:30 撮合等待：此时申报受 ±2% 价格笼子约束，涨停价报单无效，等 9:30 连续竞价"
+    return changed
 
 
 def run(snap_path="market_latest.json", archive_path="archive.json", state_path=STATE_PATH):
@@ -885,6 +1127,11 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
         hard.append("账户回撤%.1f%% 达到熔断线，停止开仓" % (dd * 100))
     if not fresh:
         hard.append("当日主线快照已过期")
+
+    # 1.5) 开盘集合竞价：9:15–9:25 评估方向与龙头并 9:24 涨停价申报；9:25–9:35 按开盘价结算
+    au_changed = False
+    if dt.weekday() < 5 and AUCTION_START <= hm <= 935:
+        au_changed = auction_step(st, snap, archive, quotes, dt, today, hm, equity, held_value, scale)
 
     if trade_now and entry_window and not hard:
         max_total = equity * MAX_TOTAL_PCT
@@ -1023,12 +1270,14 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
         st["daily"].append(daily)
     st["daily"] = st["daily"][-120:]
     st["closed"] = st["closed"][-200:]
+    st["auction"] = (st.get("auction") or [])[-60:]
     st["marks"] = dict(list(st["marks"].items())[-30:])
     st["cool"] = {k: v for k, v in (st.get("cool") or {}).items()
                   if tdays_between(v, today, archive) <= 10}
 
-    if not trade_now:
-        sig = [today, st["regime"], st["note"], len(st["positions"]), len(st["closed"])]
+    if not trade_now and not au_changed:
+        sig = [today, st["regime"], st["note"], len(st["positions"]), len(st["closed"]),
+               len(st.get("auction") or []), sum(1 for o in (st.get("auction") or []) if o.get("status") == "pending")]
         if st.get("idle_sig") == sig:
             print("[%s] 非交易时段状态无变化，跳过写盘 | %s" % (st["last_run"], st["regime"]), flush=True)
             return st
