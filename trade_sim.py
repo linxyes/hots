@@ -68,6 +68,7 @@ AUCTION_SLOTS = 2                       # 竞价打板最多 2 只
 AUCTION_MIN_CHG = 2.0                   # 龙头竞价涨幅下限 %
 AUCTION_BOARDS_MAX = 3                  # 竞价打板不做 4 板及以上
 AUCTION_STOP_MAIN, AUCTION_STOP_20 = 0.08, 0.12   # 打板止损距离，仓位按 2% 风险反推
+AUCTION_AUTO_ORDER = False               # False=9:20 有数据后只做「开盘机会提示」+ 隔夜止损判断，不自动申报/成交；True=9:22 起涨停价自动申报
 
 NEWS_POS = ("利好", "增持", "回购", "降准", "降息", "稳市", "支持", "获批", "超预期",
             "回暖", "净流入", "政策", "反弹", "提振", "签约", "中标")
@@ -900,7 +901,8 @@ def _auction_buy(st, o, fill, q, dt, today, equity, room, scale):
 
 
 def auction_step(st, snap, archive, quotes, dt, today, hm, equity, held_value, scale):
-    """集合竞价：9:15–9:25 评估方向与龙头并 9:24 以涨停价申报；9:25–9:35 按开盘价结算成交。"""
+    """集合竞价：9:20:00–9:24:59 不可撤单期评估方向与龙头；默认只做「开盘机会提示」+ 隔夜止损判断，
+    不自动申报/成交（AUCTION_AUTO_ORDER=True 时才在 9:22 起以涨停价自动申报、9:25 按开盘价结算）。"""
     changed = False
     quotes = {k: v for k, v in quotes.items() if quote_time_ok(v.get("time"), today, hm)}
     orders = st.setdefault("auction", [])
@@ -964,9 +966,32 @@ def auction_step(st, snap, archive, quotes, dt, today, hm, equity, held_value, s
             if not pool:
                 st["note"] = "集合竞价：昨日主线候选池为空，不参与竞价打板"
             elif not pick:
-                st["note"] = "竞价不可撤单期：%s，无「高开≥3%% 满 2 只」的方向，不参与打板" % top_txt
+                st["note"] = "竞价不可撤单期：%s，无「高开≥3%% 满 2 只」的方向，不参与竞价打板" % top_txt
+            elif not AUCTION_AUTO_ORDER:
+                # 提示模式：9:20 有数据后只做「开盘机会提示」，不自动申报、不自动成交（避免实时数据不稳导致误成交）
+                c, q, lu, g = pick["c"], pick["q"], pick["limit_up"], pick["group"]
+                hinted = any(o.get("date") == today and o.get("code") == c["code"]
+                             and o.get("status") == "hint" for o in today_orders)
+                if not hinted:
+                    logic = ("竞价机会：%s 昨日主线，竞价均涨%+.1f%%/高开≥3%% %d只/一字%d只，%s 竞价%+.2f%% 板块最强，"
+                             "9:25 按开盘价确认（仅提示，不自动下单）" % (
+                                 g["name"], g["med"], g["high"], g["limit"], c["name"], q["chg"]))
+                    o = {"date": today, "code": c["code"], "name": c["name"], "theme": g["name"],
+                         "at": dt.strftime("%H:%M:%S"), "auction_chg": round(q["chg"], 2),
+                         "auction_amt": round(q.get("amount") or 0, 1), "bid_price": lu,
+                         "score": g["score"], "boards": c["boards"], "logic": logic,
+                         "status": "hint"}
+                    orders.append(o)
+                    push_alert(st, dt, "竞价机会",
+                               "%s 竞价机会：%s（%s）竞价%+.2f%% 板块最强，涨停价 %.2f，竞价额%.0f万；"
+                               "9:25 开盘价确认后可作 9:30 后重点观察（仅提示，不自动下单）" % (
+                                   o["at"], c["name"], g["name"], q["chg"], lu, q.get("amount") or 0),
+                               "auction_hint_" + c["code"])
+                    changed = True
+                st["note"] = "竞价机会提示（仅提示，不自动下单）：%s（%s）竞价%+.2f%%，涨停价 %.2f，9:25 按开盘价确认" % (
+                    c["name"], g["name"], q["chg"], lu)
             elif hm < AUCTION_ORDER_FROM:
-                st["note"] = "竞价不可撤单期：%s；龙头 %s 竞价%+.2f%%，9:22 起以涨停价 %.2f 申报（越早排位越前）" % (
+                st["note"] = "竞价不可撤单期：%s；龙头 %s 竞价%+.2f%%，9:22 起以涨停价 %.2f 自动申报（越早排位越前）" % (
                     top_txt, pick["c"]["name"], pick["q"]["chg"], pick["limit_up"])
             else:
                 c, q, lu, g = pick["c"], pick["q"], pick["limit_up"], pick["group"]
@@ -1000,14 +1025,20 @@ def auction_step(st, snap, archive, quotes, dt, today, hm, equity, held_value, s
                     continue
                 if q["price"] / p["open_price"] - 1 <= STOP_LOSS:
                     p["auction_sell_alert"] = True
-                    push_alert(st, dt, "竞价止损",
-                               "%s 竞价虚拟价 %.2f（%.1f%%）跌破 -5%%，已按跌停价挂卖，9:25 按开盘价成交" % (
+                    p["armed"] = True          # 隔夜止损判定：竞价破位即锁定，9:30 开盘执行离场（跌停排队、打开即卖）
+                    push_alert(st, dt, "隔夜止损",
+                               "%s 竞价虚拟价 %.2f（%.1f%%）跌破 -5%%，已锁定止损：9:30 开盘执行离场（下跌停排队，打开即卖）" % (
                                    p["name"], q["price"], (q["price"] / p["open_price"] - 1) * 100),
                                "auction_sell_" + p["code"])
                     changed = True
-    elif 925 <= hm < 930 and not any(o.get("date") == today and o.get("status") in ("filled", "unfilled", "rejected")
-                                     for o in orders):
-        st["note"] = "9:25–9:30 撮合等待：此时申报受 ±2% 价格笼子约束，涨停价报单无效，等 9:30 连续竞价"
+    elif 925 <= hm < 930:
+        hints = [o for o in orders if o.get("date") == today and o.get("status") == "hint"]
+        if hints:
+            st["note"] = "竞价机会提示（仅提示，不自动下单）：" + "、".join(
+                "%s(%s%+.1f%%)" % (o["name"], o["theme"], o.get("auction_chg") or 0) for o in hints)
+        elif not any(o.get("date") == today and o.get("status") in ("filled", "unfilled", "rejected")
+                     for o in orders):
+            st["note"] = "9:25–9:30 撮合等待：此时申报受 ±2% 价格笼子约束，涨停价报单无效，等 9:30 连续竞价"
     return changed
 
 
