@@ -433,7 +433,7 @@ def migrate_alerts(st, quotes=None):
     for a in st.get("alerts", []):
         if a.get("k") != "机会" or "开仓价" in (a.get("s") or ""):
             continue
-        m = re.search(r"仍有好机会：([^（]+)（[^）]*现价([+-]\d+\.\d+)%", a.get("s") or "")
+        m = re.search(r"(?:仍有好机会|仍有机会)：([^（]+)（[^）]*现价([+-]\d+\.\d+)%", a.get("s") or "")
         if not m:
             continue
         prev = by_name.get(m.group(1))
@@ -453,7 +453,7 @@ def migrate_alerts(st, quotes=None):
 
 def parse_pick_alert(text):
     """解析机会提示文案，返回 名称/主题/开仓价/现价涨幅/主力净入/评分。"""
-    m = re.search(r"仍有好机会：([^（]+)（([^）]*)）", text or "")
+    m = re.search(r"(?:仍有好机会|仍有机会)：([^（]+)（([^）]*)）", text or "")
     if not m:
         return None
     nm, tail = m.group(1).strip(), m.group(2)
@@ -1491,7 +1491,7 @@ def scan_hot_setups(st, snap, dt, today, hm, theme_chg, skip_codes=()):
         if (day_key(dt) + ":hot_setup_" + h["code"]) in sigs:
             continue                               # 同票同日只提示一次（买点升级/价格变化不重复刷屏）
         push_alert(st, dt, "机会",
-                   "热榜买点：%s(%s) %s·%s榜第%d 现价%.2f(%+.2f%%) 游资买点[%s]（游资买点优先：常规 3 仓之外可再加 3 仓、最多 6 只，多式共振加大仓位；观察期/盘后仅提示）" % (
+                   "热榜买点：%s(%s) %s·%s榜第%d %.2f(%+.2f%%) [%s]" % (
                        h["name"], h["code"], h["theme"] or "--", h["list"], h["rank"],
                        h["price"], h["chg"], h["setup"]),
                    "hot_setup_" + h["code"])
@@ -1741,19 +1741,17 @@ def manage_position(st, p, q, ctx):
         if close_auc:
             _queue_close_sell(st, p, shares, reason, sl_flag, dt, today, half=half)
             push_alert(st, dt, "持仓",
-                       "收盘竞价申报卖出 %s：%s，%d 股（15:00 按收盘价结算）" % (
-                           p.get("name") or p["code"], reason, shares),
+                       "竞价卖出申报 %s：%s %d股" % (p.get("name") or p["code"], reason, shares),
                        "auc_sell_" + str(p["code"]))
             return "收盘竞价申报"
         rec = _sell(st, p, shares, px, reason, today, dt, sl=sl_flag, extra={"chg": q["chg"]})
         if rec:
             # 卖出留痕到「盘中研判 / 机会提示」记录框（止损/游资卖点/止盈/移动止盈都进记录）
             push_alert(st, dt, "持仓" if sl_flag else "成交",
-                       "卖出 %s（%s）：%s，%.2f×%d股，盈亏%+.2f元(%+.2f%%)%s" % (
-                           p.get("name") or p["code"], "止损" if sl_flag else "止盈/风控",
-                           reason, px, int(rec.get("shares") or shares), float(rec.get("pnl") or 0),
-                           float(rec.get("pnl_pct") or 0),
-                           (" · 游资买点[%s]" % "/".join(p.get("setups") or [])) if p.get("setups") else ""),
+                       "卖出 %s：%s %.2f×%d 盈亏%+.0f(%+.1f%%)%s" % (
+                           p.get("name") or p["code"], reason, px, int(rec.get("shares") or shares),
+                           float(rec.get("pnl") or 0), float(rec.get("pnl_pct") or 0),
+                           (" [%s]" % "/".join(p.get("setups") or [])) if p.get("setups") else ""),
                        "sell_%s_%d" % (p.get("code"), hm))
         return act
 
@@ -1958,9 +1956,9 @@ def _settle_close_orders(st, quotes, dt, today, hm):
             o["status"], o["fill_price"] = "filled", close
             o["fill_time"] = dt.strftime("%H:%M:%S")
             push_alert(st, dt, "成交",
-                       "收盘竞价成交：%s（%s）按收盘价 %.2f 成交（申报涨停价 %.2f，15:00 撮合），仓位 %.1f%%" % (
+                       "收盘成交：%s（%s）%.2f 仓位%.1f%%" % (
                            rec["name"], rec.get("theme") or "--", close,
-                           float(o.get("bid_price") or 0), amount / max(1.0, st["cash"] + amount) * 100),
+                           amount / max(1.0, st["cash"] + amount) * 100),
                        "close_auc_buy_" + code)
             changed = True
         else:
@@ -1974,7 +1972,7 @@ def _settle_close_orders(st, quotes, dt, today, hm):
                 o["status"], o["reason"] = "unfilled", "收盘跌停封死，跌停价卖出排队未成交"
                 p["queue_slip"] = round(2 * SLIP, 4)      # 次日开盘卖出加额外滑点（跌停排队打开即成交的滑点模型）
                 push_alert(st, dt, "持仓",
-                           "收盘竞价未成交：%s 收盘封死跌停，卖单排队未成交，保留持仓次日开盘按排队滑点继续离场" % o["name"],
+                           "收盘未成交：%s 跌停封死，持仓顺延" % o["name"],
                            "close_auc_unfilled_" + o["code"])
                 changed = True
                 continue
@@ -1990,7 +1988,7 @@ def _settle_close_orders(st, quotes, dt, today, hm):
                 o["status"], o["fill_price"] = "filled", close
                 o["fill_time"] = dt.strftime("%H:%M:%S")
                 push_alert(st, dt, "成交",
-                           "收盘竞价成交：%s 按收盘价 %.2f 卖出 %d 股（%s）" % (
+                           "收盘卖出：%s %.2f×%d（%s）" % (
                                o["name"], close, sh, o.get("reason") or ""),
                            "close_auc_sell_" + o["code"])
                 changed = True
@@ -2015,8 +2013,7 @@ def _auction_confirm_sells(st, quotes, dt, today):
             p["armed"] = False
             p["auction_sell_alert"] = False
             push_alert(st, dt, "隔夜止损",
-                       "竞价确认：%s 9:25 开盘价 %.2f 回到止损线上方%s，撤销竞价虚拟价触发的止损锁定（仅保留提示，开盘不强制卖出）" % (
-                           p["name"], op, "且未破成本" if op >= p["open_price"] else "（低开但未触止损）"),
+                       "竞价确认：%s 开盘 %.2f 回到止损线上方，撤销竞价止损锁定" % (p["name"], op),
                        "auction_sell_cancel_" + p["code"])
             changed = True
     return changed
@@ -2714,12 +2711,12 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
                     for _, c, theme in rec[:3])
                 for _, c, theme in rec[:3]:
                     push_alert(st, dt, "机会",
-                               "开盘观察：%s（%s·%s买点）进入候选，9:45 起按规则确认（仅提示，不自动下单）" % (
+                               "开盘观察：%s（%s·%s）" % (
                                    c["name"], theme, "/".join(c.get("setups") or [])),
                                "open_hint_" + c["code"])
-                st["note"] = "开盘观察(9:30–9:45 仅提示不下单)：%s" % names
+                st["note"] = "开盘观察：%s" % names
             else:
-                st["note"] = "开盘观察(9:30–9:45 仅提示不下单)：暂无符合条件标的"
+                st["note"] = "开盘观察：暂无符合条件标的"
             m1 = ((st.get("mkt_auc") or {}).get(today) or {}).get("m1")
             h1 = ((st.get("auc_hot") or {}).get(today) or {}).get("m1") or {}
             st["note"] += _broad_note(m1, h1, "9:32 全市场")
@@ -2733,9 +2730,8 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
                     x.get("name") or "", x.get("theme") or "--",
                     float(x.get("chg") or 0), float(x.get("score") or 0)) for x in tp)
                 push_alert(st, dt, "机会",
-                           "盘后(15:00-15:30)候选提示：" + names + "（与机会提示TOP3同源，仅提示，不自动下单）",
-                           "after_hours_hint")
-                st["note"] = "盘后(15:00-15:30)候选提示：" + names + "（仅提示，不自动下单）"
+                           "盘后(15:00-15:30)候选：" + names, "after_hours_hint")
+                st["note"] = "盘后(15:00-15:30)候选：" + names
             else:
                 st["note"] = "盘后(15:00-15:30)无符合条件候选"
             ranked = []
@@ -2858,12 +2854,10 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
                                  + (st["marks"].get(day_code) or []))[:20]
         sc_txt = ("，降杠杆：" + "/".join(scale_notes + total_notes)) if (scale_notes or total_notes) else ""
         if taken:
-            st["note"] = "开仓 %s（共%d只，%s）%s" % (
-                "、".join(r["name"] for r in taken), len(st["positions"]),
-                "仓位按 1.5%% 单笔风险反推" if not hot_open else "游资买点按 1.8%/2.2%/2.5% 单笔风险加大仓位，主线按 1.5% 反推",
-                sc_txt)
+            st["note"] = "开仓 %s（共%d只）%s" % (
+                "、".join(r["name"] for r in taken), len(st["positions"]), sc_txt)
             if hot_open:
-                st["note"] += "；其中游资买点 %d 只（优先占用仓位）：%s" % (len(hot_open), "、".join(hot_open))
+                st["note"] += "；游资买点 %d 只：%s" % (len(hot_open), "、".join(hot_open))
         elif hint_mode:
             pass                                # 9:30–9:45 开盘观察提示已写入 note，不覆盖
         elif post_close:
@@ -2873,11 +2867,9 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
         elif slot <= 0 or room < 10000:
             st["note"] = "仓位已满（持仓%d只），不开新仓" % len(st["positions"])
         elif n_main_held + main_open >= MAX_POSITIONS:
-            st["note"] = "主线常规 %d 仓已满，仅剩热榜游资买点可再加仓（总上限 %d 只），本轮无热榜买点" % (
-                MAX_POSITIONS, MAX_POSITIONS + HOT_SLOT_EXTRA)
+            st["note"] = "主线 %d 仓已满，仅热榜买点可加" % MAX_POSITIONS
         else:
-            st["note"] = "未找到同时满足主线/资金/均价/回撤/板块前排的标的，%s%s" % (
-                "空仓等待" if not st["positions"] else "暂不加仓", sc_txt)
+            st["note"] = "%s%s" % ("空仓等待" if not st["positions"] else "暂无新开仓", sc_txt)
         # 满仓/额度不足时仍有达标好机会：按 TOP3 逐只提示，不开仓（每只 30 分钟限流），并记入推荐池供热点方向★/机会推荐行
         if (trade_now and snap.get("td") == dt.strftime("%m-%d") and ranked
                 and reg.get("max_new", 0) > 0 and reg["dt"] < 42 and reg["zbl"] < 35
@@ -2900,25 +2892,23 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
                     if not old.get("t"):
                         old["t"] = dt.strftime("%m-%d %H:%M:%S")
                     push_alert(st, dt, "机会",
-                               "仓位/额度已满（持仓%d只）仍有好机会：%s（%s，开仓价%.2f，现价%+.2f%%，主力净入%+.2f亿，评分%.1f），仅提示不追仓" % (
-                                   len(st["positions"]), c["name"], th, q["price"], q["chg"],
-                                   c["main"] / 1e8, sc),
+                               "仍有机会：%s（%s，开仓价%.2f，现价%+.2f%%，主力净入%+.2f亿，评分%.1f）" % (
+                                   c["name"], th, q["price"], q["chg"], c["main"] / 1e8, sc),
                                "pick:" + c["code"], gap=1800)
         # 盘中研判留痕：情绪转弱 / 午后无新增开仓的一句话分析（标注具体时间）
         if trade_now and not hint_mode and not post_close and not close_auc:
             weak_now = reg["name"] == "弱" or reg["dt"] >= 42 or reg["zbl"] >= 35
             if weak_now:
                 push_alert(st, dt, "情绪",
-                           "情绪转弱：涨停%d/跌停%d/炸板率%.0f%%，%s" % (
-                               reg["zt"], reg["dt"], reg["zbl"],
-                               "持仓按止损纪律防守，不开新仓" if st["positions"] else "严格执行空仓，不逆势接力"),
+                           "情绪转弱：涨停%d 跌停%d 炸板%.0f%% 不开新仓" % (
+                               reg["zt"], reg["dt"], reg["zbl"]),
                            "weak:%d:%d" % (hm // 30, reg["score"]))
             elif hm >= 1300 and not taken:
                 th0 = (snap.get("th") or [None])[0]
                 top_name = th0[0] if th0 else "--"
                 top_str = th0[1] if th0 else "--"
                 push_alert(st, dt, "研判",
-                           "午后%s情绪（涨停%d/跌停%d/炸板率%.0f%%，主线%s强度%s），持仓%d只按纪律跟踪，无新增开仓" % (
+                           "午后%s · 涨停%d 跌停%d 炸板%.0f%% · 主线%s%s · 持仓%d只" % (
                                reg["name"], reg["zt"], reg["dt"], reg["zbl"], top_name, top_str,
                                len(st["positions"])), "pm:%d" % (hm // 30))
     elif trade_now and hard:
