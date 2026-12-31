@@ -524,7 +524,8 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
             else:
                 p["day_chg"] = q["chg"]
                 p["day_pnl"] = round((q["price"] - q["prev"]) * p["shares"], 2)
-            p["mark_pnl"] = round((q["price"] - p["open_price"]) * p["shares"] - fee_sell(q["price"] * p["shares"]) - p["fee"], 2)
+            # 持仓「盈亏」不含手续费（与券商持仓口径一致），手续费在成交时从现金扣除
+            p["mark_pnl"] = round((q["price"] - p["open_price"]) * p["shares"], 2)
             p["mark_pct"] = round((q["price"] / p["open_price"] - 1) * 100, 2)
 
     # 4) 每日情绪与决策留痕
