@@ -66,6 +66,10 @@ TOPN_THEME = 3              # 板块可买池前 3
 LAYER_ORDER = {"核心": 0, "人气": 1, "涨幅": 2, "资金": 3}
 CHASE_RATIO = 0.5           # 追涨额度上限 = 当日涨停幅度 × 0.5（主板约 5%、创业板约 10%）
 SETUP_BONUS = 4             # 命中游资六式买点的基础加分（每多命中一式 +2）
+HOT_SCAN_FROM, HOT_SCAN_END = 932, 1457   # 热榜票买点扫描窗口（开盘 2 分钟后至收盘集合竞价前）
+HOT_SCAN_GAP = 120          # 热榜票买点扫描最小间隔（秒），避免每轮都请求热榜+批量行情
+HOT_SCAN_N = 60             # 热榜取前 N（1h 榜 + 日榜各前 N，去重后约 60–100 只）
+HOT_ALERT_MAX = 3           # 单轮最多推送几条热榜买点提示（同票同日只推一次）
 
 # ---- 开盘集合竞价（9:15–9:25）----
 AUCTION_OPEN = 915                      # 9:15 起有竞价行情（9:15–9:20 可撤单，仅作行情接收下限）
@@ -405,7 +409,7 @@ def fresh_state():
         "alerts": [], "alert_sig": {}, "cool": {}, "peak": INIT_CAPITAL,
         "auction": [], "close_orders": [],
         "top3": {"t": "", "items": []}, "theme_top3": {"t": "", "items": []},
-        "intraday": {},
+        "intraday": {}, "hot_scan": {},
         "status": {}, "chg_state": {}, "chg_cool": {},
         "prebase_day": "", "prebase": {},
         "regime": "盘前待开", "last_run": "", "note": "", "ver": STATE_VER,
@@ -718,9 +722,10 @@ def fetch_ths_plates(timeout=6):
     return out
 
 
-def fetch_ths_hot(timeout=6):
+def fetch_ths_hot(timeout=6, top=10):
     """同花顺人气热榜（1h 榜 / 日榜，各前 100）：排名按用户行为实时计算，盘前/隔夜也会变（不是昨日收盘排名）；
-    个股涨跌幅为行情派生字段（9:25 前=昨收）。返回压缩结构：h1/d1 各前 10（名次/代码/名称/涨幅/概念前3）、
+    个股涨跌幅为行情派生字段（9:25 前=昨收）。返回压缩结构：h1/d1 各前 top 条（名次/代码/名称/涨幅/概念前3，
+    默认 top=10 供面板展示；热榜票买点扫描传 top=HOT_SCAN_N 取更多代码）、
     1h 榜 100 只的概念标签计数前 6（cx）。两个请求，失败返回 None。"""
     base = "https://dq.10jqka.com.cn/fuyao/hot_list_data/out/hot_list/v1/stock?stock_type=a&list_type=normal&type="
     out = {}
@@ -746,8 +751,8 @@ def fetch_ths_hot(timeout=6):
         for c in x["cs"]:
             cnt[c] = cnt.get(c, 0) + 1
     out["cx"] = [[k, v] for k, v in sorted(cnt.items(), key=lambda kv: (-kv[1], kv[0]))[:6]]
-    out["h1"] = out["h1"][:10]
-    out["d1"] = out["d1"][:10]
+    out["h1"] = out["h1"][:top]
+    out["d1"] = out["d1"][:top]
     return out
 
 
@@ -1064,6 +1069,81 @@ def buy_setup(c, q, hm, ps, sector_up=False):
             and dd <= 2.0 and upper and (rising or px >= hi * 0.995):
         out.append("均线承接")
     return out
+
+
+def scan_hot_setups(st, snap, dt, today, hm, theme_chg, skip_codes=()):
+    """盘中热榜票分时买点扫描（只提示，不参与自动开仓）：
+    同花顺人气热榜（1h/日榜各前 HOT_SCAN_N）→ 批量实时行情 → 可买口径过滤（涨幅额度/站上均价/回撤/成交额/
+    非涨停/非 ST/非 N、C 次新）→ 游资六式买点，命中即写「盘中变动提示」（同票同日只提示一次）。
+    每 HOT_SCAN_GAP 秒最多扫一次；已被主线候选跟踪的票（skip_codes）与持仓不重复提示。
+    返回提示摘要（供 note 附加，无命中返回空串）；明细写入 st["hot_scan"]。"""
+    hs = st.get("hot_scan") or {}
+    try:
+        if hs.get("d") == today and dt.timestamp() - float(hs.get("ts") or 0) < HOT_SCAN_GAP:
+            return ""
+    except (TypeError, ValueError):
+        pass
+    hh = fetch_ths_hot(top=HOT_SCAN_N)
+    if not hh:
+        return ""
+    rank = {}
+    for key in ("h1", "d1"):
+        for x in (hh.get(key) or []):
+            c = str(x.get("c") or "")
+            nm = str(x.get("n") or "")
+            if not re.match(r"^(60|00|30)\d{4}$", c) or "ST" in nm.upper() or nm[:1].upper() in ("N", "C"):
+                continue
+            cur = rank.get(c)
+            rk = int(x.get("r") or 999)
+            if cur is None or rk < cur["r"]:
+                rank[c] = {"r": rk, "n": nm, "cs": list(x.get("cs") or []),
+                           "lb": "1h" if key == "h1" else "日"}
+    codes = [c for c in rank if c not in skip_codes]
+    if not codes:
+        return ""
+    qs = live_quotes(codes)
+    theme_up = {str(t[0] or "") for t in (snap.get("th") or [])[:3]
+                if int(t[1] or 0) >= 60 or theme_chg.get(str(t[0] or ""), 0) > 0}
+    hits = []
+    for code in codes:
+        q = qs.get(code)
+        if not q or (q.get("volume") or 0) <= 0 or not quote_time_ok(q.get("time"), today, hm):
+            continue
+        prev, px = q.get("prev") or 0, q.get("price") or 0
+        vwap, hi = q.get("vwap") or 0, q.get("high") or px
+        if prev <= 0 or px <= 0:
+            continue
+        lim_up = q.get("limit_up") or prev * (1.2 if code.startswith("30") else 1.1)
+        chg = q.get("chg") or 0
+        cap = (lim_up / prev - 1) * 100 * CHASE_RATIO
+        if chg < 0.8 or chg > cap + 0.05 or chg >= (lim_up / prev - 1) * 100 - 0.4:
+            continue                               # 涨幅额度：不追半山腰、不追涨停/接近涨停
+        if px < vwap * 0.995 or (hi - px) / hi * 100 > 3.0:
+            continue                               # 跌破均价不接；日内回撤 >3% 不追
+        if (q.get("amount") or 0) < 3000:
+            continue                               # 成交额 ≥3000 万
+        ps = _intraday_track(st, code, q, today, hm)
+        info = rank[code]
+        up = any(cs in theme_up or (theme_chg.get(cs) or 0) > 0 for cs in info["cs"])
+        setups = buy_setup({"code": code}, q, hm, ps, sector_up=up)
+        if not setups:
+            continue
+        hits.append({"code": code, "name": info["n"], "theme": (info["cs"][0] if info["cs"] else ""),
+                     "rank": info["r"], "list": info["lb"], "price": round(px, 2),
+                     "chg": round(chg, 2), "setup": "/".join(setups), "n_setup": len(setups)})
+    hits.sort(key=lambda x: (-x["n_setup"], -x["chg"]))
+    st["hot_scan"] = {"d": today, "ts": dt.timestamp(), "t": dt.strftime("%H:%M:%S"),
+                      "items": hits[:8]}
+    sigs = st.setdefault("alert_sig", {})
+    for h in hits[:HOT_ALERT_MAX]:
+        if (day_key(dt) + ":hot_setup_" + h["code"]) in sigs:
+            continue                               # 同票同日只提示一次（买点升级/价格变化不重复刷屏）
+        push_alert(st, dt, "机会",
+                   "热榜买点：%s(%s) %s·%s榜第%d 现价%.2f(%+.2f%%) 游资买点[%s]（热榜票只提示，不自动开仓）" % (
+                       h["name"], h["code"], h["theme"] or "--", h["list"], h["rank"],
+                       h["price"], h["chg"], h["setup"]),
+                   "hot_setup_" + h["code"])
+    return "、".join("%s(%s)" % (h["name"], h["setup"]) for h in hits[:HOT_ALERT_MAX])
 
 
 def rec_key(sc, c):
@@ -1875,6 +1955,7 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
 
     # 2) 开仓判断：情绪/趋势/赚钱效应只做「降杠杆系数」，不再禁止开仓；可满仓可空仓
     taken = []
+    tracked_round = set()                       # 本轮已被主线候选跟踪的代码（热榜扫描跳过，避免同票重复提示）
     entry_window = in_entry_window(hm) or after_hours
     hint_mode = trade_now and (OPEN_HINT_FROM <= hm < ENTRY_START
                                  or (observe_round and OPEN_HINT_FROM <= hm < 950))
@@ -1938,6 +2019,7 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
             if q["volume"] <= 0 or not quote_time_ok(q["time"], today, hm):
                 continue
             ps = _intraday_track(st, code, q, today, hm)
+            tracked_round.add(code)
             lim_up = q["limit_up"] or q["prev"] * (1.2 if code.startswith("30") else 1.1)
             cap = (lim_up / q["prev"] - 1) * 100 * CHASE_RATIO if q.get("prev") else 3.3
             chg = q["chg"]
@@ -2152,6 +2234,11 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
             p["mark_pnl"] = round((q["price"] - p["open_price"]) * p["shares"], 2)
             p["mark_pct"] = round((q["price"] / p["open_price"] - 1) * 100, 2)
 
+    # 2.5) 热榜票盘中买点扫描（交易时段，只提示不下单；同票同日只提示一次）
+    if trade_now and dt.weekday() < 5 and HOT_SCAN_FROM <= hm < HOT_SCAN_END and not (1130 <= hm < 1300):
+        scan_hot_setups(st, snap, dt, today, hm, theme_chg,
+                        skip_codes=tracked_round | set(hold_codes))
+
     # 3.5) 当前研判状态行 + 多维度变动提示（只在变化时追加；9:20 前只建基线，9:20 起开始记录）
     if dt.weekday() < 5 and (915 <= hm < 930 or trade_now):
         update_watch(st, dt, snap, reg, trend, trend_desc, earning, quotes, today)
@@ -2177,6 +2264,8 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
     st["cool"] = {k: v for k, v in (st.get("cool") or {}).items()
                   if tdays_between(v, today, archive) <= 10}
     st["intraday"] = {k: v for k, v in (st.get("intraday") or {}).items() if v.get("d") == today}
+    if (st.get("hot_scan") or {}).get("d") != today:
+        st["hot_scan"] = {}
 
     if not trade_now and not au_changed:
         sig = [today, st["regime"], st["note"], len(st["positions"]), len(st["closed"]),
