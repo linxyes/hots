@@ -1066,6 +1066,12 @@ def buy_setup(c, q, hm, ps, sector_up=False):
     return out
 
 
+def rec_key(sc, c):
+    """候选排序键：命中游资买点优先（多式共振靠前），同一买点数量再按综合评分降序。
+    机会提示 TOP3 与主线板块 TOP3 共用，保证「有买点判断的排前面」。"""
+    return (-len(c.get("setups") or []), -sc)
+
+
 def entry_score(c):
     """开仓综合打分：主线强度 + 资金 + 趋势位置 + 分时承接 + 游资买点形态，扣分回撤/远离均线。"""
     q, main = c["q"], c["main"]
@@ -1961,7 +1967,7 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
                 continue                                   # 未走出游资六式买点不追（等确认，不买半山腰）
             c["setups"] = setups
             rec.append((entry_score(c), c, c["theme"]))
-        rec.sort(key=lambda x: -x[0])
+        rec.sort(key=lambda x: rec_key(x[0], x[1]))
 
         # 模拟盘可执行候选（ranked）：在推荐候选基础上再排除已持仓、当日已买、止损冷却期
         ranked = [(sc, c, th) for sc, c, th in rec
@@ -1970,6 +1976,7 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
                            and tdays_between(cool[c["code"]], today, archive) <= STOP_COOLDOWN_DAYS)]
 
         # 机会提示 TOP3：纯市场标准的前 3（不受模拟盘持仓/已买影响；状态随轮更新，变动事件另走 update_watch）
+        # 排序：游资买点命中数优先 → 综合评分（见 rec_key）
         st["top3"] = {"t": dt.strftime("%m-%d %H:%M"), "items": [
             {"code": c["code"], "name": c["name"], "theme": th,
              "price": round(c["q"]["price"], 2), "chg": round(c["q"]["chg"], 2),
@@ -1979,7 +1986,7 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
         for t in (snap.get("th") or [])[:3]:
             tname, tsv = str(t[0] or ""), int(t[1] or 0)
             rows = [(sc, c) for sc, c, _th in rec if tname in (c.get("themes") or [])]
-            rows.sort(key=lambda x: -x[0])
+            rows.sort(key=lambda x: rec_key(x[0], x[1]))
             tgroups.append({
                 "theme": tname, "strength": tsv,
                 "items": [{"code": c["code"], "name": c["name"],
