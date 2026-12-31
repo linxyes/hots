@@ -2521,9 +2521,15 @@ def sync_archive(data, archive_path):
     if isinstance(old, dict):
         return False
 
-    kpl = kpl_plate()
     zt_tc, zt_codes, dt_tc, dt_codes, zb_tc, zb_codes = eod_pools(key)
     zt_codes = zt_codes or []
+    # 按指定交易日取开盘啦历史复盘，避免 15:00 刚收盘时实时接口仍返回上一交易日导致主线错位一天
+    kpl, rmap = kpl_plate_rmap(key)
+    if not kpl:
+        kpl, rmap = kpl_plate_rmap()
+        if kpl and zt_codes and len(set(rmap) & set(zt_codes)) / max(1, len(zt_codes)) < 0.3:
+            # 实时复盘仍属上一交易日，延后定稿等下一轮
+            return False
 
     entry = dict(data)
     entry['kpl'] = kpl
