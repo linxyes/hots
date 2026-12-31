@@ -70,6 +70,7 @@ HOT_SCAN_FROM, HOT_SCAN_END = 932, 1457   # 热榜票买点扫描窗口（开盘
 HOT_SCAN_GAP = 120          # 热榜票买点扫描最小间隔（秒），避免每轮都请求热榜+批量行情
 HOT_SCAN_N = 60             # 热榜取前 N（1h 榜 + 日榜各前 N，去重后约 60–100 只）
 HOT_ALERT_MAX = 3           # 单轮最多推送几条热榜买点提示（同票同日只推一次）
+HOT_SLOT_EXTRA = 2          # 热榜游资买点专属额外仓位（总持仓上限 = MAX_POSITIONS + 2）
 
 # ---- 开盘集合竞价（9:15–9:25）----
 AUCTION_OPEN = 915                      # 9:15 起有竞价行情（9:15–9:20 可撤单，仅作行情接收下限）
@@ -1072,20 +1073,20 @@ def buy_setup(c, q, hm, ps, sector_up=False):
 
 
 def scan_hot_setups(st, snap, dt, today, hm, theme_chg, skip_codes=()):
-    """盘中热榜票分时买点扫描（只提示，不参与自动开仓）：
+    """盘中热榜票分时买点扫描：
     同花顺人气热榜（1h/日榜各前 HOT_SCAN_N）→ 批量实时行情 → 可买口径过滤（涨幅额度/站上均价/回撤/成交额/
     非涨停/非 ST/非 N、C 次新）→ 游资六式买点，命中即写「盘中变动提示」（同票同日只提示一次）。
-    每 HOT_SCAN_GAP 秒最多扫一次；已被主线候选跟踪的票（skip_codes）与持仓不重复提示。
-    返回提示摘要（供 note 附加，无命中返回空串）；明细写入 st["hot_scan"]。"""
+    每 HOT_SCAN_GAP 秒最多扫一次；与主线候选/持仓重复的票（skip_codes）不重复提示与开仓。
+    返回命中列表（含实时行情 q，供 run 里「游资买点仓位」开仓，未命中/节流返回 []）；明细写入 st["hot_scan"]。"""
     hs = st.get("hot_scan") or {}
     try:
         if hs.get("d") == today and dt.timestamp() - float(hs.get("ts") or 0) < HOT_SCAN_GAP:
-            return ""
+            return []
     except (TypeError, ValueError):
         pass
     hh = fetch_ths_hot(top=HOT_SCAN_N)
     if not hh:
-        return ""
+        return []
     rank = {}
     for key in ("h1", "d1"):
         for x in (hh.get(key) or []):
@@ -1100,7 +1101,7 @@ def scan_hot_setups(st, snap, dt, today, hm, theme_chg, skip_codes=()):
                            "lb": "1h" if key == "h1" else "日"}
     codes = [c for c in rank if c not in skip_codes]
     if not codes:
-        return ""
+        return []
     qs = live_quotes(codes)
     theme_up = {str(t[0] or "") for t in (snap.get("th") or [])[:3]
                 if int(t[1] or 0) >= 60 or theme_chg.get(str(t[0] or ""), 0) > 0}
@@ -1129,21 +1130,61 @@ def scan_hot_setups(st, snap, dt, today, hm, theme_chg, skip_codes=()):
         if not setups:
             continue
         hits.append({"code": code, "name": info["n"], "theme": (info["cs"][0] if info["cs"] else ""),
-                     "rank": info["r"], "list": info["lb"], "price": round(px, 2),
-                     "chg": round(chg, 2), "setup": "/".join(setups), "n_setup": len(setups)})
+                     "themes": list(info["cs"][:2]), "rank": info["r"], "list": info["lb"],
+                     "price": round(px, 2), "chg": round(chg, 2), "setup": "/".join(setups),
+                     "setups": setups, "n_setup": len(setups), "q": q})
     hits.sort(key=lambda x: (-x["n_setup"], -x["chg"]))
     st["hot_scan"] = {"d": today, "ts": dt.timestamp(), "t": dt.strftime("%H:%M:%S"),
-                      "items": hits[:8]}
+                      "items": [{k: h[k] for k in ("code", "name", "theme", "rank", "list",
+                                                   "price", "chg", "setup", "n_setup")} for h in hits[:8]]}
     sigs = st.setdefault("alert_sig", {})
     for h in hits[:HOT_ALERT_MAX]:
         if (day_key(dt) + ":hot_setup_" + h["code"]) in sigs:
             continue                               # 同票同日只提示一次（买点升级/价格变化不重复刷屏）
         push_alert(st, dt, "机会",
-                   "热榜买点：%s(%s) %s·%s榜第%d 现价%.2f(%+.2f%%) 游资买点[%s]（热榜票只提示，不自动开仓）" % (
+                   "热榜买点：%s(%s) %s·%s榜第%d 现价%.2f(%+.2f%%) 游资买点[%s]（占 2 个游资买点专属仓位；观察期/盘后仅提示）" % (
                        h["name"], h["code"], h["theme"] or "--", h["list"], h["rank"],
                        h["price"], h["chg"], h["setup"]),
                    "hot_setup_" + h["code"])
-    return "、".join("%s(%s)" % (h["name"], h["setup"]) for h in hits[:HOT_ALERT_MAX])
+    return hits
+
+
+def hot_reason(h, reg):
+    """热榜游资买点仓位的开仓逻辑一句话。"""
+    return ("游资买点[%s]；热榜%s榜第%d、%s概念，现价%+.2f%%站上分时均价，承接/突破由六式形态确认，%s，按游资买点专属仓位开仓" % (
+        "/".join(h.get("setups") or []), h.get("list") or "", h.get("rank") or 0,
+        "、".join(h.get("themes") or [h.get("theme") or "--"]), h.get("chg") or 0,
+        reg.get("name") or ""))
+
+
+def _book_buy(st, c, sc, dt, today, equity, room, scale, logic, slip):
+    """按单笔风险预算模拟买入并记账（10 日线下方/预算不足/现金不足返回 (None, 0, 0)）。
+    返回 (持仓记录, 成交额, 费用)。"""
+    code, q = c["code"], c["q"]
+    if stock_above_ma10(code, q["price"]) is False:
+        return None, 0.0, 0.0                        # 个股在 10 日线下方不入场
+    budget = order_budget(equity, code, min(room, st["cash"] * 0.995), scale)
+    fill = round(q["price"] * (1 + slip), 2)
+    shares = round100(budget / fill)
+    if shares < 100:
+        return None, 0.0, 0.0
+    amount = round(shares * fill, 2)
+    f = fee_buy(amount)
+    if amount + f > st["cash"]:
+        return None, 0.0, 0.0
+    st["cash"] = round(st["cash"] - amount - f, 2)
+    p = {
+        "code": code, "name": c["name"], "theme": c.get("theme") or (c.get("themes") or [""])[0],
+        "open_date": today, "open_time": dt.strftime("%Y%m%d%H%M%S"),
+        "open_price": fill, "open_chg": q["chg"],
+        "shares": shares, "amount": amount, "fee": f,
+        "open_low": q["low"], "score": sc, "logic": logic, "hold_days": 0,
+        "high": fill, "tp_stage": 0, "boards": c.get("boards") or 0,
+        "setups": list(c.get("setups") or []),
+        "stop_pct": stop_pct_for(code), "themes": list(c.get("themes") or []),
+    }
+    st["positions"].append(p)
+    return p, amount, f
 
 
 def rec_key(sc, c):
@@ -1955,6 +1996,7 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
 
     # 2) 开仓判断：情绪/趋势/赚钱效应只做「降杠杆系数」，不再禁止开仓；可满仓可空仓
     taken = []
+    hot_open = []                               # 本轮开仓的热榜游资买点仓位
     tracked_round = set()                       # 本轮已被主线候选跟踪的代码（热榜扫描跳过，避免同票重复提示）
     entry_window = in_entry_window(hm) or after_hours
     hint_mode = trade_now and (OPEN_HINT_FROM <= hm < ENTRY_START
@@ -2000,6 +2042,12 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
         au_changed = auction_step(st, snap, archive, quotes, dt, today, hm)
 
     can_enter = trade_now and (entry_window or hint_mode) and (not hard or hint_mode)
+    # 2.5) 热榜票盘中买点扫描（提前到开仓前：命中票同轮可占「游资买点专属仓位」开仓；
+    #      与主线候选池/持仓重复的票跳过，避免同票两份提示/重复跟踪）
+    hot_hits = []
+    if trade_now and dt.weekday() < 5 and HOT_SCAN_FROM <= hm < HOT_SCAN_END and not (1130 <= hm < 1300):
+        hot_hits = scan_hot_setups(st, snap, dt, today, hm, theme_chg,
+                                   skip_codes=set(hold_codes) | {c["code"] for c in cands})
     if (post_close and not hard) or can_enter:
         max_total = equity * min(MAX_TOTAL_PCT, float(reg.get("pos_pct") or 1.0))   # 情绪档位对应的总仓上限（强100%/中性80%/弱50%）
         room = max(0.0, min(st["cash"], max_total - held_value))
@@ -2163,44 +2211,57 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
             c_themes = list(c.get("themes") or [theme])
             if held_themes & set(c_themes):
                 continue                                   # 同主线只做一只，且与持仓有任一重叠主线也不叠加（防关联板块集中）
-            code = c["code"]
-            ma_ok = stock_above_ma10(code, c["q"]["price"])
-            if ma_ok is False:
-                continue                                   # 个股在 10 日线下方不入场
-            budget = order_budget(equity, code, min(room, st["cash"] * 0.995), scale)
-            fill = round(c["q"]["price"] * (1 + (0 if after_hours else SLIP)), 2)
-            shares = round100(budget / fill)
-            if shares < 100:
+            rec, amount, f = _book_buy(st, c, sc, dt, today, equity, room, scale,
+                                       entry_reason(c, reg), 0 if after_hours else SLIP)
+            if not rec:
                 continue
-            amount = round(shares * fill, 2)
-            f = fee_buy(amount)
-            if amount + f > st["cash"]:
-                continue
-            st["cash"] = round(st["cash"] - amount - f, 2)
-            rec = {
-                "code": code, "name": c["name"], "theme": theme,
-                "open_date": today,
-                "open_time": dt.strftime("%Y%m%d%H%M%S"),
-                "open_price": fill, "open_chg": c["q"]["chg"],
-                "shares": shares, "amount": amount, "fee": f,
-                "open_low": c["q"]["low"], "score": sc,
-                "logic": entry_reason(c, reg), "hold_days": 0,
-                "high": fill, "tp_stage": 0, "boards": c["boards"],
-                "setups": list(c.get("setups") or []),
-                "stop_pct": stop_pct_for(code), "themes": c_themes,
-            }
-            st["positions"].append(rec)
+            if not rec.get("theme"):
+                rec["theme"] = theme
+            rec["themes"] = c_themes
             taken.append(rec)
-            today_picks.append(code)
+            today_picks.append(rec["code"])
             held_themes.update(c_themes)
             room -= amount + f
             held_value += amount
+
+        # 游资买点专属仓位：热榜六式买点票（与主线候选池不重叠）在 MAX_POSITIONS 之外额外最多 2 只；
+        # 同一套风控（单笔 1.5% 风险反推、同主线不叠加、10 日线、止损冷却、当日已买不重复、现金/总仓约束）；
+        # 开盘观察期/盘后/收盘集合竞价只提示不入场；按买点命中数、涨幅排序（游资买点优先）。
+        if hot_hits and can_enter and not hint_mode and not post_close and not close_auc:
+            for h in sorted(hot_hits, key=lambda x: (-x["n_setup"], -x["chg"])):
+                if len(st["positions"]) >= MAX_POSITIONS + HOT_SLOT_EXTRA or room < 10000:
+                    break
+                code = h["code"]
+                if code in today_picks or code in hold_codes:
+                    continue
+                if code in cool and tdays_between(cool[code], today, archive) <= STOP_COOLDOWN_DAYS:
+                    continue
+                ths = list(dict.fromkeys(h.get("themes") or ([h["theme"]] if h.get("theme") else [])))
+                if ths and held_themes & set(ths):
+                    continue
+                c = {"code": code, "name": h["name"], "theme": (ths[0] if ths else "热榜"),
+                     "themes": ths, "q": h["q"], "boards": 0, "setups": list(h["setups"]),
+                     "main": 0, "strength": 0, "rank": 99, "layer": "热榜", "theme_rank": 99}
+                rec, amount, f = _book_buy(st, c, entry_score(c), dt, today, equity, room, scale,
+                                           hot_reason(h, reg), 0 if after_hours else SLIP)
+                if not rec:
+                    continue
+                rec["themes"] = ths or [rec["theme"]]
+                taken.append(rec)
+                today_picks.append(code)
+                hot_open.append(rec["name"])
+                if ths:
+                    held_themes.update(ths)
+                room -= amount + f
+                held_value += amount
         st["marks"][day_code] = ([{"code": r["code"], "name": r["name"], "logic": r["logic"]} for r in taken]
                                  + (st["marks"].get(day_code) or []))[:20]
         sc_txt = ("，降杠杆：" + "/".join(scale_notes)) if scale_notes else ""
         if taken:
             st["note"] = "开仓 %s（共%d只，仓位按 1.5%% 单笔风险反推）%s" % (
                 "、".join(r["name"] for r in taken), len(st["positions"]), sc_txt)
+            if hot_open:
+                st["note"] += "；其中游资买点专属仓位 %d 只：%s" % (len(hot_open), "、".join(hot_open))
         elif hint_mode:
             pass                                # 9:30–9:45 开盘观察提示已写入 note，不覆盖
         elif post_close:
@@ -2233,11 +2294,6 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
             # 持仓「盈亏」不含手续费（与券商持仓口径一致），手续费在成交时从现金扣除
             p["mark_pnl"] = round((q["price"] - p["open_price"]) * p["shares"], 2)
             p["mark_pct"] = round((q["price"] / p["open_price"] - 1) * 100, 2)
-
-    # 2.5) 热榜票盘中买点扫描（交易时段，只提示不下单；同票同日只提示一次）
-    if trade_now and dt.weekday() < 5 and HOT_SCAN_FROM <= hm < HOT_SCAN_END and not (1130 <= hm < 1300):
-        scan_hot_setups(st, snap, dt, today, hm, theme_chg,
-                        skip_codes=tracked_round | set(hold_codes))
 
     # 3.5) 当前研判状态行 + 多维度变动提示（只在变化时追加；9:20 前只建基线，9:20 起开始记录）
     if dt.weekday() < 5 and (915 <= hm < 930 or trade_now):
