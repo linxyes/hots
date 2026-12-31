@@ -315,8 +315,8 @@ def live_quotes(codes, batch=200):
 
 
 def all_market_codes(path=ALL_CODES_CACHE):
-    """全市场 A 股代码表（沪深北，约 4600 只）：当日缓存复用；首次用腾讯排行接口分页取（约 24 页）。
-    抓不到返回空列表（不阻断主流程）。"""
+    """全市场代码表：只取主板+创业板（60/00/30，约 4600 只，腾讯 aStock 排行即此范围，仍显式过滤，
+    排除科创板/北交所）；当日缓存复用；首次用腾讯排行接口分页取（约 24 页）。抓不到返回空列表（不阻断）。"""
     today = now_bj().strftime("%Y%m%d")
     c = load_json(path, None)
     if isinstance(c, dict) and c.get("date") == today and len(c.get("codes") or []) >= 3000:
@@ -335,7 +335,7 @@ def all_market_codes(path=ALL_CODES_CACHE):
             break
         for x in lst:
             cd = str(x.get("code") or "")
-            if re.match(r"^(sh|sz|bj)\d{6}$", cd):
+            if re.match(r"^(sh|sz|bj)\d{6}$", cd) and re.match(r"^(60|00|30)\d{4}$", cd[2:]):
                 codes.append(cd[2:])
     codes = list(dict.fromkeys(codes))
     if len(codes) >= 3000:
@@ -1224,11 +1224,12 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
                 au_hint.extend(str(r[6] or "") for r in arr if len(r) > 6)
     codes = list(dict.fromkeys([c for c in hold_codes + cand_hint + zt_prev + au_hint
                                 if re.match(r"^(60|00|30)\d{4}$", c)]))
-    # 全市场竞价宽度：9:20–9:25（不可撤单期）与 9:25–9:30（开盘价定格）各抓一次全市场行情
-    # （约 4600 只 / 700 只一批 ≈ 7 次请求，实测 1 秒）；其余时段只抓引擎需要的约 140 只
+    # 全市场竞价宽度：只在 9:23 分内抓一次（竞价中段）+ 9:25–9:30 开盘价定格后抓一次，全天共 2 次；
+    # 主板+创业板约 4600 只（700 只/批 ≈ 7 次请求），并入开盘啦取的涨停/隔日热点强势候选（miss 补抓）；
+    # 其余时段只抓引擎需要的约 140 只
     mk_phase = None
     if dt.weekday() < 5:
-        if AUCTION_START <= hm < AUCTION_END:
+        if hm == 923:
             mk_phase = "auc"
         elif AUCTION_END <= hm < MKT_OPEN_END:
             mk_phase = "open"
