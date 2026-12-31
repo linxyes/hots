@@ -11,35 +11,30 @@ from concurrent.futures import ThreadPoolExecutor
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"
 THS_HEAD = {"User-Agent": "Mozilla/5.0", "Referer": "https://eq.10jqka.com.cn/"}
 SINA_HEAD = {"User-Agent": "Mozilla/5.0", "Referer": "https://finance.sina.com.cn/"}
-NOW = lambda: datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M:%S")
+BJ_TZ = timezone(timedelta(hours=8))
+NOW = lambda: datetime.now(BJ_TZ).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _req(method, url, headers=None, retries=2, timeout=15, **kw):
+    last = None
+    for _ in range(retries + 1):
+        try:
+            r = method(url, headers=headers or SINA_HEAD, timeout=timeout, **kw)
+            if r.status_code == 200:
+                return r
+            last = RuntimeError("HTTP %s" % r.status_code)
+        except Exception as e:
+            last = e
+        time.sleep(0.4)
+    raise last
 
 
 def get(url, headers=None, retries=2, timeout=15, **kw):
-    last = None
-    for i in range(retries + 1):
-        try:
-            r = requests.get(url, headers=headers or SINA_HEAD, timeout=timeout, **kw)
-            if r.status_code == 200:
-                return r
-            last = RuntimeError("HTTP %s" % r.status_code)
-        except Exception as e:
-            last = e
-        time.sleep(0.4)
-    raise last
+    return _req(requests.get, url, headers, retries, timeout, **kw)
 
 
 def post(url, headers=None, retries=2, timeout=15, **kw):
-    last = None
-    for i in range(retries + 1):
-        try:
-            r = requests.post(url, headers=headers or SINA_HEAD, timeout=timeout, **kw)
-            if r.status_code == 200:
-                return r
-            last = RuntimeError("HTTP %s" % r.status_code)
-        except Exception as e:
-            last = e
-        time.sleep(0.4)
-    raise last
+    return _req(requests.post, url, headers, retries, timeout, **kw)
 
 
 def short(s):
@@ -636,7 +631,7 @@ def main(out_path="market_latest.json"):
         if _arr is not None and _p.get("zt"):
             _p["zt"] = len(_arr)
     # 顶部连板天梯：ztfp 同款开盘啦涨停池 lbc>=2（含首封/炸板/涨停原因/成交额/主力净额/封单）
-    _kpl_top, rmap = kpl_plate_rmap()
+    _, rmap = kpl_plate_rmap()
     zt_ds = (trade_date or "").replace("-", "") or None
     em_zt, _qdate = em_zt_rows(zt_ds)
     zbc_map = {c: (r.get("zbc") or 0) for c, r in em_zt.items()}
@@ -2113,12 +2108,6 @@ def kpl_plate_rmap(date=None):
         return [], {}
 
 
-def kpl_plate(date=None):
-    """开盘啦涨停复盘板块 Top（当日实时 / 指定历史交易日），返回 [[板块名, 只数], ...] 前 8。
-    用于「主线持续天数」与「一句话复盘」的同口径统计。失败返回 []。"""
-    return kpl_plate_rmap(date)[0]
-
-
 def kpl_info_rows(j):
     info = (j or {}).get('info') or []
     if info and isinstance(info[0], list) and info[0] and isinstance(info[0][0], list):
@@ -2248,6 +2237,13 @@ EM_CLIST_HOSTS = ['https://push2.eastmoney.com/api/qt/clist/get',
 EM_CLIST_HDR = {'User-Agent': UA, 'Referer': 'https://quote.eastmoney.com/'}
 
 
+def _fnum(x):
+    try:
+        return float(x)
+    except (TypeError, ValueError):
+        return None
+
+
 def em_clist(fs, fields='f12,f14,f3,f62', pn=1, pz=100, fid='f3'):
     """东财 push2 clist 通用取数；失败返回 None（与合法空列表区分），不抛出。"""
     params = {'pn': pn, 'pz': pz, 'po': 1, 'np': 1, 'fltt': 2, 'invt': 2,
@@ -2264,7 +2260,7 @@ def em_clist(fs, fields='f12,f14,f3,f62', pn=1, pz=100, fid='f3'):
 def em_concept_boards():
     """东财概念板块列表 [{name, bk, chg, main}]；f3 涨幅、f62 主力净额。分页拉全（单页上限100），
     push2 时通时断，失败重试 2 轮（最多 5 页 ≈ 500 个板块），仍失败返回 [] 触发静默降级。"""
-    for attempt in range(2):
+    for _ in range(2):
         out, bad = [], False
         for pn in range(1, 6):
             diff = em_clist('m:90+t:3', pz=100, pn=pn)
@@ -2275,15 +2271,8 @@ def em_concept_boards():
                 name, bk = str(x.get('f14') or ''), str(x.get('f12') or '')
                 if not name or not bk.startswith('BK'):
                     continue
-                try:
-                    chg = float(x.get('f3'))
-                except (TypeError, ValueError):
-                    chg = None
-                try:
-                    main = float(x.get('f62'))
-                except (TypeError, ValueError):
-                    main = None
-                out.append({'name': name, 'bk': bk, 'chg': chg, 'main': main})
+                out.append({'name': name, 'bk': bk,
+                            'chg': _fnum(x.get('f3')), 'main': _fnum(x.get('f62'))})
             if len(diff) < 100:
                 break
         if not bad and out:
@@ -2295,7 +2284,7 @@ def em_concept_boards():
 def em_concept_members(bk, max_pages=3):
     """东财概念成分股（按涨幅降序最多 3 页 ≈ 300 只，够「跟风观察」取涨幅/主力 top6）；f3 涨幅、f62 主力净额。
     单板块失败重试 1 轮，仍失败返回 []。"""
-    for attempt in range(2):
+    for _ in range(2):
         out, bad = [], False
         for pn in range(1, max_pages + 1):
             diff = em_clist('b:' + bk, pn=pn, pz=100)
@@ -2306,16 +2295,9 @@ def em_concept_members(bk, max_pages=3):
                 c = str(x.get('f12') or '')
                 if not re.match(r'^\d{6}$', c):
                     continue
-                try:
-                    chg = float(x.get('f3'))
-                except (TypeError, ValueError):
-                    chg = None
-                try:
-                    main = float(x.get('f62'))
-                except (TypeError, ValueError):
-                    main = None
+                chg = _fnum(x.get('f3'))
                 out.append({'code': c, 'name': str(x.get('f14') or ''),
-                            'chg': round(chg, 2) if chg is not None else None, 'main': main})
+                            'chg': round(chg, 2) if chg is not None else None, 'main': _fnum(x.get('f62'))})
             if len(diff) < 100:
                 break
         if not bad:
