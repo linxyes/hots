@@ -410,6 +410,32 @@ def fetch_global():
         return []
 
 
+def fetch_ths_plates(timeout=6):
+    """同花顺概念/行业板块榜（各前 20：涨幅、涨停家数）：9:25 后按开盘价重算，用于判断开盘领涨方向。
+    只发 concept/industry 两个请求（不走 fetch_ths 的 6 个），失败返回 None。"""
+    base = "https://dq.10jqka.com.cn/fuyao/hot_list_data/out/hot_list/v1/plate?type="
+    out = {}
+    for key in ("concept", "industry"):
+        try:
+            r = requests.get(base + key, headers=fm.THS_HEAD, timeout=timeout)
+            rows = ((r.json().get("data") or {}).get("plate_list") or [])
+        except Exception:
+            return None
+        arr = []
+        for x in rows[:20]:
+            m = re.search(r"(\d+)家涨停", x.get("tag") or "")
+            try:
+                arr.append({"name": x.get("name") or "",
+                            "chg": round(float(x.get("rise_and_fall") or 0), 2),
+                            "zt": int(m.group(1)) if m else 0})
+            except Exception:
+                continue
+        out[key] = arr
+    if not out.get("concept") and not out.get("industry"):
+        return None
+    return out
+
+
 def live_emotion(snap):
     """开盘啦实时情绪（涨停/跌停/炸板/封板率/预测量能），失败则回退快照。"""
     mood = fm.kpl_mood() or {}
@@ -1132,6 +1158,10 @@ def auction_step(st, snap, archive, quotes, dt, today, hm, equity, held_value, s
         if mb:
             st["note"] += "；全市场 高开%d/低开%d 涨停%d/跌停%d 中位%+.2f%%" % (
                 mb["up"], mb["down"], mb["zt"], mb["dt"], mb["med"])
+        hh = ((st.get("auc_hot") or {}).get(today) or {}).get("open") or {}
+        if hh.get("concept"):
+            st["note"] += "；领涨概念：" + "、".join(
+                "%s%+.1f%%(%d涨停)" % (x["name"], x["chg"], x["zt"]) for x in hh["concept"][:3])
     elif 930 <= hm < 935:
         # 9:25–9:30 漏轮时的兜底：9:30 后用开盘价补一条快照（此时量已混入连续竞价，竞价额记 null）
         changed = _freeze_open_snap(st, snap, archive, quotes, dt, today, orders, hm) or changed
@@ -1224,25 +1254,37 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
                 au_hint.extend(str(r[6] or "") for r in arr if len(r) > 6)
     codes = list(dict.fromkeys([c for c in hold_codes + cand_hint + zt_prev + au_hint
                                 if re.match(r"^(60|00|30)\d{4}$", c)]))
-    # 全市场竞价宽度：只在 9:23 分内抓一次（竞价中段）+ 9:25–9:30 开盘价定格后抓一次，全天共 2 次；
-    # 主板+创业板约 4600 只（700 只/批 ≈ 7 次请求），并入开盘啦取的涨停/隔日热点强势候选（miss 补抓）；
-    # 其余时段只抓引擎需要的约 140 只
+    # 全市场竞价宽度（主板+创业板约 4600 只，700 只/批 ≈ 7 次请求，并入开盘啦取的涨停/隔日热点强势候选）：
+    # 9:22 竞价中段一次（避开 9:23 对 30 秒轮的挤压）、9:25–9:30 开盘价定格后一次、9:31 开盘 1 分钟后一次；
+    # 9:25–9:30 与 9:31 两次顺带抓同花顺概念/行业板块榜（2 个请求）判断领涨方向；其余时段只抓约 140 只候选
     mk_phase = None
     if dt.weekday() < 5:
-        if hm == 923:
+        if hm == 922:
             mk_phase = "auc"
         elif AUCTION_END <= hm < MKT_OPEN_END:
             mk_phase = "open"
+        elif hm == 931:
+            mk_phase = "m1"
     mk_done = (st.get("mkt_auc") or {}).get(today) or {}
     if dt.weekday() < 5 and AUCTION_OPEN <= hm < AUCTION_START:
         all_market_codes()                    # 9:15–9:20 预热全市场代码表（约 24 页），避免 9:20 首轮临时抓拖慢
     quotes = {}
     if mk_phase and mk_phase not in mk_done:
         full = live_quotes(all_market_codes(), batch=700)
+        if mk_phase == "open" and full:
+            # 9:25 首轮可能还是竞价参考价（开盘价未出）：行情时间未到 9:25 先不记，下一轮重试
+            qt = max((str(q.get("time") or "") for q in full.values()), default="")
+            if not (len(qt) == 14 and qt[:8] == today and qt[8:12] >= "0925"):
+                full = {}
         if len(full) >= 1000:
             b = market_breadth(full)
             if b:
                 b["t"] = dt.strftime("%H:%M:%S")
+                if mk_phase in ("open", "m1"):
+                    hp = fetch_ths_plates()
+                    if hp:
+                        hp["t"] = b["t"]
+                        st.setdefault("auc_hot", {}).setdefault(today, {})[mk_phase] = hp
                 st.setdefault("mkt_auc", {}).setdefault(today, {})[mk_phase] = b
                 quotes = dict(full)
                 miss = [c for c in codes if c not in full]
@@ -1394,6 +1436,14 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
                 st["note"] = "开盘观察(9:30–9:35 仅提示不下单)：%s" % names
             else:
                 st["note"] = "开盘观察(9:30–9:35 仅提示不下单)：暂无符合条件标的"
+            m1 = ((st.get("mkt_auc") or {}).get(today) or {}).get("m1")
+            if m1:
+                st["note"] += "；9:31 全市场 高开%d/低开%d 涨停%d/跌停%d 中位%+.2f%%" % (
+                    m1["up"], m1["down"], m1["zt"], m1["dt"], m1["med"])
+                h1 = ((st.get("auc_hot") or {}).get(today) or {}).get("m1") or {}
+                if h1.get("concept"):
+                    st["note"] += "；领涨概念：" + "、".join(
+                        "%s%+.1f%%(%d涨停)" % (x["name"], x["chg"], x["zt"]) for x in h1["concept"][:3])
             ranked = []
         if after_hours:
             # 盘后固定价格时段只做「开仓机会提示」，不自动下单：避免按收盘价 100% 成交的乐观偏差
@@ -1493,6 +1543,7 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
     st["auc_flow"] = dict(sorted((st.get("auc_flow") or {}).items())[-5:])
     st["open_snap"] = dict(sorted((st.get("open_snap") or {}).items())[-10:])
     st["mkt_auc"] = dict(sorted((st.get("mkt_auc") or {}).items())[-5:])
+    st["auc_hot"] = dict(sorted((st.get("auc_hot") or {}).items())[-5:])
     st["marks"] = dict(list(st["marks"].items())[-30:])
     st["cool"] = {k: v for k, v in (st.get("cool") or {}).items()
                   if tdays_between(v, today, archive) <= 10}
