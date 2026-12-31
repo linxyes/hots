@@ -70,6 +70,8 @@ AUCTION_MIN_CHG = 2.0                   # 龙头竞价涨幅下限 %
 AUCTION_BOARDS_MAX = 3                  # 竞价打板不做 4 板及以上
 AUCTION_STOP_MAIN, AUCTION_STOP_20 = 0.08, 0.12   # 打板止损距离，仓位按 2% 风险反推
 AUCTION_AUTO_ORDER = False               # False=9:20 有数据后只做「开盘机会提示」+ 隔夜止损判断，不自动申报/成交；True=9:22 起涨停价自动申报
+ALL_CODES_CACHE = "all_codes.json"       # 全市场代码表缓存（腾讯排行接口分页，一日一次）
+MKT_OPEN_END = 930                       # 9:25–9:30 撮合等待段（全市场开盘价快照取数窗口上界）
 
 NEWS_POS = ("利好", "增持", "回购", "降准", "降息", "稳市", "支持", "获批", "超预期",
             "回暖", "净流入", "政策", "反弹", "提振", "签约", "中标")
@@ -266,13 +268,14 @@ def parse_boards(txt):
 
 # ---------------- 主动查询：行情 / 资金 / 新闻 / 隔夜外盘 / 日K ----------------
 
-def live_quotes(codes):
-    """腾讯实时行情：现价、涨幅、最高/最低、均价(vwap)、成交额、涨跌停价、行情时间。"""
+def live_quotes(codes, batch=200):
+    """腾讯实时行情：现价、涨幅、最高/最低、均价(vwap)、成交额、涨跌停价、行情时间。
+    batch：常规 200 只/批；全市场快照 700 只/批（腾讯 URL 上限约 908 只，700 只约 6.3KB）。"""
     codes = list(dict.fromkeys(codes))
     out = {}
-    for i in range(0, len(codes), 200):
-        batch = codes[i:i + 200]   # 腾讯 URL 上限约 908 只；200 只/批，9:15–9:35 通常 1 次请求拿全
-        q = ",".join(("sh" if c[0] == "6" else "sz" if c[0] in "03" else "bj") + c for c in batch)
+    for i in range(0, len(codes), batch):
+        chunk = codes[i:i + batch]
+        q = ",".join(("sh" if c[0] == "6" else "sz" if c[0] in "03" else "bj") + c for c in chunk)
         try:
             r = fm.get("https://qt.gtimg.cn/q=" + q, headers={"User-Agent": fm.UA}, timeout=8)
             r.encoding = "gbk"
@@ -309,6 +312,72 @@ def live_quotes(codes):
         except Exception:
             continue
     return out
+
+
+def all_market_codes(path=ALL_CODES_CACHE):
+    """全市场 A 股代码表（沪深北，约 4600 只）：当日缓存复用；首次用腾讯排行接口分页取（约 24 页）。
+    抓不到返回空列表（不阻断主流程）。"""
+    today = now_bj().strftime("%Y%m%d")
+    c = load_json(path, None)
+    if isinstance(c, dict) and c.get("date") == today and len(c.get("codes") or []) >= 3000:
+        return c["codes"]
+    url = "https://proxy.finance.qq.com/cgi/cgi-bin/rank/hs/getBoardRankList"
+    codes = []
+    for off in range(0, 7000, 200):
+        try:
+            r = requests.get(url, params={"board_code": "aStock", "sort_type": "price",
+                                          "direct": "down", "offset": off, "count": 200},
+                             headers={"User-Agent": fm.UA}, timeout=6)
+            lst = ((r.json() or {}).get("data") or {}).get("rank_list") or []
+        except Exception:
+            break
+        if not lst:
+            break
+        for x in lst:
+            cd = str(x.get("code") or "")
+            if re.match(r"^(sh|sz|bj)\d{6}$", cd):
+                codes.append(cd[2:])
+    codes = list(dict.fromkeys(codes))
+    if len(codes) >= 3000:
+        save_json(path, {"date": today, "codes": codes})
+        return codes
+    return []
+
+
+def market_breadth(quotes):
+    """全市场竞价宽度：高开/低开/平盘家数、±3% 家数、涨停/跌停家数、中位与平均涨幅、成交额合计(万元)。"""
+    chgs, amt = [], 0.0
+    up = down = flat = high3 = low3 = zt = dt_ = 0
+    for q in quotes.values():
+        px, prev = q.get("price") or 0, q.get("prev") or 0
+        if px <= 0 or prev <= 0:
+            continue
+        chg = q.get("chg")
+        if chg is None:
+            chg = (px / prev - 1) * 100
+        chgs.append(chg)
+        if chg > 0.01:
+            up += 1
+        elif chg < -0.01:
+            down += 1
+        else:
+            flat += 1
+        if chg >= 3:
+            high3 += 1
+        elif chg <= -3:
+            low3 += 1
+        if q.get("limit_up") and px >= q["limit_up"] - 0.005:
+            zt += 1
+        if q.get("limit_down") and px <= q["limit_down"] + 0.005:
+            dt_ += 1
+        amt += q.get("amount") or 0
+    n = len(chgs)
+    if not n:
+        return None
+    chgs.sort()
+    return {"n": n, "up": up, "down": down, "flat": flat, "high3": high3, "low3": low3,
+            "zt": zt, "dt": dt_, "amt": round(amt, 0),
+            "med": round(chgs[n // 2], 2), "avg": round(sum(chgs) / n, 2)}
 
 
 def fetch_news(limit=25):
@@ -1058,6 +1127,11 @@ def auction_step(st, snap, archive, quotes, dt, today, hm, equity, held_value, s
             st["note"] += "；9:25 开盘快照：%s 开盘%+.2f%%%s" % (
                 sn["name"], sn["open_chg"],
                 ("，竞价额%.0f万" % sn["amt"]) if sn.get("amt") is not None else "")
+        mb = ((st.get("mkt_auc") or {}).get(today) or {})
+        mb = mb.get("open") or mb.get("auc")
+        if mb:
+            st["note"] += "；全市场 高开%d/低开%d 涨停%d/跌停%d 中位%+.2f%%" % (
+                mb["up"], mb["down"], mb["zt"], mb["dt"], mb["med"])
     elif 930 <= hm < 935:
         # 9:25–9:30 漏轮时的兜底：9:30 后用开盘价补一条快照（此时量已混入连续竞价，竞价额记 null）
         changed = _freeze_open_snap(st, snap, archive, quotes, dt, today, orders, hm) or changed
@@ -1150,7 +1224,31 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
                 au_hint.extend(str(r[6] or "") for r in arr if len(r) > 6)
     codes = list(dict.fromkeys([c for c in hold_codes + cand_hint + zt_prev + au_hint
                                 if re.match(r"^(60|00|30)\d{4}$", c)]))
-    quotes = live_quotes(codes)
+    # 全市场竞价宽度：9:20–9:25（不可撤单期）与 9:25–9:30（开盘价定格）各抓一次全市场行情
+    # （约 4600 只 / 700 只一批 ≈ 7 次请求，实测 1 秒）；其余时段只抓引擎需要的约 140 只
+    mk_phase = None
+    if dt.weekday() < 5:
+        if AUCTION_START <= hm < AUCTION_END:
+            mk_phase = "auc"
+        elif AUCTION_END <= hm < MKT_OPEN_END:
+            mk_phase = "open"
+    mk_done = (st.get("mkt_auc") or {}).get(today) or {}
+    if dt.weekday() < 5 and AUCTION_OPEN <= hm < AUCTION_START:
+        all_market_codes()                    # 9:15–9:20 预热全市场代码表（约 24 页），避免 9:20 首轮临时抓拖慢
+    quotes = {}
+    if mk_phase and mk_phase not in mk_done:
+        full = live_quotes(all_market_codes(), batch=700)
+        if len(full) >= 1000:
+            b = market_breadth(full)
+            if b:
+                b["t"] = dt.strftime("%H:%M:%S")
+                st.setdefault("mkt_auc", {}).setdefault(today, {})[mk_phase] = b
+                quotes = dict(full)
+                miss = [c for c in codes if c not in full]
+                if miss:
+                    quotes.update(live_quotes(miss))
+    if not quotes:
+        quotes = live_quotes(codes)
     funds = {} if light else fm.fetch_funds(list(dict.fromkeys(hold_codes + [c["code"] for c in candidates(snap, quotes, {})])))
     cands = candidates(snap, quotes, funds)
     earning = earning_effect(zt_prev, quotes, archive, today)
@@ -1393,6 +1491,7 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
     st["auction"] = (st.get("auction") or [])[-60:]
     st["auc_flow"] = dict(sorted((st.get("auc_flow") or {}).items())[-5:])
     st["open_snap"] = dict(sorted((st.get("open_snap") or {}).items())[-10:])
+    st["mkt_auc"] = dict(sorted((st.get("mkt_auc") or {}).items())[-5:])
     st["marks"] = dict(list(st["marks"].items())[-30:])
     st["cool"] = {k: v for k, v in (st.get("cool") or {}).items()
                   if tdays_between(v, today, archive) <= 10}
