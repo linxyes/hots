@@ -363,6 +363,32 @@ def migrate_fees(st):
     return st
 
 
+def migrate_alerts(st, quotes=None):
+    """一次性给旧版机会提示补上开仓价（按提示当时涨幅与昨收反推参考开仓价），幂等。"""
+    by_name = {q.get("name"): q.get("prev") for q in (quotes or {}).values()
+               if q.get("name") and q.get("prev")}
+    changed = {}
+    for a in st.get("alerts", []):
+        if a.get("k") != "机会" or "开仓价" in (a.get("s") or ""):
+            continue
+        m = re.search(r"仍有好机会：([^（]+)（[^）]*现价([+-]\d+\.\d+)%", a.get("s") or "")
+        if not m:
+            continue
+        prev = by_name.get(m.group(1))
+        if not prev:
+            continue
+        px = round(prev * (1 + float(m.group(2)) / 100), 2)
+        old = a["s"]
+        a["s"] = old.replace("现价", "开仓价%.2f，现价" % px, 1)
+        changed[old] = a["s"]
+    if changed:
+        sigs = st.setdefault("alert_sig", {})
+        for k, v in list(sigs.items()):
+            if v in changed:
+                sigs[k] = changed[v]
+    return st
+
+
 def run(snap_path="market_latest.json", archive_path="archive.json", state_path=STATE_PATH):
     snap = load_json(snap_path, {})
     archive = load_json(archive_path, {})
@@ -394,6 +420,7 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
             cand_hint.extend(str(r[6] or "") for r in arr if len(r) > 6)
     codes = list(dict.fromkeys([c for c in hold_codes + cand_hint if re.match(r"^(60|00|30)\d{4}$", c)]))
     quotes = live_quotes(codes)
+    migrate_alerts(st, quotes)
     funds = fm.fetch_funds(list(dict.fromkeys(hold_codes + [c["code"] for c in candidates(snap, quotes, {})])))
     # 同步候选资金
     cands = candidates(snap, quotes, funds)
@@ -522,8 +549,8 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
                 if good:
                     sc, c, th = good[0]
                     q = c["q"]
-                    push_alert(st, dt, "机会", "仓位/额度已满（持仓%d只）仍有好机会：%s（%s，现价%+.2f%%，主力净入%+.2f亿，评分%.1f），仅提示不追仓" % (
-                        len(st["positions"]), c["name"], th, q["chg"], c["main"] / 1e8, sc),
+                    push_alert(st, dt, "机会", "仓位/额度已满（持仓%d只）仍有好机会：%s（%s，开仓价%.2f，现价%+.2f%%，主力净入%+.2f亿，评分%.1f），仅提示不追仓" % (
+                        len(st["positions"]), c["name"], th, q["price"], q["chg"], c["main"] / 1e8, sc),
                         "pick:" + c["code"])
     elif not trade_now:
         st["note"] = "非交易时段：仅更新盘面研判与持仓状态，不产生交易"
