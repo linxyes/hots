@@ -22,8 +22,11 @@ import fetch_market as fm
 TZ = timezone(timedelta(hours=8))
 INIT_CAPITAL = 100000.0
 STATE_PATH = "trade_state.json"
-FEE_BUY = 0.00025          # 佣金万 2.5（最低 5 元）
-FEE_SELL = 0.00055         # 佣金万 2.5 + 印花税 0.05%
+FEE_COMM = 0.0001          # 佣金万 1（免最低 5 元限制）
+FEE_TRANSFER = 0.00001     # 过户费 0.001%（买卖双向）
+FEE_STAMP = 0.0005         # 印花税 0.05%（卖出单边）
+FEE_BUY = FEE_COMM + FEE_TRANSFER           # 0.011%
+FEE_SELL = FEE_COMM + FEE_TRANSFER + FEE_STAMP  # 0.061%
 MAX_DAY_PICKS = 3
 MAX_POSITIONS = 3
 MAX_HOLD_DAYS = 3
@@ -71,11 +74,11 @@ def fresh_state():
 
 
 def fee_buy(amount):
-    return max(5.0, round(amount * FEE_BUY, 2))
+    return round(amount * FEE_BUY, 2)
 
 
 def fee_sell(amount):
-    return max(5.0, round(amount * FEE_SELL, 2))
+    return round(amount * FEE_SELL, 2)
 
 
 def round100(n):
