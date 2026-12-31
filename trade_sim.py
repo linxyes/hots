@@ -65,10 +65,23 @@ def save_json(path, obj):
     os.replace(tmp, path)
 
 
+def push_alert(st, dt, kind, text, key):
+    """盘中研判/机会提示留痕：同日同 key 同内容不重复写入，标注具体时间。"""
+    key = day_key(dt) + ":" + key
+    sigs = st.setdefault("alert_sig", {})
+    if sigs.get(key) == text:
+        return
+    sigs[key] = text
+    al = st.setdefault("alerts", [])
+    al.append({"t": dt.strftime("%m-%d %H:%M:%S"), "k": kind, "s": text})
+    st["alerts"] = al[-40:]
+
+
 def fresh_state():
     return {
         "init": INIT_CAPITAL, "cash": INIT_CAPITAL, "positions": [], "closed": [],
         "marks": {}, "daily": [], "news_brief": [], "global_brief": [],
+        "alerts": [], "alert_sig": {},
         "regime": "盘前待开", "last_run": "", "note": "",
     }
 
@@ -419,6 +432,7 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
                 st["positions"].remove(p)
 
     # 2) 开仓判断（严格窗口 + 情绪 + 条件）
+    taken = []
     entry_window = 935 <= hm <= 1420
     day_code = last_trading_day(dt)
     today_picks = [x["code"] for x in (st["marks"].get(day_code) or [])]
@@ -461,12 +475,9 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
                 theme = c["themes"][0]
                 if used_theme.get(theme, 0) >= 1 and len((snap.get("th") or [])) >= 3:
                     continue                                   # 同主线不重复开仓
-                if room < 10000:
-                    continue
-                ranked.append((entry_score(c, reg), c, theme))
+                ranked.append((entry_score(c, reg), c, theme))  # 满仓时也保留优质候选用于机会提示
 
             ranked.sort(key=lambda x: -x[0])
-            taken = []
             for sc, c, theme in ranked:
                 if len(taken) >= slot or room < 10000:
                     break
@@ -500,8 +511,20 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
             if taken:
                 st["note"] = "开仓 %s；情绪%s，仓位按纪律控制" % (
                     "、".join(r["name"] for r in taken), reg["name"])
+            elif slot <= 0 or room < 10000:
+                st["note"] = "仓位/额度已满（持仓%d只），按纪律不开新仓" % len(st["positions"])
             else:
                 st["note"] = "情绪%s，未找到同时满足主线/资金/均价/回撤条件的标的，空仓等待" % reg["name"]
+            # 满仓/额度不足时仍有达标好机会：只提示，不开仓
+            if slot <= 0 or room < 10000:
+                bought = {r["code"] for r in taken}
+                good = [(sc, c, th) for sc, c, th in ranked if sc >= 36 and c["code"] not in bought]
+                if good:
+                    sc, c, th = good[0]
+                    q = c["q"]
+                    push_alert(st, dt, "机会", "仓位/额度已满（持仓%d只）仍有好机会：%s（%s，现价%+.2f%%，主力净入%+.2f亿，评分%.1f），仅提示不追仓" % (
+                        len(st["positions"]), c["name"], th, q["chg"], c["main"] / 1e8, sc),
+                        "pick:" + c["code"])
     elif not trade_now:
         st["note"] = "非交易时段：仅更新盘面研判与持仓状态，不产生交易"
     elif not entry_window:
@@ -510,6 +533,22 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
         st["note"] = "情绪%s，严格执行空仓纪律，不开新仓" % reg["name"]
     elif not snap_fresh:
         st["note"] = "当日主线快照尚未更新，等待下一轮再评估开仓"
+
+    # 盘中研判留痕：情绪转弱 / 午后无新增开仓的一句话分析（标注具体时间）
+    if trade_now:
+        weak_now = reg["name"] == "弱" or reg["dt"] >= 42 or reg["zbl"] >= 35
+        if weak_now:
+            push_alert(st, dt, "情绪", "情绪转弱：涨停%d/跌停%d/炸板率%.0f%%，%s" % (
+                reg["zt"], reg["dt"], reg["zbl"],
+                "持仓按止损纪律防守，不开新仓" if st["positions"] else "严格执行空仓，不逆势接力"),
+                "weak:%d:%d" % (hm // 30, reg["score"]))
+        elif hm >= 1300 and not taken:
+            th0 = (snap.get("th") or [None])[0]
+            top_name = th0[0] if th0 else "--"
+            top_str = th0[1] if th0 else "--"
+            push_alert(st, dt, "研判", "午后%s情绪（涨停%d/跌停%d/炸板率%.0f%%，主线%s强度%s），持仓%d只按纪律跟踪，无新增开仓" % (
+                reg["name"], reg["zt"], reg["dt"], reg["zbl"], top_name, top_str,
+                len(st["positions"])), "pm:%d" % (hm // 30))
 
     # 3) 持仓盯市（供前端展示浮盈）
     for p in st["positions"]:
