@@ -60,6 +60,7 @@ AFTER_START, AFTER_END = 1505, 1530  # 盘后固定价格交易（15:05–15:30�
 POST_CLOSE_START, POST_CLOSE_END = 1500, 1530  # 收盘后候选机会提示窗口（15:00–15:30，只提示不下单）
 SNAP_MAX_AGE = 20           # 快照超过 20 分钟视为过期
 TOPN_THEME = 3              # 板块可买池前 3
+CHASE_RATIO = 0.5           # 追涨额度上限 = 当日涨停幅度 × 0.5（主板约 5%、创业板约 10%）
 
 # ---- 开盘集合竞价（9:15–9:25）----
 AUCTION_OPEN = 915                      # 9:15 起有竞价行情（9:15–9:20 可撤单，仅作行情接收下限）
@@ -924,7 +925,7 @@ def candidates(snap, quotes, funds):
         for code, rec in rows.items():
             q = rec["q"]
             lim = q.get("limit_up") or q["prev"] * (1.2 if code.startswith("30") else 1.1)
-            cap = (lim / q["prev"] - 1) * 100 / 3 if q.get("prev") else 4
+            cap = (lim / q["prev"] - 1) * 100 * CHASE_RATIO if q.get("prev") else 5
             if 0.0 < q["chg"] <= cap + 0.05:
                 buyable.append((q["chg"], code))
         buyable.sort(reverse=True)
@@ -1703,23 +1704,23 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
         cool = st.get("cool") or {}
         max_board = max([int(t[4] or 0) for t in (snap.get("th") or [])[:3]] or [0])
 
-        ranked = []
+        # 推荐候选（rec）：只看市场本身的标准（涨幅额度/均价/资金/回撤/板数/板块前排），
+        # 不因模拟盘是否已持有、当日是否已买、主线是否已占而排除——推荐是给其他账户看的信号。
+        rec = []
         for c in cands:
             q, main = c["q"], c["main"]
             code = c["code"]
-            if code in hold_codes or code in today_picks or q["volume"] <= 0 or not quote_time_ok(q["time"], today, hm):
+            if q["volume"] <= 0 or not quote_time_ok(q["time"], today, hm):
                 continue
-            if code in cool and tdays_between(cool[code], today, archive) <= STOP_COOLDOWN_DAYS:
-                continue                                   # 止损冷却期内不买回
             lim_up = q["limit_up"] or q["prev"] * (1.2 if code.startswith("30") else 1.1)
-            cap = (lim_up / q["prev"] - 1) * 100 / 3 if q.get("prev") else 3.3
+            cap = (lim_up / q["prev"] - 1) * 100 * CHASE_RATIO if q.get("prev") else 3.3
             chg = q["chg"]
             if chg >= (lim_up / q["prev"] - 1) * 100 - 0.4:
                 continue                                   # 已涨停/接近涨停
             if post_close and q["price"] >= lim_up * 0.999:
                 continue                                   # 涨停封板：收盘后/盘后提示不纳入追板候选
             if chg < 0.8 or chg > cap + 0.05:
-                continue                                   # 涨幅额度 ≤ 涨停幅度 1/3，不追半山腰
+                continue                                   # 涨幅额度 ≤ 当日涨停幅度×0.5（主板约5%、创业板约10%），不追半山腰
             if q["price"] < q["vwap"] * 0.995:
                 continue                                   # 跌破均价不接
             if hm <= 945 and q["open"] > 0 and q["price"] < q["open"]:
@@ -1735,20 +1736,26 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
                 continue                                   # 最高板不高时不做 2 板
             if c["theme_rank"] > TOPN_THEME:
                 continue                                   # 只做板块可买池前 3（前排）
-            ranked.append((entry_score(c, reg), c, c["theme"]))
+            rec.append((entry_score(c, reg), c, c["theme"]))
+        rec.sort(key=lambda x: -x[0])
 
-        ranked.sort(key=lambda x: -x[0])
-        # 机会提示 TOP3：当轮可买候选前 3（状态，随轮更新，不刷屏；变动事件另走 update_watch）
+        # 模拟盘可执行候选（ranked）：在推荐候选基础上再排除已持仓、当日已买、止损冷却期
+        ranked = [(sc, c, th) for sc, c, th in rec
+                  if c["code"] not in hold_codes and c["code"] not in today_picks
+                  and not (c["code"] in cool
+                           and tdays_between(cool[c["code"]], today, archive) <= STOP_COOLDOWN_DAYS)]
+
+        # 机会提示 TOP3：纯市场标准的前 3（不受模拟盘持仓/已买影响；状态随轮更新，变动事件另走 update_watch）
         st["top3"] = {"t": dt.strftime("%m-%d %H:%M"), "items": [
             {"code": c["code"], "name": c["name"], "theme": th,
              "price": round(c["q"]["price"], 2), "chg": round(c["q"]["chg"], 2),
-             "score": round(sc, 1)} for sc, c, th in ranked[:3]]}
+             "score": round(sc, 1)} for sc, c, th in rec[:3]]}
         if hint_mode:
             # 9:30–9:36 开盘观察期：只做机会提示，不自动下单（9:36 起由正常开仓规则决定）
-            if ranked:
+            if rec:
                 names = "、".join("%s(%s%+.2f%%)" % (c["name"], theme, c["q"]["chg"])
-                                 for _, c, theme in ranked[:3])
-                for _, c, theme in ranked[:3]:
+                                 for _, c, theme in rec[:3])
+                for _, c, theme in rec[:3]:
                     push_alert(st, dt, "机会",
                                "开盘观察：%s（%s）进入候选，9:36 起按规则确认（仅提示，不自动下单）" % (
                                    c["name"], theme),
