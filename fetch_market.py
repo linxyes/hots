@@ -418,12 +418,62 @@ def fetch_one_fund(code):
         return code, None
 
 
-def fetch_funds(codes):
+EM_ULIST_HOSTS = ['https://push2.eastmoney.com/api/qt/ulist.np/get',
+                  'https://82.push2.eastmoney.com/api/qt/ulist.np/get']
+
+
+def em_fund_batch(codes, batch=50):
+    """东财 push2 ulist 批量取主力资金（每批最多 50 只，1 个请求替代 50 个新浪逐只请求）。
+    字段：f62 主力净额、f66 超大单、f72 大单、f78 中单、f84 小单、f69 超大单占比。
+    与新浪口径对齐：main=f62=r0+r1、r0=超大单、r1=大单、r2=中单、r3=小单。
+    失败或字段缺失的代码不返回，由调用方回退新浪逐只补。"""
     out = {}
-    with ThreadPoolExecutor(6) as ex:
-        for code, v in ex.map(fetch_one_fund, list(dict.fromkeys(codes))):
-            if v:
-                out[code] = v
+    codes = list(dict.fromkeys(codes))
+    for i in range(0, len(codes), batch):
+        part = codes[i:i + batch]
+        secids = ",".join(("1." if c.startswith("6") else "0.") + c for c in part)
+        diff = None
+        for host in EM_ULIST_HOSTS:
+            try:
+                j = get(host, headers=EM_CLIST_HDR,
+                        params={"fltt": 2, "invt": 2, "secids": secids,
+                                "fields": "f12,f62,f66,f69,f72,f78,f84"},
+                        retries=0, timeout=5).json()
+                diff = (j.get("data") or {}).get("diff") or []
+                if diff:
+                    break
+            except Exception:
+                continue
+        if not diff:
+            continue
+        if isinstance(diff, dict):
+            diff = list(diff.values())
+        for x in diff:
+            c = str(x.get("f12") or "")
+            if not c or c not in part or x.get("f62") is None:
+                continue
+            def num(k):
+                try:
+                    return float(x.get(k))
+                except (TypeError, ValueError):
+                    return 0.0
+            r0, r1, r2, r3 = num("f66"), num("f72"), num("f78"), num("f84")
+            out[c] = {"main": num("f62"), "net": num("f62") + r2 + r3,
+                      "r0": r0, "r1": r1, "r2": r2, "r3": r3,
+                      "r0_ratio": num("f69")}
+    return out
+
+
+def fetch_funds(codes):
+    """资金流：先东财批量（2–4 个请求），缺失/失败的代码再回退新浪逐只并发。"""
+    codes = list(dict.fromkeys(codes))
+    out = em_fund_batch(codes)
+    miss = [c for c in codes if c not in out]
+    if miss:
+        with ThreadPoolExecutor(6) as ex:
+            for code, v in ex.map(fetch_one_fund, miss):
+                if v:
+                    out[code] = v
     return out
 
 
@@ -1298,7 +1348,7 @@ def main(out_path="market_latest.json"):
     # 用途：卡片最下面「跟风观察」的涨幅/主力净入候选（不进入统计样本）
     top_groups = [(t["key"], [t["name"]] + [k for k in (kw_by_key.get(t["key"]) or []) if k != t["name"]])
                   for t in themes]
-    em_members_by_key, em_boards_by_key = em_group_members(top_groups, max_boards=30)
+    em_members_by_key, em_boards_by_key = em_group_members(top_groups, max_boards=18)
     print("em concept members: %d groups, %d stocks %s" % (
         len(em_members_by_key), sum(len(v) for v in em_members_by_key.values()),
         {k: (len(v), em_boards_by_key.get(k)) for k, v in em_members_by_key.items()}), flush=True)
@@ -1311,12 +1361,14 @@ def main(out_path="market_latest.json"):
     if _miss:
         _codes = list(dict.fromkeys(r['code'] for k in _miss for r in _cc[k]))
         _cmap = tx_quotes(_codes)
-        _need = [c for c in _codes if (_cmap.get(c) is not None and _cmap.get(c) > 0)]
-        _fmap = fetch_funds(_need)
+        # 主资金样本已抓过的直接复用，只对缺失代码补抓（避免概念兜底重复请求新浪）
+        _need = [c for c in _codes if (_cmap.get(c) is not None and _cmap.get(c) > 0)
+                 and c not in funds_raw]
+        _fmap = fetch_funds(_need) if _need else {}
         for k in _miss:
             for r in _cc[k]:
                 r['chg'] = _cmap.get(r['code'])
-                fr = _fmap.get(r['code'])
+                fr = _fmap.get(r['code']) or funds_raw.get(r['code'])
                 r['main'] = fr['main'] if fr else None
             em_members_by_key[k] = _cc[k]
         print("concept cache fallback: %d groups %s, %d stocks, chg %d, fund %d" % (
@@ -1327,11 +1379,11 @@ def main(out_path="market_latest.json"):
         _sm = sina_group_members(_miss2)
         if _sm:
             _sc = [r['code'] for rows in _sm.values() for r in rows
-                   if (r['chg'] is not None and 0 < r['chg'] < 9.9)]
-            _sf = fetch_funds(_sc)
+                   if (r['chg'] is not None and 0 < r['chg'] < 9.9) and r['code'] not in funds_raw]
+            _sf = fetch_funds(_sc) if _sc else {}
             for rows in _sm.values():
                 for r in rows:
-                    fr = _sf.get(r['code'])
+                    fr = _sf.get(r['code']) or funds_raw.get(r['code'])
                     r['main'] = fr['main'] if fr else None
             em_members_by_key.update(_sm)
             print("sina concept fallback: %d groups %s, %d stocks, fund %d" % (
@@ -2211,10 +2263,10 @@ def em_clist(fs, fields='f12,f14,f3,f62', pn=1, pz=100, fid='f3'):
 
 def em_concept_boards():
     """东财概念板块列表 [{name, bk, chg, main}]；f3 涨幅、f62 主力净额。分页拉全（单页上限100），
-    push2 时通时断，失败重试 3 轮，仍失败返回 [] 触发静默降级。"""
-    for attempt in range(3):
+    push2 时通时断，失败重试 2 轮（最多 5 页 ≈ 500 个板块），仍失败返回 [] 触发静默降级。"""
+    for attempt in range(2):
         out, bad = [], False
-        for pn in range(1, 8):
+        for pn in range(1, 6):
             diff = em_clist('m:90+t:3', pz=100, pn=pn)
             if diff is None:
                 bad = True
@@ -2236,12 +2288,12 @@ def em_concept_boards():
                 break
         if not bad and out:
             return out
-        time.sleep(0.7)
+        time.sleep(0.5)
     return []
 
 
-def em_concept_members(bk, max_pages=5):
-    """东财概念全成分股 [{code, name, chg, main}]；f3 涨幅、f62 主力净额。
+def em_concept_members(bk, max_pages=3):
+    """东财概念成分股（按涨幅降序最多 3 页 ≈ 300 只，够「跟风观察」取涨幅/主力 top6）；f3 涨幅、f62 主力净额。
     单板块失败重试 1 轮，仍失败返回 []。"""
     for attempt in range(2):
         out, bad = [], False
@@ -2272,7 +2324,7 @@ def em_concept_members(bk, max_pages=5):
     return []
 
 
-def em_group_members(group_defs, max_boards=30):
+def em_group_members(group_defs, max_boards=18):
     """按主线组关键词匹配东财概念板块并拉取全成分股，返回 ({group_key: [members]}, {group_key: [板块名]})。
     group_defs 支持 (key, kws) 或 (key, kws, tags)；板块列表或成分股不可用即静默降级为空。"""
     boards = em_concept_boards()
@@ -2287,7 +2339,7 @@ def em_group_members(group_defs, max_boards=30):
                                 -max((len(k) for k in kws if k in b['name']), default=0),
                                 -(b['chg'] if b['chg'] is not None else -99),
                                 -(b['main'] if b['main'] is not None else -1e18)))
-        for b in hit[:3]:
+        for b in hit[:2]:
             if b['bk'] not in seen:
                 seen.add(b['bk'])
                 tasks.append((key, b))
