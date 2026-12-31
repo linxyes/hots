@@ -104,7 +104,7 @@ def round100(n):
     return int(n // 100 * 100)
 
 
-TRADE_OPEN, TRADE_CLOSE = 925, 1535  # 开仓/交易窗口：09:25–15:35（含集合竞价与盘后定价时段）
+TRADE_OPEN, TRADE_CLOSE = 925, 1530  # 开仓/交易窗口：09:25–15:30（含集合竞价与盘后定价时段），不再另设 09:35–14:20 子窗口
 
 
 def is_trading_session(hm=None):
@@ -687,13 +687,13 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
     elif not trade_now:
         st["note"] = "非交易时段：仅更新盘面研判与持仓状态，不产生交易"
     elif not entry_window:
-        st["note"] = "非开仓窗口（09:25–15:35）：仅跟踪持仓"
+        st["note"] = "非开仓窗口（09:25–15:30）：仅跟踪持仓"
     elif reg["max_new"] == 0:
         st["note"] = "情绪%s，严格执行空仓纪律，不开新仓" % reg["name"]
     elif not snap_fresh:
         st["note"] = "当日主线快照尚未更新，等待下一轮再评估开仓"
 
-    # 满仓/额度不足时仍有达标好机会：按 TOP3 逐只提示，不开仓（09:25–15:35 开仓窗口内均适用，每只30分钟内最多一条）
+    # 满仓/额度不足时仍有达标好机会：按 TOP3 逐只提示，不开仓（09:25–15:30 开仓窗口内均适用，每只30分钟内最多一条）
     if trade_now and snap_fresh and ranked and reg["max_new"] > 0 and reg["dt"] < 42 and reg["zbl"] < 35:
         held_v = sum((quotes.get(p["code"], {}).get("price") or p["open_price"]) * p["shares"]
                      for p in st["positions"])
