@@ -1326,24 +1326,17 @@ def main(out_path="market_latest.json"):
     if _miss2:
         _sm = sina_group_members(_miss2)
         if _sm:
-            # 新浪资金流接口在 runner 上很慢：兜底阶段按概念组抽样（每组最多 18 只），
-            # 避免 600-900 只概念股逐只请求把单轮拖过 300s 硬超时
-            _sc, _seen = [], set()
-            for rows in _sm.values():
-                cnt = 0
-                for r in rows:
-                    if r['chg'] is not None and 0 < r['chg'] < 9.9 and r['code'] not in _seen:
-                        _sc.append(r['code']); _seen.add(r['code']); cnt += 1
-                        if cnt >= 18:
-                            break
-            _sf = fetch_funds(_sc)
+            # 概念板块资金只对「当日 em 缓存成分」全量抓（见上方 concept cache fallback）。
+            # 新浪兜底只补成分与涨幅，不再逐只请求资金流，避免几百只请求拖垮单轮；
+            # 本轮主资金流样本里已有的个股直接复用
             for rows in _sm.values():
                 for r in rows:
-                    fr = _sf.get(r['code'])
+                    fr = funds.get(r['code'])
                     r['main'] = fr['main'] if fr else None
             em_members_by_key.update(_sm)
-            print("sina concept fallback: %d groups %s, %d stocks, fund %d" % (
-                len(_sm), list(_sm.keys()), sum(len(v) for v in _sm.values()), len(_sf)), flush=True)
+            _sf_n = sum(1 for rows in _sm.values() for r in rows if r['main'] is not None)
+            print("sina concept fallback: %d groups %s, %d stocks, fund reused %d" % (
+                len(_sm), list(_sm.keys()), sum(len(v) for v in _sm.values()), _sf_n), flush=True)
     print("themes all:", [(t["key"], t["name"], t["rating"], t["seats"], t["limits"], t["max_board"]) for t in themes_all[:9]])
 
     # ---------- 个股概念标签（双榜整合 / 主力资金透视 概念列） ----------
