@@ -137,13 +137,18 @@ def save_json(path, obj):
     os.replace(tmp, path)
 
 
-def push_alert(st, dt, kind, text, key):
-    """盘中研判/机会提示留痕：同日同 key 同内容不重复写入，标注具体时间。"""
+def push_alert(st, dt, kind, text, key, gap=0):
+    """盘中研判/机会提示留痕：同日同 key 同内容不重复写入；gap 为同 key 最短推送间隔（秒）。"""
     key = day_key(dt) + ":" + key
     sigs = st.setdefault("alert_sig", {})
+    tsv = st.setdefault("alert_ts", {})
+    if gap and dt.timestamp() - tsv.get(key, 0) < gap:
+        return
     if sigs.get(key) == text:
         return
     sigs[key] = text
+    if gap:
+        tsv[key] = dt.timestamp()
     al = st.setdefault("alerts", [])
     al.append({"t": dt.strftime("%m-%d %H:%M:%S"), "k": kind, "s": text})
     st["alerts"] = al[-80:]
@@ -420,11 +425,143 @@ def _sym(code):
     return ("sh" if str(code)[0] == "6" else "sz") + str(code)
 
 
+def migrate_alerts(st, quotes=None):
+    """给旧版机会提示补上开仓价（按提示当时涨幅与昨收反推参考开仓价），幂等。"""
+    by_name = {q.get("name"): q.get("prev") for q in (quotes or {}).values()
+               if q.get("name") and q.get("prev")}
+    changed = {}
+    for a in st.get("alerts", []):
+        if a.get("k") != "机会" or "开仓价" in (a.get("s") or ""):
+            continue
+        m = re.search(r"仍有好机会：([^（]+)（[^）]*现价([+-]\d+\.\d+)%", a.get("s") or "")
+        if not m:
+            continue
+        prev = by_name.get(m.group(1))
+        if not prev:
+            continue
+        px = round(prev * (1 + float(m.group(2)) / 100), 2)
+        old = a["s"]
+        a["s"] = old.replace("现价", "开仓价%.2f，现价" % px, 1)
+        changed[old] = a["s"]
+    if changed:
+        sigs = st.setdefault("alert_sig", {})
+        for k, v in list(sigs.items()):
+            if v in changed:
+                sigs[k] = changed[v]
+    return st
+
+
+def parse_pick_alert(text):
+    """解析机会提示文案，返回 名称/主题/开仓价/现价涨幅/主力净入/评分。"""
+    m = re.search(r"仍有好机会：([^（]+)（([^）]*)）", text or "")
+    if not m:
+        return None
+    nm, tail = m.group(1).strip(), m.group(2)
+    out = {"name": nm, "theme": "", "price": None, "chg": None, "main": None, "score": None}
+    seg = tail.split("，")
+    if seg:
+        out["theme"] = seg[0].strip()
+    mm = re.search(r"开仓价([\d.]+)", tail)
+    if mm:
+        out["price"] = float(mm.group(1))
+    mm = re.search(r"现价([+-][\d.]+)%", tail)
+    if mm:
+        out["chg"] = float(mm.group(1))
+    mm = re.search(r"主力净入([+-][\d.]+)亿", tail)
+    if mm:
+        out["main"] = float(mm.group(1))
+    mm = re.search(r"评分([\d.]+)", tail)
+    if mm:
+        out["score"] = float(mm.group(1))
+    return out
+
+
+def migrate_recs(st, snap=None, quotes=None):
+    """从历史机会提示/TOP3 回填推荐标的（代码/主题/参考价，供热点方向星标与机会推荐行展示），幂等。"""
+    name_code, code_theme = {}, {}
+    for t in ((snap or {}).get("th") or []):
+        for arr in (t[8] if len(t) > 8 else [], t[10] if len(t) > 10 else [],
+                    t[14] if len(t) > 14 else [], t[15] if len(t) > 15 else []):
+            for r in arr:
+                if len(r) > 6 and r[0] and r[6]:
+                    name_code[str(r[0])] = str(r[6])
+                    code_theme.setdefault(str(r[6]), str(t[0]))
+    for it in ((st.get("top3") or {}).get("items") or []):
+        if it.get("name") and it.get("code"):
+            name_code.setdefault(str(it["name"]), str(it["code"]))
+    qmap = {str(k): v for k, v in (quotes or {}).items() if isinstance(v, dict)}
+    for c, q in qmap.items():
+        if q.get("name"):
+            name_code.setdefault(str(q["name"]), c)
+    for nm, c in list((st.get("rec_codebook") or {}).items()):
+        if c:
+            name_code.setdefault(str(nm), str(c))
+    year = now_bj().year
+    book = st.setdefault("rec_codebook", {})
+    recs = st.setdefault("rec_picks", {})
+    for a in st.get("alerts", []):
+        if a.get("k") != "机会":
+            continue
+        info = parse_pick_alert(a.get("s"))
+        if not info:
+            continue
+        nm = info["name"]
+        tm = re.match(r"(\d\d)-(\d\d) ", a.get("t") or "")
+        day = "%04d%s%s" % (year, tm.group(1), tm.group(2)) if tm else day_key(now_bj())
+        arr = recs.setdefault(day, [])
+        code = name_code.get(nm) or book.get(nm) or ""
+        if code:
+            book[nm] = code
+        keys = {code, nm} if code else {nm}
+        rec = next((x for x in arr if x.get("code") in keys or x.get("name") == nm), None)
+        if rec is None:
+            rec = {"code": code, "name": nm, "t": a.get("t", "")}
+            arr.append(rec)
+        elif code and not rec.get("code"):
+            rec["code"] = code
+        if not rec.get("t"):
+            rec["t"] = a.get("t", "")
+        if info["theme"]:
+            rec["theme"] = info["theme"]
+        elif not rec.get("theme"):
+            rec["theme"] = code_theme.get(code, "")
+        for kf in ("price", "chg", "main", "score"):
+            if info[kf] is not None:
+                rec[kf] = info[kf]
+        if not rec.get("theme"):
+            rec["theme"] = code_theme.get(code, "")
+        if rec.get("price") is None and code in qmap:
+            rec["price"] = round(qmap[code].get("price") or 0, 2) or None
+    # TOP3 为当轮最新机会候选，同步进推荐池（避免提示被后续研判挤出后丢失）
+    t3 = st.get("top3") or {}
+    if t3.get("items"):
+        tm3 = re.match(r"(\d\d)-(\d\d) (\d\d):(\d\d)", t3.get("t") or "")
+        day3 = "%04d%s%s" % (year, tm3.group(1), tm3.group(2)) if tm3 else day_key(now_bj())
+        arr3 = recs.setdefault(day3, [])
+        for it in t3["items"]:
+            code, nm = str(it.get("code") or ""), str(it.get("name") or "")
+            if not code or not nm:
+                continue
+            book.setdefault(nm, code)
+            rec = next((x for x in arr3 if x.get("code") == code or x.get("name") == nm), None)
+            if rec is None:
+                rec = {"code": code, "name": nm, "t": ""}
+                if tm3:
+                    rec["t"] = "%s-%s %s:%s" % (tm3.group(1), tm3.group(2), tm3.group(3), tm3.group(4))
+                arr3.append(rec)
+            rec["code"], rec["name"] = code, nm
+            for kf in ("theme", "price", "chg", "main", "score"):
+                if it.get(kf) is not None:
+                    rec[kf] = it[kf]
+    return st
+
+
 def fresh_state():
     return {
         "init": INIT_CAPITAL, "cash": INIT_CAPITAL, "positions": [], "closed": [],
         "marks": {}, "daily": [], "news_brief": [], "global_brief": [],
-        "alerts": [], "alert_sig": {}, "cool": {}, "peak": INIT_CAPITAL,
+        "alerts": [], "alert_sig": {}, "alert_ts": {}, "rec_picks": {}, "rec_codebook": {},
+        "cool": {}, "peak": INIT_CAPITAL,
         "auction": [], "close_orders": [],
         "top3": {"t": "", "items": []}, "theme_top3": {"t": "", "items": []},
         "intraday": {}, "hot_scan": {},
@@ -1335,6 +1472,16 @@ def scan_hot_setups(st, snap, dt, today, hm, theme_chg, skip_codes=()):
                        h["name"], h["code"], h["theme"] or "--", h["list"], h["rank"],
                        h["price"], h["chg"], h["setup"]),
                    "hot_setup_" + h["code"])
+        recs = st.setdefault("rec_picks", {}).setdefault(today, [])
+        old = next((x for x in recs if x.get("code") == h["code"]), None)
+        pick = {"code": h["code"], "name": h["name"], "theme": h["theme"] or "",
+                "price": h["price"], "chg": h["chg"], "score": 0.0}
+        if old is None:
+            old = {"t": dt.strftime("%m-%d %H:%M:%S")}
+            recs.append(old)
+        old.update(pick)
+        if not old.get("t"):
+            old["t"] = dt.strftime("%m-%d %H:%M:%S")
     return hits
 
 
@@ -2191,13 +2338,6 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
         st.setdefault(k, v)
     st["ver"] = STATE_VER
     migrate_fees(st)
-    # 清理旧版「午后研判」复读与「满仓仍有好机会」重复提示（已由状态行+TOP3+变动提示替代；幂等）
-    if st.get("alerts"):
-        st["alerts"] = [a for a in st["alerts"]
-                        if a.get("k") != "研判" and "仍有好机会" not in (a.get("s") or "")]
-    if st.get("alert_sig"):
-        st["alert_sig"] = {k: v for k, v in st["alert_sig"].items()
-                           if not k.split(":", 1)[-1].startswith(("pm:", "pick:"))}
 
     dt = now_bj()
     today = day_key(dt)
@@ -2513,6 +2653,7 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
         st["top3"] = {"t": dt.strftime("%m-%d %H:%M"), "items": [
             {"code": c["code"], "name": c["name"], "theme": th,
              "price": round(c["q"]["price"], 2), "chg": round(c["q"]["chg"], 2),
+             "main": round((c.get("main") or 0) / 1e8, 2),
              "score": round(sc, 1), "setup": "/".join(c.get("setups") or []),
              "hot": int(c.get("hot") or 0)} for sc, c, th in rec[:3]]}
         # 主线板块方向 TOP3：今日热点方向前 3 各自选板块内评分前 3（同一纯市场可买标准，不因持仓/已买排除）
@@ -2701,6 +2842,49 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
         else:
             st["note"] = "未找到同时满足主线/资金/均价/回撤/板块前排的标的，%s%s" % (
                 "空仓等待" if not st["positions"] else "暂不加仓", sc_txt)
+        # 满仓/额度不足时仍有达标好机会：按 TOP3 逐只提示，不开仓（每只 30 分钟限流），并记入推荐池供热点方向★/机会推荐行
+        if (trade_now and snap.get("td") == dt.strftime("%m-%d") and ranked
+                and reg.get("max_new", 0) > 0 and reg["dt"] < 42 and reg["zbl"] < 35
+                and not hint_mode and not post_close and not close_auc):
+            slot_rem = MAX_POSITIONS + HOT_SLOT_EXTRA - len(st["positions"])
+            main_full = n_main_held + main_open >= MAX_POSITIONS
+            if slot_rem <= 0 or room < 10000 or main_full:
+                held_now = set(hold_codes) | set(today_picks) | {r["code"] for r in taken}
+                for sc, c, th in [x for x in ranked if x[0] >= 36 and x[1]["code"] not in held_now][:3]:
+                    q = c["q"]
+                    recs = st.setdefault("rec_picks", {}).setdefault(today, [])
+                    pick = {"code": c["code"], "name": c["name"], "theme": th,
+                            "price": q["price"], "chg": round(q["chg"], 2),
+                            "main": round(c["main"] / 1e8, 2), "score": round(sc, 1)}
+                    old = next((x for x in recs if x.get("code") == c["code"]), None)
+                    if old is None:
+                        old = {"t": dt.strftime("%m-%d %H:%M:%S")}
+                        recs.append(old)
+                    old.update(pick)
+                    if not old.get("t"):
+                        old["t"] = dt.strftime("%m-%d %H:%M:%S")
+                    push_alert(st, dt, "机会",
+                               "仓位/额度已满（持仓%d只）仍有好机会：%s（%s，开仓价%.2f，现价%+.2f%%，主力净入%+.2f亿，评分%.1f），仅提示不追仓" % (
+                                   len(st["positions"]), c["name"], th, q["price"], q["chg"],
+                                   c["main"] / 1e8, sc),
+                               "pick:" + c["code"], gap=1800)
+        # 盘中研判留痕：情绪转弱 / 午后无新增开仓的一句话分析（标注具体时间）
+        if trade_now and not hint_mode and not post_close and not close_auc:
+            weak_now = reg["name"] == "弱" or reg["dt"] >= 42 or reg["zbl"] >= 35
+            if weak_now:
+                push_alert(st, dt, "情绪",
+                           "情绪转弱：涨停%d/跌停%d/炸板率%.0f%%，%s" % (
+                               reg["zt"], reg["dt"], reg["zbl"],
+                               "持仓按止损纪律防守，不开新仓" if st["positions"] else "严格执行空仓，不逆势接力"),
+                           "weak:%d:%d" % (hm // 30, reg["score"]))
+            elif hm >= 1300 and not taken:
+                th0 = (snap.get("th") or [None])[0]
+                top_name = th0[0] if th0 else "--"
+                top_str = th0[1] if th0 else "--"
+                push_alert(st, dt, "研判",
+                           "午后%s情绪（涨停%d/跌停%d/炸板率%.0f%%，主线%s强度%s），持仓%d只按纪律跟踪，无新增开仓" % (
+                               reg["name"], reg["zt"], reg["dt"], reg["zbl"], top_name, top_str,
+                               len(st["positions"])), "pm:%d" % (hm // 30))
     elif trade_now and hard:
         st["note"] = "；".join(hard) + "，不开新仓"
     elif trade_now and not entry_window:
@@ -2741,6 +2925,12 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
     else:
         st["daily"].append(daily)
     st["daily"] = st["daily"][-120:]
+    # 4.4) 推荐池回填：旧版机会提示补开仓价、机会提示/TOP3 同步进 rec_picks（热点方向★与机会推荐行数据源）
+    try:
+        migrate_alerts(st, quotes)
+        migrate_recs(st, snap, quotes)
+    except Exception:
+        pass
     # 4.5) 复盘闭环统计（按买点/来源/情绪档位：胜率、盈亏比、最大回撤），写入 state 供前端展示与参数校准
     st["review_stats"] = build_review_stats(st, dt)
     st["closed"] = st["closed"][-200:]
@@ -2751,6 +2941,9 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
     st["auc_hot"] = dict(sorted((st.get("auc_hot") or {}).items())[-5:])
     st["marks"] = dict(list(st["marks"].items())[-30:])
     st["alert_sig"] = {k: v for k, v in (st.get("alert_sig") or {}).items() if k[:8] == today}
+    st["alert_ts"] = {k: v for k, v in (st.get("alert_ts") or {}).items() if k[:8] == today}
+    _rp = st.get("rec_picks")
+    st["rec_picks"] = dict(list((_rp or {}).items())[-30:]) if isinstance(_rp, dict) else {}
     st["cool"] = {k: v for k, v in (st.get("cool") or {}).items()
                   if tdays_between(v, today, archive) <= 10}
     st["intraday"] = {k: v for k, v in (st.get("intraday") or {}).items() if v.get("d") == today}
