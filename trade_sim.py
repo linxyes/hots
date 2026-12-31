@@ -436,6 +436,40 @@ def fetch_ths_plates(timeout=6):
     return out
 
 
+def fetch_ths_hot(timeout=6):
+    """同花顺人气热榜（1h 榜 / 日榜，各前 100）：排名按用户行为实时计算，盘前/隔夜也会变（不是昨日收盘排名）；
+    个股涨跌幅为行情派生字段（9:25 前=昨收）。返回压缩结构：h1/d1 各前 10（名次/代码/名称/涨幅/概念前3）、
+    1h 榜 100 只的概念标签计数前 6（cx）。两个请求，失败返回 None。"""
+    base = "https://dq.10jqka.com.cn/fuyao/hot_list_data/out/hot_list/v1/stock?stock_type=a&list_type=normal&type="
+    out = {}
+    for key, typ in (("h1", "hour"), ("d1", "day")):
+        try:
+            r = requests.get(base + typ, headers=fm.THS_HEAD, timeout=timeout)
+            rows = ((r.json().get("data") or {}).get("stock_list") or [])
+        except Exception:
+            return None
+        arr = []
+        for x in rows[:100]:
+            try:
+                arr.append({"r": int(x.get("order") or 0), "c": x.get("code") or "",
+                            "n": x.get("name") or "",
+                            "chg": round(float(x.get("rise_and_fall") or 0), 2),
+                            "cs": ((x.get("tag") or {}).get("concept_tag") or [])[:3]})
+            except Exception:
+                continue
+        out[key] = arr
+    if not out.get("h1") and not out.get("d1"):
+        return None
+    cnt = {}
+    for x in out.get("h1") or []:
+        for c in x["cs"]:
+            cnt[c] = cnt.get(c, 0) + 1
+    out["cx"] = [[k, v] for k, v in sorted(cnt.items(), key=lambda kv: (-kv[1], kv[0]))[:6]]
+    out["h1"] = out["h1"][:10]
+    out["d1"] = out["d1"][:10]
+    return out
+
+
 def live_emotion(snap):
     """开盘啦实时情绪（涨停/跌停/炸板/封板率/预测量能），失败则回退快照。"""
     mood = fm.kpl_mood() or {}
@@ -1080,7 +1114,7 @@ def auction_step(st, snap, archive, quotes, dt, today, hm, equity, held_value, s
                     orders.append(o)
                     push_alert(st, dt, "竞价机会",
                                "%s 竞价机会：%s（%s）竞价%+.2f%% 板块最强，涨停价 %.2f，竞价额%.0f万；"
-                               "9:25 开盘价确认后可作 9:30 后重点观察（仅提示，不自动下单）" % (
+                               "9:25 开盘价确认后可作 9:36 后重点观察（仅提示，不自动下单）" % (
                                    o["at"], c["name"], g["name"], q["chg"], lu, q.get("amount") or 0),
                                "auction_hint_" + c["code"])
                     changed = True
@@ -1162,6 +1196,11 @@ def auction_step(st, snap, archive, quotes, dt, today, hm, equity, held_value, s
         if hh.get("concept"):
             st["note"] += "；领涨概念：" + "、".join(
                 "%s%+.1f%%(%d涨停)" % (x["name"], x["chg"], x["zt"]) for x in hh["concept"][:3])
+        hot = hh.get("hot") or {}
+        if hot.get("h1"):
+            st["note"] += "；热榜：" + "、".join(x["n"] for x in hot["h1"][:3])
+            if hot.get("cx"):
+                st["note"] += "（概念集中：" + "、".join("%s×%d" % (k, v) for k, v in hot["cx"][:2]) + "）"
     elif 930 <= hm < 936:
         # 9:25–9:30 漏轮时的兜底：9:30–9:36 用开盘价补一条快照（此时量已混入连续竞价，竞价额记 null）
         changed = _freeze_open_snap(st, snap, archive, quotes, dt, today, orders, hm) or changed
@@ -1288,11 +1327,18 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
             b = market_breadth(full)
             if b:
                 b["t"] = dt.strftime("%H:%M:%S")
+                entry = st.setdefault("auc_hot", {}).setdefault(today, {})
+                cur = dict(entry.get(mk_phase) or {})
                 if mk_phase in ("open", "m1"):
                     hp = fetch_ths_plates()
                     if hp:
-                        hp["t"] = b["t"]
-                        st.setdefault("auc_hot", {}).setdefault(today, {})[mk_phase] = hp
+                        cur.update(hp)
+                hh = fetch_ths_hot()
+                if hh:
+                    cur["hot"] = hh
+                if cur:
+                    cur["t"] = b["t"]
+                    entry[mk_phase] = cur
                 st.setdefault("mkt_auc", {}).setdefault(today, {})[mk_phase] = b
                 quotes = dict(full)
                 miss = [c for c in codes if c not in full]
@@ -1453,6 +1499,11 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
                 if h1.get("concept"):
                     st["note"] += "；领涨概念：" + "、".join(
                         "%s%+.1f%%(%d涨停)" % (x["name"], x["chg"], x["zt"]) for x in h1["concept"][:3])
+                hot1 = h1.get("hot") or {}
+                if hot1.get("h1"):
+                    st["note"] += "；热榜：" + "、".join(x["n"] for x in hot1["h1"][:3])
+                    if hot1.get("cx"):
+                        st["note"] += "（概念集中：" + "、".join("%s×%d" % (k, v) for k, v in hot1["cx"][:2]) + "）"
             ranked = []
         if after_hours:
             # 盘后固定价格时段只做「开仓机会提示」，不自动下单：避免按收盘价 100% 成交的乐观偏差

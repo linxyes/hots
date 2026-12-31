@@ -216,6 +216,18 @@ var total=(st.cash||0)+mv,pnl=total-(st.init||100000),pct=pnl/(st.init||100000)*
 var win=closed.filter(function(c){return c.pnl>0}).length;
 $('tsum').textContent='总资产 '+fmtMoney(total)+' · '+(pnl>=0?'+':'')+fmtMoney(pnl)+'（'+(pnl>=0?'+':'')+pct.toFixed(2)+'%） · 持仓'+pos.length+' · 闭环'+closed.length+'（胜率'+(closed.length?Math.round(win/closed.length*100):0)+'%）';
 var h='<div class="treg"><b>'+esc(st.regime||'--')+'</b>'+(st.note?' · '+esc(st.note):'')+'</div>';
+// 竞价/开盘轻量轮实时方向（auc_hot/mkt_auc）：9:21-23 竞价中段、9:25-30 开盘定格、9:32-34 开盘2分
+var ah=(st.auc_hot||{})[todayKey()]||{}, ma=(st.mkt_auc||{})[todayKey()]||{};
+var PH=[['auc','9:21-23 竞价中段'],['open','9:25-30 开盘定格'],['m1','9:32-34 开盘2分']];
+var ahr=PH.filter(function(x){return ah[x[0]]||ma[x[0]]}).map(function(x){
+var a=ah[x[0]]||{}, b=ma[x[0]]||{}, p=[];
+if(b.n)p.push('全市场 高开'+b.up+'/低开'+b.down+' 涨停'+b.zt+'/跌停'+b.dt+' 中位'+(b.med>=0?'+':'')+Number(b.med).toFixed(2)+'%');
+if(a.concept&&a.concept.length)p.push('领涨概念 '+a.concept.slice(0,3).map(function(c){return esc(c.name)+' '+(c.chg>=0?'+':'')+Number(c.chg).toFixed(1)+'%('+c.zt+'涨停)'}).join('、'));
+var hot=a.hot||{};
+if(hot.h1&&hot.h1.length)p.push('热榜 '+hot.h1.slice(0,3).map(function(s){return esc(s.n)}).join('、')+((hot.cx&&hot.cx.length)?('（概念集中 '+hot.cx.slice(0,2).map(function(c){return esc(c[0])+'×'+c[1]}).join('、')+'）'):''));
+return p.length?'<div class="tlogic"><b>'+x[1]+(a.t||b.t?' '+esc(a.t||b.t):'')+'</b> '+p.join('；')+'</div>':'';
+}).join('');
+if(ahr)h+='<div class="ttab"><b>竞价/开盘实时方向</b>（轻量轮快照；上方「今日热点方向」主线卡仍是上一份全量快照）</div>'+ahr;
 h+='<div class="tstat"><div><span>总资产</span><b>'+fmtMoney(total)+'</b></div><div><span>可用资金</span><b>'+fmtMoney(st.cash)+'</b></div><div><span>持仓市值</span><b>'+fmtMoney(mv)+'</b></div><div><span>累计盈亏</span><b class="'+(pnl>=0?'up':'dn')+'">'+(pnl>=0?'+':'')+fmtMoney(pnl)+'</b></div><div><span>胜率</span><b>'+(closed.length?Math.round(win/closed.length*100)+'%':'--')+'</b></div></div>';
 if(pos.length){
 h+='<div class="ttab"><b>当前持仓</b>（T+1，跟踪至卖出）<span class="tsnap">快照 '+esc((LIVE&&LIVE.u)||'--')+'</span></div>';
