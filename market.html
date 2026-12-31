@@ -301,7 +301,7 @@ function refreshMs(){
 var t=new Date(),p=function(n){return ('0'+n).slice(-2)};
 var hm=t.getHours()*60+t.getMinutes();
 var trade=!!(curD&&curD.td===p(t.getMonth()+1)+'-'+p(t.getDate())&&hm>=480&&hm<=955);
-return trade?330000:900000;
+return trade?180000:900000;
 }
 function renderAll(d){
 curU=d.u;

@@ -39,13 +39,15 @@ jobs:
         run: pip install requests
       - name: 抓取并推送快照
         run: |
+          ts() { TZ=Asia/Shanghai date '+%F %T'; }
+
           # 外部巡检 mode=schedule_check：按档位间隔门槛判断，避免 2 分钟巡检过密
           if [ "${{ github.event.inputs.mode }}" = "schedule_check" ]; then
               AGE=$(python3 -c "import datetime,json,time;u=json.load(open('market_latest.json')).get('u','');bj=datetime.timezone(datetime.timedelta(hours=8));now=datetime.datetime.now(bj);t=datetime.datetime(now.year,int(u[0:2]),int(u[3:5]),int(u[6:8]),int(u[9:11]),tzinfo=bj);t=t.replace(year=now.year-1) if (now-t).total_seconds()>86400*180 else t;print(max(0,int(time.time()-t.timestamp())))" || echo 99999)
             HM=$(TZ=Asia/Shanghai date +%H%M)
             DOW=$(TZ=Asia/Shanghai date +%u)
             if [ "$DOW" -le 5 ] && [ "$HM" -ge 800 ] && [ "$HM" -le 1555 ]; then
-              GAP=300
+              GAP=180
             else
               GAP=900
             fi
@@ -59,7 +61,6 @@ jobs:
           set +e
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          ts() { TZ=Asia/Shanghai date '+%F %T'; }
 
           # 手动触发若距最近快照不足 1 分钟则直接跳过，防止连点
           if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
@@ -132,7 +133,7 @@ jobs:
             return 1
           }
 
-          # 交易日 08:00-15:55（北京）自持循环，约每 5.5 分钟一轮，最长 5 小时（防止撞 6 小时作业上限）
+          # 交易日 08:00-15:55（北京）自持循环，约每 3 分钟一轮，最长 5 小时（防止撞 6 小时作业上限）
           HM0=$((10#$(TZ=Asia/Shanghai date +%H%M)))
           DOW0=$(TZ=Asia/Shanghai date +%u)
           if [ "$DOW0" -le 5 ] && [ "$HM0" -ge 800 ] && [ "$HM0" -le 1555 ]; then
@@ -145,7 +146,7 @@ jobs:
               NOW=$(date +%s)
               [ "$NOW" -ge "$END" ] && break
               if [ "$LAST_OK" = "1" ]; then
-                S=$(( 330 - ( $(date +%s) - T0 ) ))
+                S=$(( 180 - ( $(date +%s) - T0 ) ))
               else
                 S=60
               fi
