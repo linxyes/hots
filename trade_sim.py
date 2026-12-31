@@ -1017,6 +1017,18 @@ def auction_step(st, snap, archive, quotes, dt, today, hm, equity, held_value, s
                     st["note"] = "已以涨停价 %.2f 申报 %s（%s，竞价%+.2f%%），9:25 按开盘价确认" % (
                         lu, c["name"], g["name"], q["chg"])
                     changed = True
+            # 竞价过程快照：9:20–9:24:59 每轮（约 30 秒一个点）记录方向强度与龙头，最多 12 条
+            flow = st.setdefault("auc_flow", {}).setdefault(today, [])
+            if groups and len(flow) < 12:
+                g0 = groups[0]
+                tstr = dt.strftime("%H:%M:%S")
+                if not flow or flow[-1].get("t") != tstr:
+                    flow.append({"t": tstr, "theme": g0["name"], "med": g0["med"],
+                                 "high": g0["high"], "limit": g0["limit"],
+                                 "leader": pick["c"]["name"] if pick else "",
+                                 "chg": round(pick["q"]["chg"], 2) if pick else None,
+                                 "amt": round(pick["q"].get("amount") or 0, 1) if pick else None})
+                    changed = True
             # 持仓竞价止损预判：虚拟价跌破 -5% → 9:25 按跌停价挂卖（开盘价成交），与 9:30 低开止损同一路径
             for p in st["positions"]:
                 if p.get("open_date") == today or p.get("auction_sell_alert"):
@@ -1040,7 +1052,51 @@ def auction_step(st, snap, archive, quotes, dt, today, hm, equity, held_value, s
         elif not any(o.get("date") == today and o.get("status") in ("filled", "unfilled", "rejected")
                      for o in orders):
             st["note"] = "9:25–9:30 撮合等待：此时申报受 ±2% 价格笼子约束，涨停价报单无效，等 9:30 连续竞价"
+        changed = _freeze_open_snap(st, snap, archive, quotes, dt, today, orders, hm) or changed
+        sn = (st.get("open_snap") or {}).get(today)
+        if sn:
+            st["note"] += "；9:25 开盘快照：%s 开盘%+.2f%%%s" % (
+                sn["name"], sn["open_chg"],
+                ("，竞价额%.0f万" % sn["amt"]) if sn.get("amt") is not None else "")
+    elif 930 <= hm < 935:
+        # 9:25–9:30 漏轮时的兜底：9:30 后用开盘价补一条快照（此时量已混入连续竞价，竞价额记 null）
+        changed = _freeze_open_snap(st, snap, archive, quotes, dt, today, orders, hm) or changed
     return changed
+
+
+def _freeze_open_snap(st, snap, archive, quotes, dt, today, orders, hm):
+    """9:25 集合竞价撮合后冻结当日开盘快照：优先今日竞价提示/申报票，否则取竞价池最强票；
+    9:25–9:29:59 内 amount 即竞价额，9:30 后补记只留开盘价（amt=None，late=True）。"""
+    snaps = st.setdefault("open_snap", {})
+    if today in snaps:
+        return False
+    cand_codes = [o["code"] for o in orders
+                  if o.get("date") == today and o.get("status") in ("hint", "pending", "filled", "unfilled")]
+    try:
+        pool = sorted(auction_pool(snap, archive, prev_archive_day(archive, today), quotes),
+                      key=lambda x: -((x.get("q") or {}).get("chg") or 0))
+        for c in pool:
+            if c["code"] not in cand_codes:
+                cand_codes.append(c["code"])
+    except Exception:
+        pass
+    for code in cand_codes:
+        q = quotes.get(code)
+        if not q or (q.get("open") or 0) <= 0:
+            continue
+        ts = str(q.get("time") or "")
+        if len(ts) != 14 or int(ts[8:12]) < 925:
+            continue
+        snaps[today] = {
+            "t": dt.strftime("%H:%M:%S"), "code": code, "name": q.get("name") or "",
+            "open": q["open"],
+            "open_chg": round((q["open"] / q["prev"] - 1) * 100, 2) if q.get("prev") else 0,
+            "amt": round(q.get("amount") or 0, 1) if hm < 930 else None,
+            "vr": q.get("vol_ratio") or 0, "qtime": ts,
+            "late": hm >= 930,
+        }
+        return True
+    return False
 
 
 def run(snap_path="market_latest.json", archive_path="archive.json", state_path=STATE_PATH):
@@ -1335,6 +1391,8 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
     st["daily"] = st["daily"][-120:]
     st["closed"] = st["closed"][-200:]
     st["auction"] = (st.get("auction") or [])[-60:]
+    st["auc_flow"] = dict(sorted((st.get("auc_flow") or {}).items())[-5:])
+    st["open_snap"] = dict(sorted((st.get("open_snap") or {}).items())[-10:])
     st["marks"] = dict(list(st["marks"].items())[-30:])
     st["cool"] = {k: v for k, v in (st.get("cool") or {}).items()
                   if tdays_between(v, today, archive) <= 10}
