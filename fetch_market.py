@@ -2567,13 +2567,13 @@ def tx_quotes(codes):
 
 
 def _archive_key(u, td):
-    """由 u(MM-DD HH:MM) 与 td(MM-DD) 拼出 YYYYMMDD 归档键；仅收盘定稿(同日>=15:00)有效。"""
+    """由 u(MM-DD HH:MM) 与 td(MM-DD) 拼出 YYYYMMDD 归档键；仅收盘定稿(同日>=15:30)有效。"""
     m = re.match(r'^(\d\d)-(\d\d) (\d\d):(\d\d)$', u or '')
     if not m or not td or len(td) != 5:
         return None
     if u[:5] != td:
         return None
-    if int(m.group(3)) * 60 + int(m.group(4)) < 15 * 60:
+    if int(m.group(3)) * 60 + int(m.group(4)) < 15 * 60 + 30:
         return None
     year = datetime.now(timezone(timedelta(hours=8))).year
     # 跨年护栏：归档月日显著晚于当前月日说明属上一年度
@@ -2617,19 +2617,23 @@ def sync_archive(data, archive_path):
     except Exception:
         arc = {}
     old = arc.get(key)
-    # 同日已收盘定稿则不覆盖（hots 全天 15 分钟抓取，收盘定稿应定格）
-    if isinstance(old, dict):
+    # 同日已收盘定稿且数据完整则不覆盖；旧版 15:00 抢跑写入的空档（涨停 0/晋级 0）允许数据齐后覆盖修复
+    if isinstance(old, dict) and old.get('zt_codes') and old.get('dt_tc') is not None \
+            and old.get('zb_tc') is not None and old.get('kpl'):
         return False
 
     zt_tc, zt_codes, dt_tc, dt_codes, zb_tc, zb_codes = eod_pools(key)
     zt_codes = zt_codes or []
+    if (not zt_codes) or not zt_tc or dt_tc is None or zb_tc is None:
+        print("archive defer: %s 三池未出齐 zt=%s dt=%s zb=%s" % (key, zt_tc, dt_tc, zb_tc), flush=True)
+        return False
     # 按指定交易日取开盘啦历史复盘，避免 15:00 刚收盘时实时接口仍返回上一交易日导致主线错位一天
     kpl, rmap = kpl_plate_rmap(key)
     if not kpl:
         kpl, rmap = kpl_plate_rmap()
-        if kpl and zt_codes and len(set(rmap) & set(zt_codes)) / max(1, len(zt_codes)) < 0.3:
-            # 实时复盘仍属上一交易日，延后定稿等下一轮
-            return False
+    if not kpl or len(set(rmap) & set(zt_codes)) / max(1, len(zt_codes)) < 0.3:
+        print("archive defer: %s 开盘啦复盘未对齐 zt=%d kpl=%d" % (key, len(zt_codes), len(rmap)), flush=True)
+        return False
 
     entry = dict(data)
     entry['kpl'] = kpl
