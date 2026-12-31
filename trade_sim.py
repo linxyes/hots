@@ -2549,7 +2549,9 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
         scale *= 0.8
         scale_notes.append("指数多空各半×0.8")
     gap = auction_gap(snap, earning)
-    if trade_day and earning and earning.get("gap_rate") is not None:
+    # 只允许当日真实交易日快照回写（非交易日快照仍属上一交易日，避免用当日涨停池当「昨日涨停」覆盖卡片）
+    if trade_day and earning and earning.get("gap_rate") is not None \
+            and snap.get("td") == dt.strftime("%m-%d"):
         _sync_snap_gap(snap_path, gap)                   # 实时行情回写快照，卡片开盘即刷新
     if hm < AUCTION_GAP_FROM:
         # 早盘 9:45–10:00：昨日涨停尚未走出来（均涨/晋级率失真），改用「昨日涨停今日竞价高开率」判赚钱效应
