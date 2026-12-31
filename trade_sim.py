@@ -139,9 +139,18 @@ def _cross_level(a, b, levels):
 
 
 def _chg_push(st, dt, today, cool_key, cool_sec, kind, text):
-    """变动提示：同 key 冷却期内不重复；同文本不重复。"""
+    """变动提示：同 key 冷却期内不重复；同文本不重复。
+    9:20–9:40 竞价/开盘阶段冷却压到 90 秒，保证昨日→竞价→开盘三段变化都能记录；
+    并加【竞价】/【开盘】阶段标签，便于回看早盘演变。"""
     cool = st.setdefault("chg_cool", {})
     now = int(dt.timestamp())
+    hm = hhmm(dt)
+    if 920 <= hm < 940:
+        cool_sec = min(cool_sec, 90)
+    if 920 <= hm < 930:
+        text = "【竞价】" + text
+    elif 930 <= hm < 936:
+        text = "【开盘】" + text
     ck = today + ":" + cool_key
     if now - int(cool.get(ck) or 0) < cool_sec:
         return False
@@ -155,7 +164,9 @@ def _chg_push(st, dt, today, cool_key, cool_sec, kind, text):
 def update_watch(st, dt, snap, reg, trend, trend_desc, earning, quotes, today):
     """当前研判状态行（每轮覆盖）+ 多维度变动提示（只在变化时追加，不再每 30 分钟复读）。
     维度：情绪 / 主线 / 指数（含赚钱效应）/ 候选 TOP3 / 持仓 / 板块（领涨概念）。
-    开盘 9:35 前与跨日首轮只建基线不推事件，避开昨日收盘→今日开盘的数据切换噪音。"""
+    9:20 前只建基线不推事件；9:20 起开始推送：9:20 的基线代表昨日/盘前热点方向，
+    9:25 前后代表竞价方向，9:32 后代表开盘方向，按真实变化逐条记录昨日→竞价→开盘的演变。
+    跨日首轮若落在 9:20 后，则直接用昨日收盘状态作为对比基准。"""
     hm = hhmm(dt)
     ths = (snap.get("th") or [])[:3]
     themes = [str(t[0] or "") for t in ths if t]
@@ -203,7 +214,15 @@ def update_watch(st, dt, snap, reg, trend, trend_desc, earning, quotes, today):
         "pos": pstate,
     }
     old = st.get("chg_state") or {}
-    if not old or old.get("day") != today or hm < 935:
+    gap = 999
+    if old.get("day"):
+        try:
+            gap = (datetime.strptime(today, "%Y%m%d")
+                   - datetime.strptime(str(old.get("day")), "%Y%m%d")).days
+        except Exception:
+            gap = 999
+    # 9:20 前只建基线；跨日首轮若已在 9:20 后，则用昨日状态作「昨日→竞价」的对比基准（超过 10 天视为过期只建基线）
+    if not old or hm < 920 or gap < 0 or gap > 10:
         st["chg_state"] = cur
         st["chg_cool"] = st.get("chg_cool") or {}
         return
@@ -1812,8 +1831,8 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
             p["mark_pnl"] = round((q["price"] - p["open_price"]) * p["shares"], 2)
             p["mark_pct"] = round((q["price"] / p["open_price"] - 1) * 100, 2)
 
-    # 3.5) 当前研判状态行 + 多维度变动提示（只在变化时追加，9:35 前只建基线）
-    if trade_now and hm >= 930:
+    # 3.5) 当前研判状态行 + 多维度变动提示（只在变化时追加；9:20 前只建基线，9:20 起开始记录）
+    if dt.weekday() < 5 and (915 <= hm < 930 or trade_now):
         update_watch(st, dt, snap, reg, trend, trend_desc, earning, quotes, today)
 
     # 4) 每日情绪与决策留痕
