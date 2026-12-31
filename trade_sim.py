@@ -383,7 +383,8 @@ def fresh_state():
         "marks": {}, "daily": [], "news_brief": [], "global_brief": [],
         "alerts": [], "alert_sig": {}, "cool": {}, "peak": INIT_CAPITAL,
         "auction": [],
-        "top3": {"t": "", "items": []}, "status": {}, "chg_state": {}, "chg_cool": {},
+        "top3": {"t": "", "items": []}, "theme_top3": {"t": "", "items": []},
+        "status": {}, "chg_state": {}, "chg_cool": {},
         "prebase_day": "", "prebase": {},
         "regime": "盘前待开", "last_run": "", "note": "", "ver": STATE_VER,
     }
@@ -1510,7 +1511,7 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
     if st.get("alert_sig"):
         st["alert_sig"] = {k: v for k, v in st["alert_sig"].items()
                            if not k.split(":", 1)[-1].startswith(("pm:", "pick:"))}
-    for k in ("top3", "status", "chg_state", "chg_cool"):
+    for k in ("top3", "theme_top3", "status", "chg_state", "chg_cool"):
         st.setdefault(k, fresh_state()[k])
 
     dt = now_bj()
@@ -1750,6 +1751,19 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
             {"code": c["code"], "name": c["name"], "theme": th,
              "price": round(c["q"]["price"], 2), "chg": round(c["q"]["chg"], 2),
              "score": round(sc, 1)} for sc, c, th in rec[:3]]}
+        # 主线板块方向 TOP3：今日热点方向前 3 各自选板块内评分前 3（同一纯市场可买标准，不因持仓/已买排除）
+        tgroups = []
+        for t in (snap.get("th") or [])[:3]:
+            tname, tsv = str(t[0] or ""), int(t[1] or 0)
+            rows = [(sc, c) for sc, c, _th in rec if tname in (c.get("themes") or [])]
+            rows.sort(key=lambda x: -x[0])
+            tgroups.append({
+                "theme": tname, "strength": tsv,
+                "items": [{"code": c["code"], "name": c["name"],
+                           "price": round(c["q"]["price"], 2), "chg": round(c["q"]["chg"], 2),
+                           "score": round(sc, 1)} for sc, c in rows[:3]],
+            })
+        st["theme_top3"] = {"t": dt.strftime("%m-%d %H:%M"), "items": tgroups}
         if hint_mode:
             # 9:30–9:36 开盘观察期：只做机会提示，不自动下单（9:36 起由正常开仓规则决定）
             if rec:
