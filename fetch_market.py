@@ -600,6 +600,7 @@ def compact_market(d):
         "fn": funds, "fm": fund_meta, "ov": ov, "ow": warn,
         "hk": mkt_rows(d["hk_top"]), "us": mkt_rows(d["us_top"]),
         "fx": d.get("formula") or "",
+        "h100": d.get("h100") or {},              # 同花顺热榜前100（1h/日榜去重取最佳名次）：{代码: 名次}
     }
 
 def main(out_path="market_latest.json"):
@@ -1944,6 +1945,13 @@ def main(out_path="market_latest.json"):
 
     themes.sort(key=lambda t: (-t["rating"], -t["limits"], -t["seats"]))
 
+    # 同花顺人气热榜前 100（1h 榜 + 日榜去重，取较好名次）：供交易模块卡「人气前100」热度门槛
+    hot100 = {}
+    for _x in h1 + d1:
+        _c, _r = _x.get("code") or "", int(_x.get("rank") or 0)
+        if _c and 0 < _r <= 100 and (_c not in hot100 or _r < hot100[_c]):
+            hot100[_c] = _r
+
     data = {
         "updated": NOW(), "trade_date": trade_date or "",
         "refresh_minutes": 3,
@@ -1961,6 +1969,7 @@ def main(out_path="market_latest.json"):
         "overseas": overseas, "overseas_warn": warn,
         "hk_top": hk_top, "us_top": us_top,
         "formula": "强度评分(单条满分100) = 席位(展示股中双榜前30，10席封顶/20分) + 涨停(展示股涨停，15家封顶/25分) + 连板高度(展示股连板，7板封顶/10分) + 资金方向(主力合计>0得5分) + 净流入只数(展示股主力为正，15只封顶/15分) + 板块共振(榜单排名5分+涨跌幅15分下跌扣分+全市场涨停5分仅上涨计入+启动加成5分，满分25分)，6因子权重合计100，统计样本=1h热榜100相关 ∪ 双榜前30 ∪ 全市场涨停（不含卡片底部虚线下的跟风票），统一按该样本计算",
+        "h100": hot100,
     }
     data = compact_market(data)
     with open(out_path, "w", encoding="utf-8") as f:

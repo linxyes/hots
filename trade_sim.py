@@ -68,7 +68,7 @@ CHASE_RATIO = 0.5           # 追涨额度上限 = 当日涨停幅度 × 0.5（�
 SETUP_BONUS = 4             # 命中游资六式买点的基础加分（每多命中一式 +2）
 HOT_SCAN_FROM, HOT_SCAN_END = 932, 1457   # 热榜票买点扫描窗口（开盘 2 分钟后至收盘集合竞价前）
 HOT_SCAN_GAP = 120          # 热榜票买点扫描最小间隔（秒），避免每轮都请求热榜+批量行情
-HOT_SCAN_N = 60             # 热榜取前 N（1h 榜 + 日榜各前 N，去重后约 60–100 只）
+HOT_SCAN_N = 100            # 热榜取前 N（1h 榜 + 日榜各前 N，去重后约 100–170 只）
 HOT_ALERT_MAX = 3           # 单轮最多推送几条热榜买点提示（同票同日只推一次）
 HOT_SLOT_EXTRA = 3          # 好的热榜游资买点票可在 3 个常规仓位之外再加 3 个仓位（总持仓上限 = MAX_POSITIONS + 3 = 6）
 HOT_RISK_TIERS = (0.018, 0.022, 0.025)   # 热榜游资买点单笔风险：1式1.8% / 2式2.2% / 3式及以上2.5%（多式共振给更大仓位，单票仍封顶 50%）
@@ -921,6 +921,7 @@ def earning_effect(zt_codes, quotes, archive, today):
 def candidates(snap, quotes, funds):
     """从今日热点方向前 3 主线提取候选，并计算板块内「可买池」涨幅排名。"""
     themes = (snap.get("th") or [])[:3]
+    hot = snap.get("h100") or {}                  # 同花顺热榜前100名次 {代码: 名次}
     out = {}
     theme_buyable = {}
     for ti, t in enumerate(themes):
@@ -954,6 +955,7 @@ def candidates(snap, quotes, funds):
                     "boards": parse_boards(str(r[4] or r[2] or "")),
                     "layer_order": 9, "theme": name,
                     "theme_rank": 99, "theme_buyable": 0,
+                    "hot": int(hot.get(code) or 0),       # 0=不在热榜前100
                 })
                 if name not in rec["themes"]:
                     rec["themes"].append(name)
@@ -1211,6 +1213,8 @@ def entry_score(c):
     s += min(c["strength"], 100) * 0.12
     s += 10 if c["rank"] == 1 else 6 if c["rank"] == 2 else 3
     s += 10 if c["layer"] == "核心" else 5 if c["layer"] == "人气" else 3   # 核心层（涨停基因/双榜前30）> 人气层（热榜相关）
+    hr = c.get("hot") or 0                         # 同花顺热榜名次（0=前100外）
+    s += 6 if 1 <= hr <= 30 else 3 if 31 <= hr <= 100 else 0   # 热榜前30人气核心+6、前100+3；榜外不加分（不硬剔除）
     s += min(max(main / 1e8, -3), 3) * 6          # 主力净入每亿 +6 分
     s += min(max(q["chg"], -5), 12) * 0.8          # 强势但不追高
     s += 6 if q["price"] >= q["vwap"] else -12     # 站上均价
@@ -2073,6 +2077,7 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
 
         # 推荐候选（rec）：只看市场本身的标准（涨幅额度/均价/资金/回撤/板数/板块前排），
         # 不因模拟盘是否已持有、当日是否已买、主线是否已占而排除——推荐是给其他账户看的信号。
+        snap_hot = snap.get("h100") or {}              # 同花顺热榜前100（旧快照无该字段时不启用该门槛）
         rec = []
         for c in cands:
             q, main = c["q"], c["main"]
@@ -2110,6 +2115,13 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
             setups = buy_setup(c, q, hm, ps, sector_up=(c["theme"] in theme_up))
             if not setups:
                 continue                                   # 未走出游资六式买点不追（等确认，不买半山腰）
+            if snap_hot and not snap_hot.get(code):
+                # 人气榜前100之外（榜外）：不硬剔除、也不加人气分，但须满足补偿条件才做——
+                # 主线核心层（涨停基因/双榜前30，非纯涨幅/资金跟风）+ 成交额≥1亿 + 主力净入≥3000万（观察期不抓资金流，跳过该项）
+                # + 游资买点≥2式共振；否则视为无人接力的冷门票跳过（防 500/1000 名后的票混进推荐）
+                if not (c.get("layer") == "核心" and (q.get("amount") or 0) >= 10000
+                        and (hint_mode or main >= 3e7) and len(setups) >= 2):
+                    continue
             c["setups"] = setups
             rec.append((entry_score(c), c, c["theme"]))
         rec.sort(key=lambda x: rec_key(x[0], x[1]))
@@ -2125,7 +2137,8 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
         st["top3"] = {"t": dt.strftime("%m-%d %H:%M"), "items": [
             {"code": c["code"], "name": c["name"], "theme": th,
              "price": round(c["q"]["price"], 2), "chg": round(c["q"]["chg"], 2),
-             "score": round(sc, 1), "setup": "/".join(c.get("setups") or [])} for sc, c, th in rec[:3]]}
+             "score": round(sc, 1), "setup": "/".join(c.get("setups") or []),
+             "hot": int(c.get("hot") or 0)} for sc, c, th in rec[:3]]}
         # 主线板块方向 TOP3：今日热点方向前 3 各自选板块内评分前 3（同一纯市场可买标准，不因持仓/已买排除）
         tgroups = []
         for t in (snap.get("th") or [])[:3]:
@@ -2136,7 +2149,8 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
                 "theme": tname, "strength": tsv,
                 "items": [{"code": c["code"], "name": c["name"],
                            "price": round(c["q"]["price"], 2), "chg": round(c["q"]["chg"], 2),
-                           "score": round(sc, 1), "setup": "/".join(c.get("setups") or [])} for sc, c in rows[:3]],
+                           "score": round(sc, 1), "setup": "/".join(c.get("setups") or []),
+                           "hot": int(c.get("hot") or 0)} for sc, c in rows[:3]],
             })
         st["theme_top3"] = {"t": dt.strftime("%m-%d %H:%M"), "items": tgroups}
         if hint_mode:
