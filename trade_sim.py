@@ -1046,8 +1046,11 @@ def buy_setup(c, q, hm, ps, sector_up=False):
     rising = (not ps.get("px")) or px > ps["px"]
     out = []
     # 06 尾盘突袭：横盘一天 → 尾盘板块走强 → 放量冲出横盘区间
+    # 关注度底线：必须是主线核心层（双榜前30/涨停基因）或人气层（热榜相关）票（layer_order≤1），
+    # 剔除纯涨幅/资金榜的冷门票；成交额≥5000 万，避免小票尾盘偷袭、次日无人接力
     if hm >= 1430 and base_rng <= 4.5 and dd <= 0.6 and q["chg"] >= 1.0 and upper and sector_up \
-            and (vr >= 1.5 or fresh) and (not ps.get("hi") or fresh):
+            and (vr >= 1.5 or fresh) and (not ps.get("hi") or fresh) \
+            and c.get("layer_order", 1) <= 1 and (q.get("amount") or 0) >= 5000:
         out.append("尾盘突袭")
     # 01 竞价抢筹：高开 → 首次回落不破开盘价 → 放量再突破前高
     if ochg >= 1.0 and lo >= op * 0.998 and px >= op * 1.005 and dd <= 0.8 and upper \
@@ -1122,8 +1125,8 @@ def scan_hot_setups(st, snap, dt, today, hm, theme_chg, skip_codes=()):
             continue                               # 涨幅额度：不追半山腰、不追涨停/接近涨停
         if px < vwap * 0.995 or (hi - px) / hi * 100 > 3.0:
             continue                               # 跌破均价不接；日内回撤 >3% 不追
-        if (q.get("amount") or 0) < 3000:
-            continue                               # 成交额 ≥3000 万
+        if (q.get("amount") or 0) < 5000:
+            continue                               # 成交额 ≥5000 万（跟主线同一流动性底线）
         ps = _intraday_track(st, code, q, today, hm)
         info = rank[code]
         up = any(cs in theme_up or (theme_chg.get(cs) or 0) > 0 for cs in info["cs"])
@@ -1207,7 +1210,7 @@ def entry_score(c):
     s = 0.0
     s += min(c["strength"], 100) * 0.12
     s += 10 if c["rank"] == 1 else 6 if c["rank"] == 2 else 3
-    s += 8 if c["layer"] == "核心" else 5 if c["layer"] == "人气" else 3
+    s += 10 if c["layer"] == "核心" else 5 if c["layer"] == "人气" else 3   # 核心层（涨停基因/双榜前30）> 人气层（热榜相关）
     s += min(max(main / 1e8, -3), 3) * 6          # 主力净入每亿 +6 分
     s += min(max(q["chg"], -5), 12) * 0.8          # 强势但不追高
     s += 6 if q["price"] >= q["vwap"] else -12     # 站上均价
@@ -2091,8 +2094,10 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
                 continue                                   # 跌破均价不接
             if hm <= 1000 and q["open"] > 0 and q["price"] < q["open"]:
                 continue                                   # 9:45–10:00 开仓仍要求不破 9:25 竞价开盘价，避免高开低走
-            if q["amount"] < 3000 or (not hint_mode and main < 5e6):
-                continue                                   # 流动性+主力净入门槛（9:30–9:45 观察提示期不抓资金流，不校验主力净入）
+            if c.get("layer_order", 1) > 1:
+                continue                                   # 关注度底线：只做核心层（涨停基因/双榜前30）或人气层（热榜相关），剔除纯涨幅/资金榜冷门票
+            if q["amount"] < 5000 or (not hint_mode and main < 5e6):
+                continue                                   # 流动性+主力净入门槛（≥5000 万；9:30–9:45 观察提示期不抓资金流，不校验主力净入）
             dd_intraday = (q["high"] - q["price"]) / q["high"] * 100
             if dd_intraday > 3.0:
                 continue
@@ -2233,7 +2238,8 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
                     continue
                 c = {"code": code, "name": h["name"], "theme": (ths[0] if ths else "热榜"),
                      "themes": ths, "q": h["q"], "boards": 0, "setups": list(h["setups"]),
-                     "main": 0, "strength": 0, "rank": 99, "layer": "热榜", "theme_rank": 99}
+                     "main": 0, "strength": 0, "rank": 99, "layer": "热榜", "theme_rank": 99,
+                     "layer_order": 1}                    # 热榜票来自人气榜前60，视同人气层（关注度达标）
                 rec, amount, f = _book_buy(st, c, entry_score(c), dt, today, equity, room, scale,
                                            hot_reason(h, reg), 0 if after_hours else SLIP,
                                            risk=hot_risk(h))
