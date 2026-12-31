@@ -384,6 +384,27 @@ def fetch_tencent(qq_codes, batch=55):
     return out
 
 
+def auction_gap_stats(codes):
+    """昨日涨停今日竞价高开率（%）：样本=昨日涨停股，高开=今日开盘价 > 昨收。
+    9:25 后开盘价才有值（盘前 open=0 自动跳过）；有效样本 < 5 只返回 None。
+    返回 {'n': 有效样本, 'hi': 高开家数, 'rate': 高开率%, 'avg': 平均高开幅度%}。"""
+    codes = [str(c) for c in (codes or []) if re.match(r"^\d{6}$", str(c))]
+    if len(codes) < 5:
+        return None
+    qs = fetch_tencent([to_qq(c) for c in codes])
+    gaps = []
+    for c in codes:
+        q = qs.get(to_qq(c)) or {}
+        prev, op = q.get("prev") or 0, q.get("open") or 0
+        if prev > 0 and op > 0:
+            gaps.append((op / prev - 1) * 100)
+    if len(gaps) < 5:
+        return None
+    hi = sum(1 for g in gaps if g > 0)
+    return {"n": len(gaps), "hi": hi, "rate": round(hi / len(gaps) * 100, 1),
+            "avg": round(sum(gaps) / len(gaps), 2)}
+
+
 # ---------------- 6. 新浪资金流 ----------------
 def fetch_one_fund(code):
     if code.startswith("6"):
@@ -720,12 +741,24 @@ def main(out_path="market_latest.json"):
             if k0 < data_day:
                 pkey = k0
     pe = arc_prev.get(pkey) or {}
+    # 竞价高开率：昨日涨停池取 archive 中当前交易日之前最近一个交易日（锚定当前日期，避免盘前开盘啦 day 滞后一天）
+    cur_day = NOW()[:10].replace("-", "")
+    anchor_day = max(cur_day, (trade_date or "").replace("-", ""))
+    gkey = None
+    for k0 in sorted(x for x in arc_prev if len(x) == 8 and x.isdigit()):
+        if k0 < anchor_day:
+            gkey = k0
+    gap = auction_gap_stats((arc_prev.get(gkey) or {}).get("zt_codes") or pe.get("zt_codes") or [])
     kp = {
         "fb": fb_n, "zt": mood.get("zt") if mood.get("zt") is not None else zt_n,
         "dt": rf.get("dt") if rf.get("dt") is not None else mood.get("dt"),
         "zb": rf.get("zb"),
         "day": rf.get("day") or "",
         "pzt": pe.get("zt_tc"), "pdt": pe.get("dt_tc"), "pzb": pe.get("zb_tc"),
+        # 竞价高开率（全市场涨跌家数卡片展示；9:25 后开盘价出来才有值）
+        "gn": gap["n"] if gap else None, "gh": gap["hi"] if gap else None,
+        "go": gap["rate"] if gap else None, "ga": gap["avg"] if gap else None,
+        "gday": (gkey or "") if gap else "",
         "c20": c20, "c30": c30,
         "mx": mx.get("fund") if mx else None, "mxn": mx["name"] if mx else "",
         "up": mood.get("up"), "down": mood.get("down"),

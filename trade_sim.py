@@ -78,6 +78,9 @@ TOTAL_SCALE_MIN = 0.25      # 总仓降杠杆下限：弱市/回撤/连续止损
 BREAKOUT_SETUPS = ("竞价抢筹", "二次突破")   # 右侧突破型买点（放宽涨幅额度，主板 7% / 20cm 12%）
 BREAKOUT_CAP_MAIN = 7.0
 BREAKOUT_CAP_20CM = 12.0
+AUCTION_GAP_FROM = 1000      # 9:45–10:00 早盘赚钱效应用「昨日涨停今日竞价高开率」判定，10:00 起改用实时均涨/晋级率
+AUCTION_GAP_WEAK_RATE = 35.0 # 竞价高开率（昨日涨停今日高开家数占比）< 35% 视为赚钱效应弱 → 降杠杆
+AUCTION_GAP_WEAK_AVG = -0.5  # 或昨日涨停今日平均高开幅度 < -0.5%（大面积低开）同样视为弱
 ATR_N = 14                  # ATR 周期
 ATR_MULT = 1.2              # R = 1.2 × ATR / 价格（止损距离）
 ATR_STOP_MIN, ATR_STOP_MAX = 0.04, 0.09           # 主板动态止损距离限制 4%–9%
@@ -196,6 +199,9 @@ def update_watch(st, dt, snap, reg, trend, trend_desc, earning, quotes, today):
     ctop = [str(x[0]) for x in (snap.get("ctop") or [])[:3] if x]
     pos = st.get("positions") or []
     earn_txt = ("均涨%+.2f%%/晋级%.0f%%" % (earning["avg"], earning["adv_rate"])) if earning else "--"
+    _gap = auction_gap(snap, earning)
+    if _gap:
+        earn_txt += "/竞价高开%.0f%%" % _gap["rate"]
     theme_txt = _theme_line(themes, tstr)
     tend = trend_desc or _TREND_TXT.get(trend, "--")
     st["status"] = {
@@ -980,26 +986,55 @@ def regime_of(emo, snap, news_score, global_rows, archive):
 
 
 def earning_effect(zt_codes, quotes, archive, today):
-    """昨日涨停今日表现（赚钱效应）：用 archive 前一日 zt_codes + 实时行情现算；失败回退 prev_perf。"""
+    """昨日涨停今日表现（赚钱效应）：用 archive 前一日 zt_codes + 实时行情现算；失败回退 prev_perf。
+    同时给出「昨日涨停今日竞价高开率」（开盘价 > 昨收家数占比）与平均高开幅度，9:45–10:00 早盘窗口用它判赚钱效应。"""
     vals = []
+    gaps = []
     for c in zt_codes or []:
         q = quotes.get(c)
         if not q or q.get("prev", 0) <= 0:
             continue
-        lim = q.get("limit_up") or q["prev"] * (1.2 if c.startswith("30") else 1.1)
-        adv = q["chg"] >= (lim / q["prev"] - 1) * 100 - 0.3
+        prev = q["prev"]
+        lim = q.get("limit_up") or prev * (1.2 if c.startswith("30") else 1.1)
+        adv = q["chg"] >= (lim / prev - 1) * 100 - 0.3
         vals.append((q["chg"], adv))
+        if q.get("open", 0) > 0:
+            gaps.append((q["open"] / prev - 1) * 100)
+    gap = {"gap_n": len(gaps),
+           "gap_rate": round(sum(1 for g in gaps if g > 0) / len(gaps) * 100, 1) if gaps else None,
+           "gap_avg": round(sum(gaps) / len(gaps), 2) if gaps else None}
     if len(vals) >= 8:
         n = len(vals)
         adv = sum(1 for _, a in vals if a)
-        return {"n": n, "adv": adv, "adv_rate": round(adv / n * 100, 1),
-                "avg": round(sum(v for v, _ in vals) / n, 2), "src": "live"}
+        out = {"n": n, "adv": adv, "adv_rate": round(adv / n * 100, 1),
+               "avg": round(sum(v for v, _ in vals) / n, 2), "src": "live"}
+        out.update(gap)
+        return out
     prev = prev_archive_day(archive, today)
     pp = (archive.get(prev) or {}).get("prev_perf") or {}
     if pp:
-        return {"n": pp.get("total") or 0, "adv": pp.get("adv") or 0,
-                "adv_rate": pp.get("adv_rate") or 0, "avg": pp.get("avg_chg") or 0,
-                "src": "archive"}
+        out = {"n": pp.get("total") or 0, "adv": pp.get("adv") or 0,
+               "adv_rate": pp.get("adv_rate") or 0, "avg": pp.get("avg_chg") or 0,
+               "src": "archive"}
+        out.update(gap)
+        return out
+    return None
+
+
+def auction_gap(snap, earning=None):
+    """竞价高开率（%）：昨日涨停股今日竞价高开（开盘价 > 昨收）家数占比 + 平均高开幅度。
+    优先用实时行情现算（earning.gap_rate），缺失时回退快照 kp.go（fetch_market 同口径）；都无返回 None。"""
+    if earning and earning.get("gap_rate") is not None:
+        return {"n": earning.get("gap_n") or 0, "rate": float(earning["gap_rate"]),
+                "avg": earning.get("gap_avg")}
+    kp = (snap or {}).get("kp") or {}
+    if kp.get("go") is not None:
+        g = kp.get("ga")
+        try:
+            g = None if g is None else float(g)
+        except (TypeError, ValueError):
+            g = None
+        return {"n": int(kp.get("gn") or 0), "rate": float(kp["go"]), "avg": g}
     return None
 
 
@@ -2321,8 +2356,14 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
     elif trend == "mixed":
         scale *= 0.8
         scale_notes.append("指数多空各半×0.8")
-    if earning and hm >= 1000 and (earning["avg"] < -1.5 or (earning["avg"] < 0.5 and earning["adv_rate"] < 20)):
-        # 早盘 9:45–10:00 昨日涨停尚未走出来，赚钱效应数据失真，不据此降杠杆
+    gap = auction_gap(snap, earning)
+    if hm < AUCTION_GAP_FROM:
+        # 早盘 9:45–10:00：昨日涨停尚未走出来（均涨/晋级率失真），改用「昨日涨停今日竞价高开率」判赚钱效应
+        if gap and (gap["rate"] < AUCTION_GAP_WEAK_RATE
+                    or (gap.get("avg") is not None and gap["avg"] < AUCTION_GAP_WEAK_AVG)):
+            scale *= 0.5
+            scale_notes.append("竞价高开率%.0f%%×0.5" % gap["rate"])
+    elif earning and (earning["avg"] < -1.5 or (earning["avg"] < 0.5 and earning["adv_rate"] < 20)):
         scale *= 0.5
         scale_notes.append("赚钱效应为负×0.5")
     if dd >= DD_HALF:
