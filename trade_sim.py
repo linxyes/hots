@@ -42,7 +42,7 @@ SLIP = 0.0015
 RISK_PER_TRADE = 0.015      # 单笔最大风险（成本价到初始止损价的亏损上限）
 MAX_POS_PCT = 0.50          # 单票仓位上限
 MAX_TOTAL_PCT = 1.00        # 总仓可满仓
-MAX_POSITIONS = 4           # 最多同时持有
+MAX_POSITIONS = 3           # 常规最多同时持有 3 只（平时保持在 3 只左右）
 MAX_HOLD_DAYS = 5           # 时间止损：交易日
 MAX_HOLD_DAYS_TREND = 10    # 趋势未破（站上 10 日线且浮盈）可延长持有
 MAX_HOLD_DAYS_LOSS = 3      # 持有 3 日仍亏损且未站上 10 日线 → 时间止损（不死扛）
@@ -70,7 +70,7 @@ HOT_SCAN_FROM, HOT_SCAN_END = 932, 1457   # 热榜票买点扫描窗口（开盘
 HOT_SCAN_GAP = 120          # 热榜票买点扫描最小间隔（秒），避免每轮都请求热榜+批量行情
 HOT_SCAN_N = 60             # 热榜取前 N（1h 榜 + 日榜各前 N，去重后约 60–100 只）
 HOT_ALERT_MAX = 3           # 单轮最多推送几条热榜买点提示（同票同日只推一次）
-HOT_SLOT_EXTRA = 2          # 热榜游资买点可在 4 个主线上限之外再用 2 个仓位（总持仓上限 = MAX_POSITIONS + 2）
+HOT_SLOT_EXTRA = 3          # 好的热榜游资买点票可在 3 个常规仓位之外再加 3 个仓位（总持仓上限 = MAX_POSITIONS + 3 = 6）
 HOT_RISK_TIERS = (0.018, 0.022, 0.025)   # 热榜游资买点单笔风险：1式1.8% / 2式2.2% / 3式及以上2.5%（多式共振给更大仓位，单票仍封顶 50%）
 
 # ---- 开盘集合竞价（9:15–9:25）----
@@ -1143,7 +1143,7 @@ def scan_hot_setups(st, snap, dt, today, hm, theme_chg, skip_codes=()):
         if (day_key(dt) + ":hot_setup_" + h["code"]) in sigs:
             continue                               # 同票同日只提示一次（买点升级/价格变化不重复刷屏）
         push_alert(st, dt, "机会",
-                   "热榜买点：%s(%s) %s·%s榜第%d 现价%.2f(%+.2f%%) 游资买点[%s]（游资买点优先：可占满 4+2 仓位、多式共振加大仓位；观察期/盘后仅提示）" % (
+                   "热榜买点：%s(%s) %s·%s榜第%d 现价%.2f(%+.2f%%) 游资买点[%s]（游资买点优先：常规 3 仓之外可再加 3 仓、最多 6 只，多式共振加大仓位；观察期/盘后仅提示）" % (
                        h["name"], h["code"], h["theme"] or "--", h["list"], h["rank"],
                        h["price"], h["chg"], h["setup"]),
                    "hot_setup_" + h["code"])
@@ -2215,7 +2215,7 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
             st["note"] = ("收盘集合竞价申报：%s，15:00 按撮合收盘价成交" % "；".join(parts)) if parts \
                 else "收盘集合竞价：无新增申报"
             ranked = []
-        # 游资买点优先：热榜六式买点票先开（可占用 4 个主线仓位，再用 2 个专属仓位，总上限 6 只），
+        # 游资买点优先：热榜六式买点票先开（可占用 3 个常规仓位，再用 3 个热榜专属仓位，总上限 6 只），
         # 主线候选只能用剩下的仓位；多式共振单笔风险 1.8%/2.2%/2.5% 反推更大仓位。
         # 同一套风控（同主线不叠加、10 日线、止损冷却、当日已买不重复、单票 50%/总仓上限/现金约束）。
         # 开盘观察期/盘后/收盘集合竞价只提示不入场；按买点命中数、涨幅排序（游资买点优先）。
@@ -2248,7 +2248,7 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
                 room -= amount + f
                 held_value += amount
 
-        # 主线候选：热榜买点先开后，按剩余仓位补足（本身不超过 4 只；与已开热榜买点共用 6 只总上限）
+        # 主线候选：热榜买点先开后，按剩余仓位补足（常规不超过 3 只；与热榜买点合计最多 6 只）
         slot = max(0, min(MAX_POSITIONS, MAX_POSITIONS + HOT_SLOT_EXTRA - len(st["positions"])))
         for sc, c, theme in ranked:
             if len(taken) >= slot or room < 10000:
