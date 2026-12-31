@@ -60,8 +60,9 @@ SNAP_MAX_AGE = 20           # 快照超过 20 分钟视为过期
 TOPN_THEME = 3              # 板块可买池前 3
 
 # ---- 开盘集合竞价（9:15–9:25）----
-AUCTION_START, AUCTION_END = 915, 925   # 9:15–9:20 可撤单期；9:20–9:25 不可撤单期（有效竞价信息）
-AUCTION_ORDER_FROM = 924                # 9:24 起以涨停价申报打板（竞价阶段无价格笼子）
+AUCTION_OPEN = 915                      # 9:15 起有竞价行情（9:15–9:20 可撤单，仅作行情接收下限）
+AUCTION_START, AUCTION_END = 920, 925   # 9:20:00–9:24:59 不可撤单期：竞价数据才真实，核心判定窗口
+AUCTION_ORDER_FROM = 922                # 9:22 起以涨停价申报打板（竞价阶段无价格笼子，越早挂排位越前）
 PRICE_CAGE_FROM = 925                   # 9:25 后（含 9:25–9:30 暂存单）申报受 ±2% 价格笼子约束，涨停价报单无效
 AUCTION_SLOTS = 2                       # 竞价打板最多 2 只
 AUCTION_MIN_CHG = 2.0                   # 龙头竞价涨幅下限 %
@@ -179,7 +180,7 @@ def is_trading_session(hm=None):
 
 
 def is_call_auction(hm=None):
-    """开盘集合竞价：9:15–9:25（9:15–9:20 可撤单，9:20–9:25 不可撤单，9:25 撮合出开盘价）。"""
+    """开盘集合竞价有效窗口：9:20:00–9:24:59 不可撤单期（9:15–9:20 可撤单，数据可被撤回、不参与判定）。"""
     hm = hm if hm is not None else hhmm()
     return AUCTION_START <= hm <= AUCTION_END
 
@@ -207,7 +208,7 @@ def quote_time_ok(ts, today, hm=None):
     cur = hm if hm is not None else hhmm()
     if is_after_hours(cur):
         return 1500 <= qhm <= cur + 1
-    if AUCTION_START <= cur <= 930:
+    if AUCTION_OPEN <= cur <= 930:
         # 集合竞价 / 撮合等待：接受当日 9:15 之后、不晚于当前（+1 分钟容差）的竞价虚拟撮合行情
         return 915 <= qhm <= cur + 1
     if not is_trading_session(qhm):
@@ -949,60 +950,61 @@ def auction_step(st, snap, archive, quotes, dt, today, hm, equity, held_value, s
                 rec["name"], fill, lu, rec["amount"] / equity * 100 if equity else 0)
             changed = True
 
-    # 2) 9:15–9:24:59 竞价评估与申报（9:25 后价格笼子生效，不再申报）
-    if AUCTION_START <= hm < AUCTION_END:
-        prev_key = prev_archive_day(archive, today)
-        pool = auction_pool(snap, archive, prev_key, quotes)
-        today_orders = [o for o in orders if o.get("date") == today]
-        pick, groups = (auction_pick(pool, quotes, st, today, archive) if pool else (None, []))
-        top_txt = "；".join("%s 竞价均涨%+.1f%%/高开≥3%% %d只/一字%d只" % (
-            g["name"], g["med"], g["high"], g["limit"]) for g in groups[:2]) if groups else "无行情"
-        if not pool:
-            st["note"] = "集合竞价：昨日主线候选池为空，不参与竞价打板"
-        elif hm < 920:
-            st["note"] = "集合竞价 9:15–9:20 可撤单期（观察，不申报）：%s" % top_txt
-        elif not pick:
-            st["note"] = "竞价不可撤单期：%s，无「高开≥3%% 满 2 只」的方向，不参与打板" % top_txt
-        elif hm < AUCTION_ORDER_FROM:
-            st["note"] = "竞价不可撤单期：%s；龙头 %s 竞价%+.2f%%，9:24 以涨停价 %.2f 申报" % (
-                top_txt, pick["c"]["name"], pick["q"]["chg"], pick["limit_up"])
+    # 2) 9:20:00–9:24:59 不可撤单期：竞价评估与申报（9:15–9:20 可撤单期只提示不判定；9:25 后价格笼子生效，不再申报）
+    if AUCTION_OPEN <= hm < AUCTION_END:
+        if hm < AUCTION_START:
+            st["note"] = "集合竞价 9:15–9:20 可撤单期（可撤单、数据失真），不参与判定；9:20 进入不可撤单期后再评分申报"
         else:
-            c, q, lu, g = pick["c"], pick["q"], pick["limit_up"], pick["group"]
-            if len(today_orders) >= AUCTION_SLOTS:
-                st["note"] = "竞价打板已报 %d 只（上限），不再新增" % AUCTION_SLOTS
-            elif any(o.get("theme") == g["name"] for o in today_orders):
-                st["note"] = "竞价方向 %s 已有申报，同方向只做一只" % g["name"]
+            prev_key = prev_archive_day(archive, today)
+            pool = auction_pool(snap, archive, prev_key, quotes)
+            today_orders = [o for o in orders if o.get("date") == today]
+            pick, groups = (auction_pick(pool, quotes, st, today, archive) if pool else (None, []))
+            top_txt = "；".join("%s 竞价均涨%+.1f%%/高开≥3%% %d只/一字%d只" % (
+                g["name"], g["med"], g["high"], g["limit"]) for g in groups[:2]) if groups else "无行情"
+            if not pool:
+                st["note"] = "集合竞价：昨日主线候选池为空，不参与竞价打板"
+            elif not pick:
+                st["note"] = "竞价不可撤单期：%s，无「高开≥3%% 满 2 只」的方向，不参与打板" % top_txt
+            elif hm < AUCTION_ORDER_FROM:
+                st["note"] = "竞价不可撤单期：%s；龙头 %s 竞价%+.2f%%，9:22 起以涨停价 %.2f 申报（越早排位越前）" % (
+                    top_txt, pick["c"]["name"], pick["q"]["chg"], pick["limit_up"])
             else:
-                logic = ("竞价打板：%s 昨日主线，竞价均涨%+.1f%%/高开≥3%% %d只/一字%d只，%s 竞价%+.2f%% 板块最强，"
-                         "9:24 以涨停价 %.2f 申报（竞价阶段无价格笼子）" % (
-                             g["name"], g["med"], g["high"], g["limit"], c["name"], q["chg"], lu))
-                o = {"date": today, "code": c["code"], "name": c["name"], "theme": g["name"],
-                     "at": dt.strftime("%H:%M:%S"), "auction_chg": round(q["chg"], 2),
-                     "auction_amt": round(q.get("amount") or 0, 1), "bid_price": lu,
-                     "score": g["score"], "boards": c["boards"], "logic": logic,
-                     "status": "pending"}
-                orders.append(o)
-                push_alert(st, dt, "竞价打板",
-                           "%s 以涨停价 %.2f 申报 %s（%s 方向竞价最强%+.2f%%，竞价额%.0f万），9:25 按开盘价确认" % (
-                               o["at"], lu, c["name"], g["name"], q["chg"], q.get("amount") or 0),
-                           "auction_bid_" + c["code"])
-                st["note"] = "已以涨停价 %.2f 申报 %s（%s，竞价%+.2f%%），9:25 按开盘价确认" % (
-                    lu, c["name"], g["name"], q["chg"])
-                changed = True
-        # 持仓竞价止损预判：虚拟价跌破 -5% → 9:25 按跌停价挂卖（开盘价成交），与 9:30 低开止损同一路径
-        for p in st["positions"]:
-            if p.get("open_date") == today or p.get("auction_sell_alert"):
-                continue
-            q = quotes.get(p["code"])
-            if not q or q["price"] <= 0:
-                continue
-            if q["price"] / p["open_price"] - 1 <= STOP_LOSS:
-                p["auction_sell_alert"] = True
-                push_alert(st, dt, "竞价止损",
-                           "%s 竞价虚拟价 %.2f（%.1f%%）跌破 -5%%，已按跌停价挂卖，9:25 按开盘价成交" % (
-                               p["name"], q["price"], (q["price"] / p["open_price"] - 1) * 100),
-                           "auction_sell_" + p["code"])
-                changed = True
+                c, q, lu, g = pick["c"], pick["q"], pick["limit_up"], pick["group"]
+                if len(today_orders) >= AUCTION_SLOTS:
+                    st["note"] = "竞价打板已报 %d 只（上限），不再新增" % AUCTION_SLOTS
+                elif any(o.get("theme") == g["name"] for o in today_orders):
+                    st["note"] = "竞价方向 %s 已有申报，同方向只做一只" % g["name"]
+                else:
+                    logic = ("竞价打板：%s 昨日主线，竞价均涨%+.1f%%/高开≥3%% %d只/一字%d只，%s 竞价%+.2f%% 板块最强，"
+                             "9:22 起以涨停价 %.2f 申报（竞价阶段无价格笼子，越早排位越前）" % (
+                                 g["name"], g["med"], g["high"], g["limit"], c["name"], q["chg"], lu))
+                    o = {"date": today, "code": c["code"], "name": c["name"], "theme": g["name"],
+                         "at": dt.strftime("%H:%M:%S"), "auction_chg": round(q["chg"], 2),
+                         "auction_amt": round(q.get("amount") or 0, 1), "bid_price": lu,
+                         "score": g["score"], "boards": c["boards"], "logic": logic,
+                         "status": "pending"}
+                    orders.append(o)
+                    push_alert(st, dt, "竞价打板",
+                               "%s 以涨停价 %.2f 申报 %s（%s 方向竞价最强%+.2f%%，竞价额%.0f万），9:25 按开盘价确认" % (
+                                   o["at"], lu, c["name"], g["name"], q["chg"], q.get("amount") or 0),
+                               "auction_bid_" + c["code"])
+                    st["note"] = "已以涨停价 %.2f 申报 %s（%s，竞价%+.2f%%），9:25 按开盘价确认" % (
+                        lu, c["name"], g["name"], q["chg"])
+                    changed = True
+            # 持仓竞价止损预判：虚拟价跌破 -5% → 9:25 按跌停价挂卖（开盘价成交），与 9:30 低开止损同一路径
+            for p in st["positions"]:
+                if p.get("open_date") == today or p.get("auction_sell_alert"):
+                    continue
+                q = quotes.get(p["code"])
+                if not q or q["price"] <= 0:
+                    continue
+                if q["price"] / p["open_price"] - 1 <= STOP_LOSS:
+                    p["auction_sell_alert"] = True
+                    push_alert(st, dt, "竞价止损",
+                               "%s 竞价虚拟价 %.2f（%.1f%%）跌破 -5%%，已按跌停价挂卖，9:25 按开盘价成交" % (
+                                   p["name"], q["price"], (q["price"] / p["open_price"] - 1) * 100),
+                               "auction_sell_" + p["code"])
+                    changed = True
     elif 925 <= hm < 930 and not any(o.get("date") == today and o.get("status") in ("filled", "unfilled", "rejected")
                                      for o in orders):
         st["note"] = "9:25–9:30 撮合等待：此时申报受 ±2% 价格笼子约束，涨停价报单无效，等 9:30 连续竞价"
@@ -1045,7 +1047,13 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
     for t in (snap.get("th") or [])[:3]:
         for arr in (t[8] or [], t[10] or [], t[14] if len(t) >= 16 else [], t[15] if len(t) >= 16 else []):
             cand_hint.extend(str(r[6] or "") for r in arr if len(r) > 6)
-    codes = list(dict.fromkeys([c for c in hold_codes + cand_hint + zt_prev
+    # 竞价窗口：昨日归档主线的候选也要抓行情（竞价打板候选池来自 archive，不依赖当日快照）
+    au_hint = []
+    if 915 <= hm <= 935:
+        for t in ((archive.get(prev_key) or {}).get("th") or [])[:3]:
+            for arr in (t[8] or [], t[10] or [], t[14] if len(t) >= 16 else [], t[15] if len(t) >= 16 else []):
+                au_hint.extend(str(r[6] or "") for r in arr if len(r) > 6)
+    codes = list(dict.fromkeys([c for c in hold_codes + cand_hint + zt_prev + au_hint
                                 if re.match(r"^(60|00|30)\d{4}$", c)]))
     quotes = live_quotes(codes)
     funds = fm.fetch_funds(list(dict.fromkeys(hold_codes + [c["code"] for c in candidates(snap, quotes, {})])))
@@ -1130,7 +1138,7 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
 
     # 1.5) 开盘集合竞价：9:15–9:25 评估方向与龙头并 9:24 涨停价申报；9:25–9:35 按开盘价结算
     au_changed = False
-    if dt.weekday() < 5 and AUCTION_START <= hm <= 935:
+    if dt.weekday() < 5 and AUCTION_OPEN <= hm <= 935:
         au_changed = auction_step(st, snap, archive, quotes, dt, today, hm, equity, held_value, scale)
 
     if trade_now and entry_window and not hard:
