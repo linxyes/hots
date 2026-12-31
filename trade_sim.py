@@ -511,6 +511,35 @@ def migrate_recs(st, snap=None, quotes=None):
             rec["theme"] = code_theme.get(code, "")
         if rec.get("price") is None and code in qmap:
             rec["price"] = round(qmap[code].get("price") or 0, 2) or None
+    # TOP3 为当轮最新机会候选，同步进推荐池（避免提示被后续研判挤出 40 条后丢失）
+    t3 = st.get("top3") or {}
+    if t3.get("items"):
+        tm3 = re.match(r"(\d\d)-(\d\d) (\d\d):(\d\d)", t3.get("t") or "")
+        day3 = "%04d%s%s" % (year, tm3.group(1), tm3.group(2)) if tm3 else day_key(now_bj())
+        arr3 = recs.setdefault(day3, [])
+        for it in t3["items"]:
+            code, nm = str(it.get("code") or ""), str(it.get("name") or "")
+            if not code or not nm:
+                continue
+            book.setdefault(nm, code)
+            rec = next((x for x in arr3 if x.get("code") == code or x.get("name") == nm), None)
+            if rec is None:
+                rec = {"code": code, "name": nm, "t": t3.get("t", "").replace("-", "-") if tm3 else ""}
+                if tm3:
+                    rec["t"] = "%s-%s %s:%s" % (tm3.group(1), tm3.group(2), tm3.group(3), tm3.group(4))
+                arr3.append(rec)
+            rec["code"] = code
+            rec["name"] = nm
+            if it.get("theme"):
+                rec["theme"] = it["theme"]
+            if it.get("price") is not None:
+                rec["price"] = it["price"]
+            if it.get("chg") is not None:
+                rec["chg"] = it["chg"]
+            if it.get("main") is not None:
+                rec["main"] = it["main"]
+            if it.get("score") is not None:
+                rec["score"] = it["score"]
     return st
 
 
