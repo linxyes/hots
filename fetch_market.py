@@ -659,10 +659,27 @@ def main(out_path="market_latest.json"):
     amt = mood.get("amt")
     if amt is None and (sh_v or sz_v or bj_v):
         amt = round((sh_v or 0) + (sz_v or 0) + (bj_v or 0), 2)
+    # 涨停表现今日/昨日：数据所属交易日取开盘啦 RiseFallAnalysis.day，昨日取 archive.json 中前一个交易日
+    arc_path = os.path.join(os.path.dirname(os.path.abspath(out_path)), "archive.json")
+    try:
+        arc_prev = json.load(open(arc_path, encoding="utf-8"))
+        if not isinstance(arc_prev, dict):
+            arc_prev = {}
+    except Exception:
+        arc_prev = {}
+    data_day = (rf.get("day") or "").replace("-", "")
+    pkey = None
+    if data_day:
+        for k0 in sorted(x for x in arc_prev if len(x) == 8 and x.isdigit()):
+            if k0 < data_day:
+                pkey = k0
+    pe = arc_prev.get(pkey) or {}
     kp = {
         "fb": fb_n, "zt": mood.get("zt") if mood.get("zt") is not None else zt_n,
         "dt": rf.get("dt") if rf.get("dt") is not None else mood.get("dt"),
         "zb": rf.get("zb"),
+        "day": rf.get("day") or "",
+        "pzt": pe.get("zt_tc"), "pdt": pe.get("dt_tc"), "pzb": pe.get("zb_tc"),
         "c20": c20, "c30": c30,
         "mx": mx.get("fund") if mx else None, "mxn": mx["name"] if mx else "",
         "up": mood.get("up"), "down": mood.get("down"),
