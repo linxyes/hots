@@ -51,7 +51,8 @@ STOP_COOLDOWN_DAYS = 3      # 止损后 3 个交易日冷却
 MAX_DAILY_STOPS = 2         # 当日止损 2 次后降杠杆
 DD_HALF = 0.05              # 账户回撤 5% 降杠杆
 DD_HALT = 0.12              # 账户回撤 12% 熔断
-ENTRY_START, ENTRY_END = 935, 1455   # 09:35 开盘均价稳定后才买；14:55 后尾盘不追
+ENTRY_START, ENTRY_END = 935, 1500   # 09:35 后买；含 14:57–15:00 收盘集合竞价
+AFTER_START, AFTER_END = 1505, 1530  # 盘后固定价格交易（15:05–15:30，按收盘价成交）
 SNAP_MAX_AGE = 20           # 快照超过 20 分钟视为过期
 TOPN_THEME = 3              # 板块可买池前 3
 
@@ -133,8 +134,14 @@ def round100(n):
 
 
 def in_entry_window(hm):
-    """开仓窗口：09:35–11:30、13:00–14:55（午休与尾盘 5 分钟集合竞价不买）。"""
+    """开仓窗口：09:35–11:30、13:00–15:00（含 14:57–15:00 收盘集合竞价）。"""
     return (ENTRY_START <= hm <= 1130) or (1300 <= hm <= ENTRY_END)
+
+
+def is_after_hours(hm=None):
+    """盘后固定价格交易时段：15:05–15:30，全部 A 股（2026-07-06 起由科创板扩至全市场），按当日收盘价成交。"""
+    hm = hm if hm is not None else hhmm()
+    return AFTER_START <= hm <= AFTER_END
 
 
 def trailing_ratio(high, cost):
@@ -168,13 +175,15 @@ def _hm_min(hm):
 
 
 def quote_time_ok(ts, today, hm=None):
-    """行情时间戳须为当日交易时段内、不晚于当前时刻、且与当前相差不超过 8 个交易分钟。"""
+    """盘中：行情时间须为当日交易时段内、不晚于当前且相差 ≤8 交易分钟；盘后：只认 15:00 之后刷新的收盘行情。"""
     if not ts or len(ts) != 14 or ts[:8] != today:
         return False
     qhm = int(ts[8:10]) * 100 + int(ts[10:12])
+    cur = hm if hm is not None else hhmm()
+    if is_after_hours(cur):
+        return 1500 <= qhm <= cur + 1
     if not is_trading_session(qhm):
         return False
-    cur = hm if hm is not None else hhmm()
     gap = _hm_min(cur) - _hm_min(qhm)
     return -1 <= gap <= 8
 
@@ -609,6 +618,7 @@ def manage_position(st, p, q, ctx):
     dt, today, hm = ctx["dt"], ctx["today"], ctx["hm"]
     cost = p["open_price"]
     price = q["price"]
+    sell_px = price if ctx.get("after_hours") else price * (1 - SLIP)   # 盘后固定价格按收盘价成交，无滑点
     p["high"] = max(float(p.get("high") or cost), price)
     high = p["high"]
     ret = price / cost - 1
@@ -621,7 +631,7 @@ def manage_position(st, p, q, ctx):
         p["armed"] = True
         if at_limit_down:
             return ["跌停排队"]
-        fill = q["open"] if hm <= 940 else price * (1 - SLIP)
+        fill = q["open"] if hm <= 940 else sell_px
         _sell(st, p, p["shares"], fill, "低开跌破 -5% 止损线，开盘离场", today, dt, sl=True,
               extra={"chg": q["chg"]})
         return ["低开止损"]
@@ -629,7 +639,7 @@ def manage_position(st, p, q, ctx):
     if p.get("armed"):
         if at_limit_down:
             return ["跌停排队"]
-        _sell(st, p, p["shares"], price * (1 - SLIP), "止损已触发，执行离场", today, dt, sl=True,
+        _sell(st, p, p["shares"], sell_px, "止损已触发，执行离场", today, dt, sl=True,
               extra={"chg": q["chg"]})
         return ["止损离场"]
     # 3) 硬止损 / 结构破位（开仓时分时前低定死）
@@ -637,18 +647,18 @@ def manage_position(st, p, q, ctx):
         p["armed"] = True
         if at_limit_down:
             return ["跌停排队"]
-        _sell(st, p, p["shares"], price * (1 - SLIP), "跌破 -5% 止损线，纪律离场", today, dt, sl=True,
+        _sell(st, p, p["shares"], sell_px, "跌破 -5% 止损线，纪律离场", today, dt, sl=True,
               extra={"chg": q["chg"]})
         return ["硬止损"]
     if p.get("open_low") and price <= p["open_low"] * 0.985 and price < cost:
         p["armed"] = True
-        _sell(st, p, p["shares"], price * (1 - SLIP), "跌破开仓日低点，承接失效止损", today, dt, sl=True,
+        _sell(st, p, p["shares"], sell_px, "跌破开仓日低点，承接失效止损", today, dt, sl=True,
               extra={"chg": q["chg"]})
         return ["结构止损"]
     # 4) 冲高回落跟踪止盈：不按固定 +4%/+8% 止盈，趋势未破（10 日线上方）就继续拿
     ratio, trig = trailing_ratio(high, cost)
     if ratio and price <= trig:
-        _sell(st, p, p["shares"], price * (1 - SLIP),
+        _sell(st, p, p["shares"], sell_px,
               "冲高回落：最大浮盈%.1f%%后回撤%.1f%%（高点%.2f→%.2f）" % (
                   (high / cost - 1) * 100, ratio * 100, high, price),
               today, dt, extra={"chg": q["chg"]})
@@ -656,14 +666,14 @@ def manage_position(st, p, q, ctx):
     # 4b) 趋势线：曾有过浮盈且已跌破 10 日线 → 趋势结束离场（先于回撤阈值，避免坐过山车）
     ma = (ctx.get("ma10") or {}).get(p["code"])
     if ma and high >= cost * (1 + TRAIL_ON) and ret > 0.005 and price < ma:
-        _sell(st, p, p["shares"], price * (1 - SLIP),
+        _sell(st, p, p["shares"], sell_px,
               "获利后跌破10日线（%.2f）趋势转弱，趋势止盈离场" % ma,
               today, dt, extra={"chg": q["chg"]})
         return ["跌破趋势线止盈"]
     # 5) 主线退潮 + 主力流出
     if p.get("theme") not in ctx["themes_now"] and ret < -0.02 and \
             (ctx["funds"].get(p["code"]) or {}).get("main", 0) < -2e7:
-        _sell(st, p, p["shares"], price * (1 - SLIP), "所属主线退潮且主力大幅流出，主动止损",
+        _sell(st, p, p["shares"], sell_px, "所属主线退潮且主力大幅流出，主动止损",
               today, dt, sl=True, extra={"chg": q["chg"]})
         return ["主线退潮止损"]
     # 6) 时间止损：交易日满 5 天（14:30 后）；站上 10 日线且浮盈可延长到 10 天
@@ -671,7 +681,7 @@ def manage_position(st, p, q, ctx):
     if ma and price >= ma and ret > 0:
         hold_limit = MAX_HOLD_DAYS_TREND
     if p.get("hold_days", 0) >= hold_limit and hm >= 1430:
-        _sell(st, p, p["shares"], price * (1 - SLIP),
+        _sell(st, p, p["shares"], sell_px,
               "持有满 %d 个交易日未达目标且趋势走平，时间止损离场" % hold_limit,
               today, dt, extra={"chg": q["chg"]})
         return ["时间止损"]
@@ -731,7 +741,8 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
     dt = now_bj()
     today = day_key(dt)
     hm = hhmm(dt)
-    trade_now = dt.weekday() < 5 and is_trading_session(hm)
+    after_hours = is_after_hours(hm)
+    trade_now = dt.weekday() < 5 and (is_trading_session(hm) or after_hours)
     st["last_run"] = dt.strftime("%Y-%m-%d %H:%M:%S")
 
     news_score, news_brief = fetch_news()
@@ -782,7 +793,7 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
             except Exception:
                 ma_map[p["code"]] = None
         ctx = {"dt": dt, "today": today, "hm": hm, "themes_now": themes_now,
-               "funds": funds, "ma10": ma_map}
+               "funds": funds, "ma10": ma_map, "after_hours": after_hours}
         for p in list(st["positions"]):
             q = quotes.get(p["code"])
             if not q or q["volume"] <= 0 or not quote_time_ok(q["time"], today, hm):
@@ -799,7 +810,7 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
 
     # 2) 开仓判断：情绪/趋势/赚钱效应只做「降杠杆系数」，不再禁止开仓；可满仓可空仓
     taken = []
-    entry_window = in_entry_window(hm)
+    entry_window = in_entry_window(hm) or after_hours
     day_code = last_trading_day(dt)
     today_picks = [x["code"] for x in (st["marks"].get(day_code) or [])]
     fresh = snap_fresh(snap, dt)
@@ -858,6 +869,8 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
             chg = q["chg"]
             if chg >= (lim_up / q["prev"] - 1) * 100 - 0.4:
                 continue                                   # 已涨停/接近涨停
+            if after_hours and q["price"] >= lim_up * 0.999:
+                continue                                   # 涨停封板：盘后固定价格买入排不到单
             if chg < 0.8 or chg > cap + 0.05:
                 continue                                   # 涨幅额度 ≤ 涨停幅度 1/3，不追半山腰
             if q["price"] < q["vwap"] * 0.995:
@@ -886,7 +899,7 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
             if ma_ok is False:
                 continue                                   # 个股在 10 日线下方不入场
             budget = order_budget(equity, code, min(room, st["cash"] * 0.995), scale)
-            fill = round(c["q"]["price"] * (1 + SLIP), 3)
+            fill = round(c["q"]["price"] * (1 + (0 if after_hours else SLIP)), 3)
             shares = round100(budget / fill)
             if shares < 100:
                 continue
@@ -924,7 +937,7 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
     elif trade_now and hard:
         st["note"] = "；".join(hard) + "，不开新仓"
     elif trade_now and not entry_window:
-        st["note"] = "非开仓窗口（09:35–11:30 / 13:00–14:55）：只跟踪持仓、只减不加"
+        st["note"] = "非交易时段：只跟踪持仓、只减不加"
     # 非交易时段不覆盖当日 note
 
     # 3) 持仓盯市（供前端展示浮盈）
