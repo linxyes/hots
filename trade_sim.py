@@ -1111,6 +1111,9 @@ def scan_hot_setups(st, snap, dt, today, hm, theme_chg, skip_codes=()):
     qs = live_quotes(codes)
     theme_up = {str(t[0] or "") for t in (snap.get("th") or [])[:3]
                 if int(t[1] or 0) >= 60 or theme_chg.get(str(t[0] or ""), 0) > 0}
+    # 连板高度（快照 hn 为 lbc≥2 连板天梯：[名称, 代码, 连板数, ...]）：热榜票也套主线同款连板过滤
+    ladder = {str(r[1]): int(r[2] or 0) for r in (snap.get("hn") or []) if len(r) > 2 and r[1]}
+    max_board = max([int(t[4] or 0) for t in (snap.get("th") or [])[:3]] or [0])
     hits = []
     for code in codes:
         q = qs.get(code)
@@ -1129,6 +1132,9 @@ def scan_hot_setups(st, snap, dt, today, hm, theme_chg, skip_codes=()):
             continue                               # 跌破均价不接；日内回撤 >3% 不追
         if (q.get("amount") or 0) < 5000:
             continue                               # 成交额 ≥5000 万（跟主线同一流动性底线）
+        boards = ladder.get(code, 0)
+        if boards >= 3 or (boards == 2 and max_board <= 3):
+            continue                               # 不做 3 板及以上；最高板不高时不做 2 板（与主线一致，防高位接力）
         ps = _intraday_track(st, code, q, today, hm)
         info = rank[code]
         up = any(cs in theme_up or (theme_chg.get(cs) or 0) > 0 for cs in info["cs"])
@@ -1138,7 +1144,7 @@ def scan_hot_setups(st, snap, dt, today, hm, theme_chg, skip_codes=()):
         hits.append({"code": code, "name": info["n"], "theme": (info["cs"][0] if info["cs"] else ""),
                      "themes": list(info["cs"][:2]), "rank": info["r"], "list": info["lb"],
                      "price": round(px, 2), "chg": round(chg, 2), "setup": "/".join(setups),
-                     "setups": setups, "n_setup": len(setups), "q": q})
+                     "setups": setups, "n_setup": len(setups), "boards": boards, "q": q})
     hits.sort(key=lambda x: (-x["n_setup"], -x["chg"]))
     st["hot_scan"] = {"d": today, "ts": dt.timestamp(), "t": dt.strftime("%H:%M:%S"),
                       "items": [{k: h[k] for k in ("code", "name", "theme", "rank", "list",
@@ -1195,6 +1201,7 @@ def _book_buy(st, c, sc, dt, today, equity, room, scale, logic, slip, risk=None)
         "high": fill, "tp_stage": 0, "boards": c.get("boards") or 0,
         "setups": list(c.get("setups") or []),
         "stop_pct": stop_pct_for(code), "themes": list(c.get("themes") or []),
+        "src": c.get("src") or "main",          # 持仓来源：main=主线常规仓 / hot=热榜游资买点仓
     }
     st["positions"].append(p)
     return p, amount, f
@@ -1312,8 +1319,8 @@ def manage_position(st, p, q, ctx):
     # 盘后固定价格交易/15:00 收盘后按收盘价成交，无滑点
     sell_px = price if (ctx.get("after_hours") or hm >= 1500) else price * (1 - SLIP)
     if price > float(p.get("high") or cost):
-        p["high"] = price
-        p["high_hm"] = hm          # 最高价出现时刻（用于高位停滞判断）
+        p["high"], p["high_hm"], p["high_d"] = price, hm, today
+        # high_hm/high_d：最高价出现时刻与日期（高位停滞只按当日最高时点算）
     high = float(p.get("high") or cost)
     ret = price / cost - 1
     peak = high / cost - 1
@@ -1419,7 +1426,7 @@ def manage_position(st, p, q, ctx):
     if peak >= pp["half_at"] and ret > 0 and vwap and price < vwap * 0.998:
         return [_exit(p["shares"], sell_px,
                       "获利后跌破分时均价（%.3f），承接走弱止盈" % vwap, act="破均价止盈")]
-    hh = p.get("high_hm")
+    hh = p.get("high_hm") if p.get("high_d") == today else None
     if peak >= pp["half_at"] and hh and price < high * 0.99 and _hm_min(hm) - _hm_min(hh) >= STAGNANT_MIN:
         return [_exit(p["shares"], sell_px,
                       "高位停滞%d分钟未创新高且回落，止盈离场" % (_hm_min(hm) - _hm_min(hh)),
@@ -1485,8 +1492,13 @@ def _settle_close_orders(st, quotes, dt, today, hm):
         close = round(float(q["price"]), 2)
         prev = float(q.get("prev") or close)
         if o["side"] == "buy":
-            if len(st["positions"]) >= MAX_POSITIONS:
-                o["status"], o["reason"] = "unfilled", "收盘结算时持仓已满"
+            if len(st["positions"]) >= MAX_POSITIONS + HOT_SLOT_EXTRA:
+                o["status"], o["reason"] = "unfilled", "收盘结算时持仓已满（总上限%d只）" % (MAX_POSITIONS + HOT_SLOT_EXTRA)
+                changed = True
+                continue
+            if o.get("src") != "hot" and sum(1 for x in st["positions"]
+                                             if (x.get("src") or "main") != "hot") >= MAX_POSITIONS:
+                o["status"], o["reason"] = "unfilled", "收盘结算时主线常规仓已满（%d只）" % MAX_POSITIONS
                 changed = True
                 continue
             budget = min(float(o.get("budget") or 0), st["cash"] * 0.995)
@@ -1518,6 +1530,7 @@ def _settle_close_orders(st, quotes, dt, today, hm):
                 "high": close, "tp_stage": 0, "boards": o.get("boards") or 0,
                 "mode": "收盘竞价", "stop_pct": float(o.get("stop_pct") or stop_pct_for(code)),
                 "themes": list(o.get("themes") or [o.get("theme")]),
+                "src": o.get("src") or "main",
             }
             st["positions"].append(rec)
             marks = st.setdefault("marks", {}).setdefault(today, [])
@@ -2002,8 +2015,12 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
             if not q or q["volume"] <= 0 or not quote_time_ok(q["time"], today, hm):
                 continue
             p["hold_days"] = tdays_between(p.get("open_date"), today, archive)
+            # 盘中最高价跟踪：当日买入（T+1 不可卖）也要记录，否则次日移动止盈/保本止损拿不到买入日高点
+            px_now = float(q["price"] or 0)
+            if px_now > float(p.get("high") or 0):
+                p["high"], p["high_hm"], p["high_d"] = px_now, hm, today
             if p["hold_days"] < 1:
-                continue  # T+1：当日买入不可卖
+                continue  # T+1：当日买入不可卖（最高价已在上方更新）
             limit_dn = q["limit_down"] or q["prev"] * (0.8 if p["code"].startswith("30") else 0.9)
             if q["price"] <= limit_dn * 1.001 and not p.get("armed"):
                 continue  # 跌停无法成交（已触发止损的由 manage_position 内部继续尝试）
@@ -2014,7 +2031,6 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
     # 2) 开仓判断：情绪/趋势/赚钱效应只做「降杠杆系数」，不再禁止开仓；可满仓可空仓
     taken = []
     hot_open = []                               # 本轮开仓的热榜游资买点仓位
-    tracked_round = set()                       # 本轮已被主线候选跟踪的代码（热榜扫描跳过，避免同票重复提示）
     entry_window = in_entry_window(hm) or after_hours
     hint_mode = trade_now and (OPEN_HINT_FROM <= hm < ENTRY_START
                                  or (observe_round and OPEN_HINT_FROM <= hm < 950))
@@ -2059,16 +2075,11 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
         au_changed = auction_step(st, snap, archive, quotes, dt, today, hm)
 
     can_enter = trade_now and (entry_window or hint_mode) and (not hard or hint_mode)
-    # 2.5) 热榜票盘中买点扫描（提前到开仓前：命中票同轮可占「游资买点专属仓位」开仓；
-    #      与主线候选池/持仓重复的票跳过，避免同票两份提示/重复跟踪）
-    hot_hits = []
-    if trade_now and dt.weekday() < 5 and HOT_SCAN_FROM <= hm < HOT_SCAN_END and not (1130 <= hm < 1300):
-        hot_hits = scan_hot_setups(st, snap, dt, today, hm, theme_chg,
-                                   skip_codes=set(hold_codes) | {c["code"] for c in cands})
     if (post_close and not hard) or can_enter:
         max_total = equity * min(MAX_TOTAL_PCT, float(reg.get("pos_pct") or 1.0))   # 情绪档位对应的总仓上限（强100%/中性80%/弱50%）
         room = max(0.0, min(st["cash"], max_total - held_value))
-        slot = MAX_POSITIONS - len(st["positions"])
+        slot = MAX_POSITIONS + HOT_SLOT_EXTRA - len(st["positions"])   # 总剩余仓位数（常规 3 + 热榜 3）
+        n_main_held = sum(1 for x in st["positions"] if (x.get("src") or "main") != "hot")
         held_themes = _held_themes(st["positions"])
         cool = st.get("cool") or {}
         max_board = max([int(t[4] or 0) for t in (snap.get("th") or [])[:3]] or [0])
@@ -2085,7 +2096,6 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
             if q["volume"] <= 0 or not quote_time_ok(q["time"], today, hm):
                 continue
             ps = _intraday_track(st, code, q, today, hm)
-            tracked_round.add(code)
             lim_up = q["limit_up"] or q["prev"] * (1.2 if code.startswith("30") else 1.1)
             cap = (lim_up / q["prev"] - 1) * 100 * CHASE_RATIO if q.get("prev") else 3.3
             chg = q["chg"]
@@ -2125,6 +2135,14 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
             c["setups"] = setups
             rec.append((entry_score(c), c, c["theme"]))
         rec.sort(key=lambda x: rec_key(x[0], x[1]))
+
+        # 2.5) 热榜票盘中买点扫描（放在 rec 之后：只跳过持仓/今日已买/已进主线推荐 rec 的票，
+        #      不再把整个主线候选池（cands 含被过滤掉的跟风票）都跳过——避免热榜通道被白占）
+        hot_hits = []
+        if trade_now and dt.weekday() < 5 and HOT_SCAN_FROM <= hm < HOT_SCAN_END and not (1130 <= hm < 1300):
+            hot_hits = scan_hot_setups(
+                st, snap, dt, today, hm, theme_chg,
+                skip_codes=set(hold_codes) | set(today_picks) | {c["code"] for sc, c, _th in rec})
 
         # 模拟盘可执行候选（ranked）：在推荐候选基础上再排除已持仓、当日已买、止损冷却期
         ranked = [(sc, c, th) for sc, c, th in rec
@@ -2195,8 +2213,10 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
                 held_themes.update(o.get("themes") or [o.get("theme")])
             room = max(0.0, room - sum(float(o.get("budget") or 0) for o in pending_buys))
             qn = []
+            main_pending = sum(1 for o in pending_buys if (o.get("src") or "main") != "hot")
             for sc, c, theme in ranked:
-                if len(taken) + len(pending_buys) >= slot or room < 10000:
+                if (len(st["positions"]) + len(pending_buys) >= MAX_POSITIONS + HOT_SLOT_EXTRA
+                        or n_main_held + main_pending >= MAX_POSITIONS or room < 10000):
                     break
                 c_themes = list(c.get("themes") or [theme])
                 if held_themes & set(c_themes):
@@ -2217,9 +2237,11 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
                      "setups": list(c.get("setups") or []),
                      "logic": entry_reason(c, reg), "budget": round(budget, 2),
                      "stop_pct": stop_pct_for(code), "bid_price": round(lu, 2),
+                     "src": "main",
                      "at": dt.strftime("%H:%M:%S"), "status": "pending"}
                 st.setdefault("close_orders", []).append(o)
                 pending_buys.append(o)
+                main_pending += 1
                 qn.append("%s（涨停价%.2f）" % (c["name"], lu))
                 held_themes.update(c_themes)
                 room = max(0.0, room - budget)
@@ -2251,9 +2273,10 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
                 if ths and held_themes & set(ths):
                     continue
                 c = {"code": code, "name": h["name"], "theme": (ths[0] if ths else "热榜"),
-                     "themes": ths, "q": h["q"], "boards": 0, "setups": list(h["setups"]),
+                     "themes": ths, "q": h["q"], "boards": int(h.get("boards") or 0),
+                     "setups": list(h["setups"]),
                      "main": 0, "strength": 0, "rank": 99, "layer": "热榜", "theme_rank": 99,
-                     "layer_order": 1}                    # 热榜票来自人气榜前60，视同人气层（关注度达标）
+                     "layer_order": 1, "src": "hot"}       # 热榜票来自人气榜前100，视同人气层（关注度达标）
                 rec, amount, f = _book_buy(st, c, entry_score(c), dt, today, equity, room, scale,
                                            hot_reason(h, reg), 0 if after_hours else SLIP,
                                            risk=hot_risk(h))
@@ -2268,10 +2291,12 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
                 room -= amount + f
                 held_value += amount
 
-        # 主线候选：热榜买点先开后，按剩余仓位补足（常规不超过 3 只；与热榜买点合计最多 6 只）
-        slot = max(0, min(MAX_POSITIONS, MAX_POSITIONS + HOT_SLOT_EXTRA - len(st["positions"])))
+        # 主线候选：热榜买点先开后，按剩余仓位补足；常规主线仓独立计数 ≤ MAX_POSITIONS(3)，
+        # 热榜票不占用主线配额（热榜票先开 1 只时主线仍可开满 3 只，总 4 只；合计最多 6 只）
+        main_open = 0
         for sc, c, theme in ranked:
-            if len(taken) >= slot or room < 10000:
+            if (len(st["positions"]) >= MAX_POSITIONS + HOT_SLOT_EXTRA
+                    or n_main_held + main_open >= MAX_POSITIONS or room < 10000):
                 break
             c_themes = list(c.get("themes") or [theme])
             if held_themes & set(c_themes):
@@ -2284,6 +2309,7 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
                 rec["theme"] = theme
             rec["themes"] = c_themes
             taken.append(rec)
+            main_open += 1
             today_picks.append(rec["code"])
             held_themes.update(c_themes)
             room -= amount + f
@@ -2306,6 +2332,9 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
             pass                                # 收盘集合竞价申报已写入 note，不覆盖
         elif slot <= 0 or room < 10000:
             st["note"] = "仓位已满（持仓%d只），不开新仓" % len(st["positions"])
+        elif n_main_held + main_open >= MAX_POSITIONS:
+            st["note"] = "主线常规 %d 仓已满，仅剩热榜游资买点可再加仓（总上限 %d 只），本轮无热榜买点" % (
+                MAX_POSITIONS, MAX_POSITIONS + HOT_SLOT_EXTRA)
         else:
             st["note"] = "未找到同时满足主线/资金/均价/回撤/板块前排的标的，%s%s" % (
                 "空仓等待" if not st["positions"] else "暂不加仓", sc_txt)
