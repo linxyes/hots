@@ -104,9 +104,12 @@ def round100(n):
     return int(n // 100 * 100)
 
 
+TRADE_OPEN, TRADE_CLOSE = 925, 1535  # 开仓/交易窗口：09:25–15:35（含集合竞价与盘后定价时段）
+
+
 def is_trading_session(hm=None):
     hm = hm if hm is not None else hhmm()
-    return (930 <= hm <= 1130) or (1300 <= hm <= 1500)
+    return (TRADE_OPEN <= hm <= 1130) or (1300 <= hm <= TRADE_CLOSE)
 
 
 def quote_time_ok(ts, today, hm=None):
@@ -615,7 +618,7 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
 
     # 2) 开仓判断（严格窗口 + 情绪 + 条件）
     taken = []
-    entry_window = 935 <= hm <= 1420
+    entry_window = TRADE_OPEN <= hm <= TRADE_CLOSE
     day_code = last_trading_day(dt)
     today_picks = [x["code"] for x in (st["marks"].get(day_code) or [])]
     snap_fresh = snap.get("td") == dt.strftime("%m-%d")  # 主线快照必须是当日
@@ -684,13 +687,13 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
     elif not trade_now:
         st["note"] = "非交易时段：仅更新盘面研判与持仓状态，不产生交易"
     elif not entry_window:
-        st["note"] = "非开仓窗口（09:35–14:20）：仅跟踪持仓"
+        st["note"] = "非开仓窗口（09:25–15:35）：仅跟踪持仓"
     elif reg["max_new"] == 0:
         st["note"] = "情绪%s，严格执行空仓纪律，不开新仓" % reg["name"]
     elif not snap_fresh:
         st["note"] = "当日主线快照尚未更新，等待下一轮再评估开仓"
 
-    # 满仓/额度不足时仍有达标好机会：按 TOP3 逐只提示，不开仓（交易时段均适用，每只30分钟内最多一条）
+    # 满仓/额度不足时仍有达标好机会：按 TOP3 逐只提示，不开仓（09:25–15:35 开仓窗口内均适用，每只30分钟内最多一条）
     if trade_now and snap_fresh and ranked and reg["max_new"] > 0 and reg["dt"] < 42 and reg["zbl"] < 35:
         held_v = sum((quotes.get(p["code"], {}).get("price") or p["open_price"]) * p["shares"]
                      for p in st["positions"])
@@ -699,7 +702,8 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
         room2 = max(0.0, min(st["cash"], cap_v - held_v, tot_v * reg["pos_pct"] - held_v))
         slot2 = min(reg["max_new"] - len(today_picks), MAX_POSITIONS - len(st["positions"]))
         if slot2 <= 0 or room2 < 10000:
-            for sc, c, th in [x for x in ranked if x[0] >= 36][:3]:
+            held_now = set(hold_codes) | {r["code"] for r in taken}
+            for sc, c, th in [x for x in ranked if x[0] >= 36 and x[1]["code"] not in held_now][:3]:
                 q = c["q"]
                 recs = st.setdefault("rec_picks", {}).setdefault(today, [])
                 pick = {"code": c["code"], "name": c["name"], "theme": th,
