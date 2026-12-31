@@ -424,25 +424,61 @@ def migrate_alerts(st, quotes=None):
     return st
 
 
-def migrate_recs(st, snap=None):
-    """从历史机会提示回填推荐标的（供热点方向蓝星标注），幂等。"""
-    name_code = {}
+def parse_pick_alert(text):
+    """解析机会提示文案，返回 名称/主题/开仓价/现价涨幅/主力净入/评分。"""
+    m = re.search(r"仍有好机会：([^（]+)（([^）]*)）", text or "")
+    if not m:
+        return None
+    nm, tail = m.group(1).strip(), m.group(2)
+    out = {"name": nm, "theme": "", "price": None, "chg": None, "main": None, "score": None}
+    seg = tail.split("，")
+    if seg:
+        out["theme"] = seg[0].strip()
+    mm = re.search(r"开仓价([\d.]+)", tail)
+    if mm:
+        out["price"] = float(mm.group(1))
+    mm = re.search(r"现价([+-][\d.]+)%", tail)
+    if mm:
+        out["chg"] = float(mm.group(1))
+    mm = re.search(r"主力净入([+-][\d.]+)亿", tail)
+    if mm:
+        out["main"] = float(mm.group(1))
+    mm = re.search(r"评分([\d.]+)", tail)
+    if mm:
+        out["score"] = float(mm.group(1))
+    return out
+
+
+def migrate_recs(st, snap=None, quotes=None):
+    """从历史机会提示回填推荐标的（代码/主题/参考价，供热点方向星标与推荐行展示），幂等。"""
+    name_code, code_theme = {}, {}
     for t in ((snap or {}).get("th") or []):
         for arr in (t[8] if len(t) > 8 else [], t[10] if len(t) > 10 else [],
                     t[14] if len(t) > 14 else [], t[15] if len(t) > 15 else []):
             for r in arr:
                 if len(r) > 6 and r[0] and r[6]:
                     name_code[str(r[0])] = str(r[6])
+                    code_theme.setdefault(str(r[6]), str(t[0]))
+    for it in ((st.get("top3") or {}).get("items") or []):
+        if it.get("name") and it.get("code"):
+            name_code.setdefault(str(it["name"]), str(it["code"]))
+    qmap = {str(k): v for k, v in (quotes or {}).items() if isinstance(v, dict)}
+    for c, q in qmap.items():
+        if q.get("name"):
+            name_code.setdefault(str(q["name"]), c)
+    for nm, c in list((st.get("rec_codebook") or {}).items()):
+        if c:
+            name_code.setdefault(str(nm), str(c))
     year = now_bj().year
     book = st.setdefault("rec_codebook", {})
     recs = st.setdefault("rec_picks", {})
     for a in st.get("alerts", []):
         if a.get("k") != "机会":
             continue
-        m = re.search(r"仍有好机会：([^（]+)（", a.get("s") or "")
-        if not m:
+        info = parse_pick_alert(a.get("s"))
+        if not info:
             continue
-        nm = m.group(1).strip()
+        nm = info["name"]
         tm = re.match(r"(\d\d)-(\d\d) ", a.get("t") or "")
         day = "%04d%s%s" % (year, tm.group(1), tm.group(2)) if tm else day_key(now_bj())
         arr = recs.setdefault(day, [])
@@ -450,11 +486,31 @@ def migrate_recs(st, snap=None):
         if code:
             book[nm] = code
         keys = {code, nm} if code else {nm}
-        for x in arr:
-            if x.get("name") == nm and not x.get("code") and code:
-                x["code"] = code
-        if not any((x.get("code") in keys or x.get("name") == nm) for x in arr):
-            arr.append({"code": code, "name": nm, "t": a.get("t", "")})
+        rec = next((x for x in arr if x.get("code") in keys or x.get("name") == nm), None)
+        if rec is None:
+            rec = {"code": code, "name": nm, "t": a.get("t", "")}
+            arr.append(rec)
+        elif code and not rec.get("code"):
+            rec["code"] = code
+        if not rec.get("t"):
+            rec["t"] = a.get("t", "")
+        # 主题/参考价优先取提示文案，其次按快照板块归属与实时行情补全
+        if info["theme"]:
+            rec["theme"] = info["theme"]
+        elif not rec.get("theme"):
+            rec["theme"] = code_theme.get(code, "")
+        if info["price"] is not None:
+            rec["price"] = info["price"]
+        if info["chg"] is not None:
+            rec["chg"] = info["chg"]
+        if info["main"] is not None:
+            rec["main"] = info["main"]
+        if info["score"] is not None:
+            rec["score"] = info["score"]
+        if not rec.get("theme"):
+            rec["theme"] = code_theme.get(code, "")
+        if rec.get("price") is None and code in qmap:
+            rec["price"] = round(qmap[code].get("price") or 0, 2) or None
     return st
 
 
@@ -490,7 +546,7 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
     codes = list(dict.fromkeys([c for c in hold_codes + cand_hint if re.match(r"^(60|00|30)\d{4}$", c)]))
     quotes = live_quotes(codes)
     migrate_alerts(st, quotes)
-    migrate_recs(st, snap)
+    migrate_recs(st, snap, quotes)
     funds = fm.fetch_funds(list(dict.fromkeys(hold_codes + [c["code"] for c in candidates(snap, quotes, {})])))
     # 同步候选资金
     cands = candidates(snap, quotes, funds)
@@ -617,9 +673,14 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
             for sc, c, th in [x for x in ranked if x[0] >= 36][:3]:
                 q = c["q"]
                 recs = st.setdefault("rec_picks", {}).setdefault(today, [])
-                if not any(x.get("code") == c["code"] for x in recs):
-                    recs.append({"code": c["code"], "name": c["name"],
-                                 "price": q["price"], "t": dt.strftime("%m-%d %H:%M:%S")})
+                pick = {"code": c["code"], "name": c["name"], "theme": th,
+                        "price": q["price"], "chg": round(q["chg"], 2),
+                        "main": round(c["main"] / 1e8, 2), "score": sc}
+                old = next((x for x in recs if x.get("code") == c["code"]), None)
+                if old is None:
+                    old = {"t": dt.strftime("%m-%d %H:%M:%S")}
+                    recs.append(old)
+                old.update(pick)
                 push_alert(st, dt, "机会", "仓位/额度已满（持仓%d只）仍有好机会：%s（%s，开仓价%.2f，现价%+.2f%%，主力净入%+.2f亿，评分%.1f），仅提示不追仓" % (
                     len(st["positions"]), c["name"], th, q["price"], q["chg"], c["main"] / 1e8, sc),
                     "pick:" + c["code"], gap=1800)
