@@ -949,8 +949,8 @@ def auction_step(st, snap, archive, quotes, dt, today, hm, equity, held_value, s
                 rec["name"], fill, lu, rec["amount"] / equity * 100 if equity else 0)
             changed = True
 
-    # 2) 9:15–9:25 竞价评估与申报
-    if AUCTION_START <= hm <= AUCTION_END:
+    # 2) 9:15–9:24:59 竞价评估与申报（9:25 后价格笼子生效，不再申报）
+    if AUCTION_START <= hm < AUCTION_END:
         prev_key = prev_archive_day(archive, today)
         pool = auction_pool(snap, archive, prev_key, quotes)
         today_orders = [o for o in orders if o.get("date") == today]
@@ -1003,8 +1003,8 @@ def auction_step(st, snap, archive, quotes, dt, today, hm, equity, held_value, s
                                p["name"], q["price"], (q["price"] / p["open_price"] - 1) * 100),
                            "auction_sell_" + p["code"])
                 changed = True
-    elif 925 < hm < 930 and not any(o.get("date") == today and o.get("status") in ("filled", "unfilled", "rejected")
-                                    for o in orders):
+    elif 925 <= hm < 930 and not any(o.get("date") == today and o.get("status") in ("filled", "unfilled", "rejected")
+                                     for o in orders):
         st["note"] = "9:25–9:30 撮合等待：此时申报受 ±2% 价格笼子约束，涨停价报单无效，等 9:30 连续竞价"
     return changed
 
