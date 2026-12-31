@@ -742,9 +742,10 @@ def main(out_path="market_latest.json"):
             if k0 < data_day:
                 pkey = k0
     pe = arc_prev.get(pkey) or {}
-    # 竞价高开率：昨日涨停池取 archive 中当前交易日之前最近一个交易日（锚定当前日期，避免盘前开盘啦 day 滞后一天）
+    # 竞价高开率：昨日涨停池 = 数据所属交易日（trade_date）之前最近一个归档交易日；
+    # 周末/节假日快照仍属上一交易日，不能用自然日锚定，否则会把当日涨停池误当「昨日涨停」
     cur_day = NOW()[:10].replace("-", "")
-    anchor_day = max(cur_day, (trade_date or "").replace("-", ""))
+    anchor_day = (trade_date or "").replace("-", "") or data_day or cur_day
     gkey = None
     for k0 in sorted(x for x in arc_prev if len(x) == 8 and x.isdigit()):
         if k0 < anchor_day:
