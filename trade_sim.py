@@ -54,8 +54,8 @@ STOP_COOLDOWN_DAYS = 3      # 止损后 3 个交易日冷却
 MAX_DAILY_STOPS = 2         # 当日止损 2 次后降杠杆
 DD_HALF = 0.05              # 账户回撤 5% 降杠杆
 DD_HALT = 0.12              # 账户回撤 12% 熔断
-OPEN_HINT_FROM = 930                 # 9:30–9:35 开盘观察期：只做机会提示、不自动开仓
-ENTRY_START, ENTRY_END = 935, 1500   # 9:35 起才允许开仓（9:35–9:45 仍校验不破 9:25 竞价开盘价）；含 14:57–15:00 收盘集合竞价
+OPEN_HINT_FROM = 930                 # 9:30–9:36 开盘观察期：只做机会提示、不自动开仓
+ENTRY_START, ENTRY_END = 936, 1500   # 9:36 起才允许开仓（9:36–9:45 仍校验不破 9:25 竞价开盘价）；含 14:57–15:00 收盘集合竞价
 AFTER_START, AFTER_END = 1505, 1530  # 盘后固定价格交易（15:05–15:30，按收盘价成交）
 SNAP_MAX_AGE = 20           # 快照超过 20 分钟视为过期
 TOPN_THEME = 3              # 板块可买池前 3
@@ -152,7 +152,7 @@ def round100(n):
 
 
 def in_entry_window(hm):
-    """开仓窗口：09:35–11:30、13:00–15:00（含 14:57–15:00 收盘集合竞价）。"""
+    """开仓窗口：09:36–11:30、13:00–15:00（含 14:57–15:00 收盘集合竞价）。"""
     return (ENTRY_START <= hm <= 1130) or (1300 <= hm <= ENTRY_END)
 
 
@@ -762,7 +762,7 @@ def manage_position(st, p, q, ctx):
     limit_dn = q.get("limit_down") or (q["prev"] * (0.8 if str(p.get("code", "")).startswith("30") else 0.9))
     at_limit_down = limit_dn > 0 and price <= limit_dn * 1.001
 
-    # 1) 低开破止损（竞价/开盘价直接判，不等 9:35 反弹）；跌停封死只能挂单排队
+    # 1) 低开破止损（竞价/开盘价直接判，不等 9:36 反弹）；跌停封死只能挂单排队
     if q["open"] > 0 and q["open"] / cost - 1 <= STOP_LOSS:
         p["armed"] = True
         if at_limit_down:
@@ -1162,8 +1162,8 @@ def auction_step(st, snap, archive, quotes, dt, today, hm, equity, held_value, s
         if hh.get("concept"):
             st["note"] += "；领涨概念：" + "、".join(
                 "%s%+.1f%%(%d涨停)" % (x["name"], x["chg"], x["zt"]) for x in hh["concept"][:3])
-    elif 930 <= hm < 935:
-        # 9:25–9:30 漏轮时的兜底：9:30 后用开盘价补一条快照（此时量已混入连续竞价，竞价额记 null）
+    elif 930 <= hm < 936:
+        # 9:25–9:30 漏轮时的兜底：9:30–9:36 用开盘价补一条快照（此时量已混入连续竞价，竞价额记 null）
         changed = _freeze_open_snap(st, snap, archive, quotes, dt, today, orders, hm) or changed
     return changed
 
@@ -1221,8 +1221,10 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
     trade_now = dt.weekday() < 5 and (is_trading_session(hm) or after_hours)
     st["last_run"] = dt.strftime("%Y-%m-%d %H:%M:%S")
 
-    # 9:15–9:35 竞价/开盘观察轻量窗口：新闻/外盘/资金流沿用上一轮缓存，避免慢接口拖垮 30 秒轮
-    light = dt.weekday() < 5 and AUCTION_OPEN <= hm < ENTRY_START
+    # 9:35 第一轮全量由工作流置 OPEN_OBSERVE=1：只更新快照做观察提示、不开仓，确保 9:36 第二轮全量跑完再动手
+    observe_round = os.environ.get("OPEN_OBSERVE") == "1"
+    # 9:15–9:36 竞价/开盘观察轻量窗口：新闻/外盘/资金流沿用上一轮缓存，避免慢接口拖垮 30 秒轮
+    light = dt.weekday() < 5 and (AUCTION_OPEN <= hm < ENTRY_START or observe_round)
     if light:
         news_score, news_brief = int(st.get("news_score") or 0), st.get("news_brief") or []
         global_rows = st.get("global_brief") or []
@@ -1255,15 +1257,16 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
     codes = list(dict.fromkeys([c for c in hold_codes + cand_hint + zt_prev + au_hint
                                 if re.match(r"^(60|00|30)\d{4}$", c)]))
     # 全市场竞价宽度（主板+创业板约 4600 只，700 只/批 ≈ 7 次请求，并入开盘啦取的涨停/隔日热点强势候选）：
-    # 9:22 竞价中段一次（避开 9:23 对 30 秒轮的挤压）、9:25–9:30 开盘价定格后一次、9:31 开盘 1 分钟后一次；
-    # 9:25–9:30 与 9:31 两次顺带抓同花顺概念/行业板块榜（2 个请求）判断领涨方向；其余时段只抓约 140 只候选
+    # 三次：9:21–9:23 竞价中段首个成功轮（竞价前）、9:25–9:30 开盘价定格（竞价）、9:32–9:34 开盘满 2 分钟（开盘，行情时间≥9:31:30）；
+    # 区间 + 去重 = 首轮失败/超时下一轮自动补抓；9:25–9:30 与 9:32–9:34 两次顺带抓同花顺概念/行业板块榜判断领涨方向；
+    # 其余时段只抓约 140 只候选
     mk_phase = None
     if dt.weekday() < 5:
-        if hm == 922:
+        if 921 <= hm <= 923:
             mk_phase = "auc"
         elif AUCTION_END <= hm < MKT_OPEN_END:
             mk_phase = "open"
-        elif hm == 931:
+        elif 932 <= hm <= 934:
             mk_phase = "m1"
     mk_done = (st.get("mkt_auc") or {}).get(today) or {}
     if dt.weekday() < 5 and AUCTION_OPEN <= hm < AUCTION_START:
@@ -1271,10 +1274,15 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
     quotes = {}
     if mk_phase and mk_phase not in mk_done:
         full = live_quotes(all_market_codes(), batch=700)
-        if mk_phase == "open" and full:
-            # 9:25 首轮可能还是竞价参考价（开盘价未出）：行情时间未到 9:25 先不记，下一轮重试
+        if mk_phase in ("open", "m1") and full:
+            # 时间门槛：open 需行情时间 ≥9:25（开盘价已出）；m1 需 ≥9:31:30（开盘满 2 分钟）。不满足先不记，下一轮重试
             qt = max((str(q.get("time") or "") for q in full.values()), default="")
-            if not (len(qt) == 14 and qt[:8] == today and qt[8:12] >= "0925"):
+            ok_t = len(qt) == 14 and qt[:8] == today
+            if mk_phase == "open":
+                ok_t = ok_t and qt[8:12] >= "0925"
+            else:
+                ok_t = ok_t and qt[8:14] >= "093130"
+            if not ok_t:
                 full = {}
         if len(full) >= 1000:
             b = market_breadth(full)
@@ -1337,7 +1345,8 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
     # 2) 开仓判断：情绪/趋势/赚钱效应只做「降杠杆系数」，不再禁止开仓；可满仓可空仓
     taken = []
     entry_window = in_entry_window(hm) or after_hours
-    hint_mode = trade_now and OPEN_HINT_FROM <= hm < ENTRY_START
+    hint_mode = trade_now and (OPEN_HINT_FROM <= hm < ENTRY_START
+                                 or (observe_round and OPEN_HINT_FROM <= hm < 940))
     day_code = last_trading_day(dt)
     today_picks = [x["code"] for x in (st["marks"].get(day_code) or [])]
     fresh = snap_fresh(snap, dt)
@@ -1373,9 +1382,9 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
     if not fresh:
         hard.append("当日主线快照已过期")
 
-    # 1.5) 开盘集合竞价：9:15–9:25 评估方向与龙头并 9:24 涨停价申报；9:25–9:35 按开盘价结算
+    # 1.5) 开盘集合竞价：9:15–9:25 评估方向与龙头并 9:24 涨停价申报；9:25–9:36 按开盘价结算/开盘观察
     au_changed = False
-    if dt.weekday() < 5 and AUCTION_OPEN <= hm <= 935:
+    if dt.weekday() < 5 and AUCTION_OPEN <= hm <= 936:
         au_changed = auction_step(st, snap, archive, quotes, dt, today, hm, equity, held_value, scale)
 
     if trade_now and (entry_window or hint_mode) and (not hard or hint_mode):
@@ -1410,7 +1419,7 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
             if hm <= 945 and q["open"] > 0 and q["price"] < q["open"]:
                 continue                                   # 开盘 15 分钟内不破 9:25 竞价开盘价，避免高开低走
             if q["amount"] < 3000 or (not hint_mode and main < 5e6):
-                continue                                   # 流动性+主力净入门槛（9:30–9:35 观察提示期不抓资金流，不校验主力净入）
+                continue                                   # 流动性+主力净入门槛（9:30–9:36 观察提示期不抓资金流，不校验主力净入）
             dd_intraday = (q["high"] - q["price"]) / q["high"] * 100
             if dd_intraday > 3.0:
                 continue
@@ -1424,21 +1433,21 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
 
         ranked.sort(key=lambda x: -x[0])
         if hint_mode:
-            # 9:30–9:35 开盘观察期：只做机会提示，不自动下单（9:35 起由正常开仓规则决定）
+            # 9:30–9:36 开盘观察期：只做机会提示，不自动下单（9:36 起由正常开仓规则决定）
             if ranked:
                 names = "、".join("%s(%s%+.2f%%)" % (c["name"], theme, c["q"]["chg"])
                                  for _, c, theme in ranked[:3])
                 for _, c, theme in ranked[:3]:
                     push_alert(st, dt, "机会",
-                               "开盘观察：%s（%s）进入候选，9:35 起按规则确认（仅提示，不自动下单）" % (
+                               "开盘观察：%s（%s）进入候选，9:36 起按规则确认（仅提示，不自动下单）" % (
                                    c["name"], theme),
                                "open_hint_" + c["code"])
-                st["note"] = "开盘观察(9:30–9:35 仅提示不下单)：%s" % names
+                st["note"] = "开盘观察(9:30–9:36 仅提示不下单)：%s" % names
             else:
-                st["note"] = "开盘观察(9:30–9:35 仅提示不下单)：暂无符合条件标的"
+                st["note"] = "开盘观察(9:30–9:36 仅提示不下单)：暂无符合条件标的"
             m1 = ((st.get("mkt_auc") or {}).get(today) or {}).get("m1")
             if m1:
-                st["note"] += "；9:31 全市场 高开%d/低开%d 涨停%d/跌停%d 中位%+.2f%%" % (
+                st["note"] += "；9:32 全市场 高开%d/低开%d 涨停%d/跌停%d 中位%+.2f%%" % (
                     m1["up"], m1["down"], m1["zt"], m1["dt"], m1["med"])
                 h1 = ((st.get("auc_hot") or {}).get(today) or {}).get("m1") or {}
                 if h1.get("concept"):
@@ -1499,7 +1508,7 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
             st["note"] = "开仓 %s（共%d只，仓位按 2%% 单笔风险反推）%s" % (
                 "、".join(r["name"] for r in taken), len(st["positions"]), sc_txt)
         elif hint_mode:
-            pass                                # 9:30–9:35 开盘观察提示已写入 note，不覆盖
+            pass                                # 9:30–9:36 开盘观察提示已写入 note，不覆盖
         elif after_hours:
             pass                                # 盘后提示已写入 note，不覆盖
         elif slot <= 0 or room < 10000:

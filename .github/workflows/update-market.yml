@@ -84,6 +84,7 @@ jobs:
 
           do_round() {
             QUICK="${1:-0}"
+            TH=$((10#$(TZ=Asia/Shanghai date +%H%M)))
             if [ "$QUICK" = "1" ]; then
               # 集合竞价窗口：跳过全量抓取（耗时 30-90s 会错过 9:24 涨停价申报），只跑交易引擎
               timeout --kill-after=10 60 python3 -u trade_sim.py market_latest.json archive.json trade_state.json 2>&1 | tee -a /tmp/fetch.log
@@ -100,7 +101,12 @@ jobs:
               fi
 
               # 模拟交易引擎：盘中按主线/资金/情绪执行买卖闭环，失败不阻断快照更新
-              timeout --kill-after=10 180 python3 -u trade_sim.py market_latest.json archive.json trade_state.json 2>&1 | tee -a /tmp/fetch.log
+              # 9:35 这一轮全量只更新快照+观察提示（OPEN_OBSERVE=1 禁止开仓），9:36 第二轮全量跑完再按规则开仓
+              if [ "$TH" -eq 935 ]; then
+                OPEN_OBSERVE=1 timeout --kill-after=10 180 python3 -u trade_sim.py market_latest.json archive.json trade_state.json 2>&1 | tee -a /tmp/fetch.log
+              else
+                timeout --kill-after=10 180 python3 -u trade_sim.py market_latest.json archive.json trade_state.json 2>&1 | tee -a /tmp/fetch.log
+              fi
             fi
 
             # 先把抓取产物备份出来，再 reset 到远端最新提交后覆盖回去
@@ -155,7 +161,8 @@ jobs:
               if [ "$HM" -ge 916 ] && [ "$HM" -le 934 ]; then
                 # 09:16–09:34 轻量窗口：只跑交易引擎（不抓全量快照），30 秒一轮。
                 # 覆盖 9:20:00–9:24:59 不可撤单期竞价机会提示/隔夜止损判断、9:25–9:27 按开盘价结算、
-                # 9:30–9:35 开盘观察提示（只提示不下单）；09:35 起恢复全量抓取+引擎，按规则自动开仓。
+                # 9:30–9:36 开盘观察提示（只提示不下单）；09:35 起恢复全量抓取+引擎：
+                # 9:35、9:36 两轮全量间隔 60 秒（9:35 轮 OPEN_OBSERVE 只提示不下单），9:36 轮起按规则自动开仓。
                 # 9:16 起进入是为了保证 9:20 前没有在途的全量抓取把竞价窗口挤掉。
                 if do_round 1; then LAST_OK=1; else LAST_OK=0; fi
                 S=$(( 30 - ( $(date +%s) - T0 ) ))
@@ -167,10 +174,17 @@ jobs:
               NOW=$(date +%s)
               [ "$NOW" -ge "$END" ] && break
               if [ "$LAST_OK" = "1" ]; then
-                S=$(( 180 - ( $(date +%s) - T0 ) ))
+                QH0=$((10#$(TZ=Asia/Shanghai date -d "@$T0" +%H%M)))
+                if [ "$QH0" -eq 935 ]; then
+                  # 9:35 首轮全量后间隔缩到 60 秒：9:36 再跑一轮全量，第二轮引擎才开仓（ENTRY_START=936）
+                  S=$(( 60 - ( $(date +%s) - T0 ) ))
+                else
+                  S=$(( 180 - ( $(date +%s) - T0 ) ))
+                fi
               else
                 S=60
               fi
+              [ "$S" -lt 0 ] && S=0
               [ "$S" -gt 0 ] && sleep "$S"
             done
             exit 0
