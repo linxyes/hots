@@ -344,7 +344,7 @@ al.slice(-160).forEach(function(a){var d=dk(a.t);(byDay[d]||(byDay[d]=[])).push(
 if(st.prebase&&st.prebase.s&&!al.some(function(a){return a.k==='盘前'&&a.s===st.prebase.s;})){var pd=dk(st.prebase.t);(byDay[pd]||(byDay[pd]=[])).push(st.prebase);}
 var alh='';
 Object.keys(byDay).sort().reverse().forEach(function(d){var arr=byDay[d].slice().sort(function(x,y){return String(x.t||'').localeCompare(String(y.t||''))}).reverse();
-alh+='<div class="taday">'+esc(d.slice(4,6)+'-'+d.slice(6))+'</div>'+arr.map(function(a){var k=a.k||'变动',cls=(k==='机会'||k==='竞价机会'||k==='竞价打板'||k==='成交')?'rec':(k==='情绪'?'weak':(k==='持仓'||k==='隔夜止损'?'risk':'pm'));return '<div class="ta '+cls+'"><span class="tat">'+esc(a.t||'')+'</span><span class="tak">'+esc(k)+'</span><span class="tas">'+esc(a.s||'')+'</span></div>';}).join('');});
+alh+='<div class="taday">'+esc(d.slice(4,6)+'-'+d.slice(6))+'</div>'+arr.map(function(a){var k=a.k||'变动',cls=(k==='机会'||k==='竞价机会'||k==='竞价打板'||k==='成交')?'rec':(k==='情绪'?'weak':(k==='持仓'||k==='隔夜止损'||k==='风险'||k==='炸板'?'risk':'pm'));return '<div class="ta '+cls+'"><span class="tat">'+esc(a.t||'')+'</span><span class="tak">'+esc(k)+'</span><span class="tas">'+esc(a.s||'')+'</span></div>';}).join('');});
 h+='<div class="tal" id="talert">'+alh+'</div>';
 }else h+='<div class="tlogic">暂无提示</div>';
 $('tbox').innerHTML=h;fitAlerts();

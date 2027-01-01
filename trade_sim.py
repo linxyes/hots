@@ -646,6 +646,7 @@ def fresh_state():
         "intraday": {}, "hot_scan": {},
         "review_stats": {}, "dragon": {},
         "status": {}, "chg_state": {}, "chg_cool": {}, "anom_day": {},
+        "zb_watch": {}, "zb_emo_warn": {},
         "prebase_day": "", "prebase": {},
         "regime": "盘前待开", "last_run": "", "note": "", "ver": STATE_VER,
     }
@@ -1133,6 +1134,9 @@ MIN_ANOMALY_STALL_VOL = 2.5   # 放量滞涨：近 3 分钟均量 / 此前 10 �
 MIN_ANOMALY_STALL_R3 = 0.3    # 放量滞涨：近 3 分钟涨幅上限（%，下限 -0.5%）
 MIN_ANOMALY_GAP = {"dive": 1200, "low": 1800, "stall": 1800}   # 同票同类型最短提示间隔（秒）
 WATCH_ANOMALY_DAILY_MAX = 15  # 观察票异动提示每日上限（持仓不限量，仅按类型冷却）
+USE_ZB_ALERT = os.environ.get("ZB_ALERT", "1") != "0"   # 炸板/回封/炸板率风险提示开关（ZB_ALERT=0 关闭）
+ZB_POS_SCALE = 0.5            # 当日曾炸板票自动开仓的仓位系数（其他买点也减半；尾盘突袭/收盘竞价仍只提示不买）
+ZB_EMO_MIN_N = 20             # 炸板率降仓提示的最小样本（涨停+炸板家数，避免开盘样本太少误报）
 _MIN_CACHE = {}      # {code: {"date": YYYYMMDD, "mins": [[hm,px,cumvol手,cumamt元],...]}}（每轮进程内缓存）
 _KVOL_CACHE = {}     # {code: 近5日平均每分钟成交量(手)}
 
@@ -1550,6 +1554,9 @@ def zb_break_set(snap, today):
     if not td or not str(today).endswith(td):
         return set()
     out = {str(c) for c in (snap.get("zbp") or []) if c}
+    for c in (snap.get("zbt") or {}):
+        if c:
+            out.add(str(c))
     for r in (snap.get("fb") or []):
         try:
             if len(r) > 3 and r[1] and int(r[3] or 0) >= 1:
@@ -1563,6 +1570,150 @@ def zb_break_set(snap, today):
         except (TypeError, ValueError):
             pass
     return out
+
+
+def zb_time_map(snap, today):
+    """当日曾炸板代码→炸板时间(HHMMSS int)；快照非当日或无 zbt 时返回空 dict。"""
+    td = str((snap or {}).get("td") or "").replace("-", "")
+    if not td or not str(today).endswith(td):
+        return {}
+    out = {}
+    for c, t in ((snap or {}).get("zbt") or {}).items():
+        try:
+            out[str(c)] = int(t)
+        except (TypeError, ValueError):
+            pass
+    return out
+
+
+def zb_time_txt(t):
+    """HHMMSS int → 'HH:MM'；无效返回空串。"""
+    try:
+        s = str(int(t)).zfill(6)
+        return "%s:%s" % (s[:2], s[2:4])
+    except (TypeError, ValueError):
+        return ""
+
+
+def at_limit_up(code, q):
+    """实时行情是否封在涨停价（容差 0.1%）。"""
+    px = float((q or {}).get("price") or 0)
+    prev = float((q or {}).get("prev") or 0)
+    lu = float((q or {}).get("limit_up") or 0)
+    if lu <= 0 and prev > 0:
+        lu = round(prev * (1.2 if str(code).startswith("30") else 1.1), 2)
+    return lu > 0 and px >= lu * 0.999
+
+
+def zb_pos_scale(scale, zb):
+    """当日曾炸板票仓位系数：其他买点统一减半（尾盘突袭/收盘竞价在更早处已只提示不买）。"""
+    return scale * ZB_POS_SCALE if zb else scale
+
+
+def zb_watch_notify(st, dt, today, hm, snap, quotes, extra=()):
+    """盘中炸板/回封提示（只提示不改交易）：跟踪持仓、观察票与当前候选/热榜票，
+    当其在当日炸板池新出现（或回封、再炸板）时写入「风险」提示。同一状态变化只提示一次。"""
+    if not USE_ZB_ALERT or not (930 <= hm <= 1500):
+        return 0
+    zb_set = zb_break_set(snap, today)
+    tmap = zb_time_map(snap, today)
+    names = {}
+    for p in (st.get("positions") or []):
+        c = str(p.get("code") or "")
+        if c:
+            names[c] = p.get("name") or c
+    for c, pv in (st.get("op_prompt") or {}).items():
+        if c.startswith("_"):
+            continue
+        names.setdefault(c, pv.get("name") or c)
+    for item in (extra or ()):
+        try:
+            c, nm = str(item[0]), item[1]
+        except (TypeError, IndexError):
+            continue
+        if c and c not in names:
+            names[c] = nm or c
+    if not names:
+        return 0
+    box = st.get("zb_watch")
+    if not isinstance(box, dict) or box.get("d") != today:
+        box = {"d": today, "codes": {}}
+        st["zb_watch"] = box
+    prev_codes = box.get("codes") if isinstance(box.get("codes"), dict) else {}
+    new_codes, n = {}, 0
+    for code in sorted(names):
+        q = quotes.get(code)
+        if not q or (q.get("volume") or 0) <= 0 or not quote_time_ok(q.get("time"), today, hm):
+            if code in prev_codes:
+                new_codes[code] = prev_codes[code]
+            continue
+        at_lim = at_limit_up(code, q)
+        is_zb = code in zb_set
+        prev = prev_codes.get(code) or {}
+        was_zb, prev_sealed = bool(prev.get("zb")), bool(prev.get("sealed"))
+        nm = names.get(code) or code
+        tt = zb_time_txt(tmap.get(code))
+        wh = ("于%s" % tt) if tt else ""
+        now_txt = "%02d:%02d" % (int(hm) // 100, int(hm) % 100)
+        px, chg = float(q.get("price") or 0), float(q.get("chg") or 0)
+        text = None
+        key = None
+        if is_zb and not was_zb:
+            if at_lim:
+                text = "炸板回封：%s(%s) 曾%s炸板，现已回封涨停（%.2f，%+.2f%%）" % (
+                    nm, code, wh, px, chg)
+                key = "zbw:%s:seal" % code
+            else:
+                text = "炸板：%s(%s) 曾%s炸板，现价%.2f（%+.2f%%）未回封，留意承接" % (
+                    nm, code, wh, px, chg)
+                key = "zbw:%s:open" % code
+        elif is_zb and was_zb:
+            if at_lim and not prev_sealed:
+                text = "炸板回封：%s(%s) %s炸板后重新封板（%.2f，%+.2f%%，%s 回封）" % (
+                    nm, code, wh or "盘中", px, chg, now_txt)
+                key = "zbw:%s:seal" % code
+            elif (not at_lim) and prev_sealed:
+                text = "再次炸板：%s(%s) 封板后再度打开（现价%.2f，%+.2f%%，%s 再开板）" % (
+                    nm, code, px, chg, now_txt)
+                key = "zbw:%s:open2" % code
+        if text and key:
+            al = st.setdefault("alerts", [])
+            prev_last = al[-1] if al else None
+            push_alert(st, dt, "风险", text, key)
+            if al and al[-1] is not prev_last:
+                n += 1
+        new_codes[code] = {"zb": 1 if is_zb else 0, "sealed": 1 if at_lim else 0}
+        if len(new_codes) > 300:
+            break
+    box["codes"] = new_codes
+    return n
+
+
+def zb_emo_alert(st, dt, today, hm, reg, trade_day):
+    """市场炸板率偏高时的降仓提示（只提示，自动仓位系数沿用 zbl>=35→×0.6；每档每日最多一次）。"""
+    if not USE_ZB_ALERT or not trade_day or not (935 <= hm <= 1500) or today != day_key(dt):
+        return 0
+    zt, zb = int(reg.get("zt") or 0), int(reg.get("zb") or 0)
+    if zt + zb < ZB_EMO_MIN_N:
+        return 0
+    zbl = float(reg.get("zbl") or 0)
+    lvl = 2 if zbl >= 45 else 1 if zbl >= 35 else 0
+    if lvl <= 0:
+        return 0
+    box = st.get("zb_emo_warn")
+    if not isinstance(box, dict) or box.get("d") != today:
+        box = {"d": today, "lvl": 0}
+        st["zb_emo_warn"] = box
+    if lvl <= int(box.get("lvl") or 0):
+        return 0
+    if lvl >= 2:
+        txt = "炸板率%.0f%%（涨停%d/炸板%d）≥45%%：炸板偏多，建议明显降仓、暂停追高" % (zbl, zt, zb)
+    else:
+        txt = "炸板率%.0f%%（涨停%d/炸板%d）≥35%%：情绪转弱，自动仓位×0.6，建议控制新开仓、不追高" % (
+            zbl, zt, zb)
+    push_alert(st, dt, "风险", txt, "zb_emo_%d" % lvl)
+    box["lvl"] = lvl
+    return 1
 
 
 def minute_buy_setup(st, code, c, q, hm, today, sector_up=False):
@@ -2099,7 +2250,9 @@ def hot_reason(h, reg):
                 "/".join(h.get("setups") or []), h.get("list") or "", h.get("rank") or 0,
                 "、".join(h.get("themes") or [h.get("theme") or "--"]), h.get("chg") or 0,
                 reg.get("name") or "", int(h.get("n_setup") or 1), hot_risk(h) * 100,
-                HOT_MAX_POS_PCT * 100) + ("；" + tail_note(h["tail"]) if h.get("tail") else ""))
+                HOT_MAX_POS_PCT * 100)
+            + ("；当日曾炸板，自动仓位减半" if h.get("zb") else "")
+            + ("；" + tail_note(h["tail"]) if h.get("tail") else ""))
 
 
 def _book_buy(st, c, sc, dt, today, equity, room, scale, logic, slip, risk=None, max_pct=None):
@@ -2133,6 +2286,7 @@ def _book_buy(st, c, sc, dt, today, equity, room, scale, logic, slip, risk=None,
         "src": c.get("src") or "main",          # 持仓来源：main=主线常规仓 / hot=热榜游资买点仓
         "open_regime": c.get("open_regime") or c.get("regime") or "",
         "open_strength": c.get("open_strength") or c.get("strength") or 0,
+        "zb": 1 if c.get("zb") else 0,          # 当日曾炸板（仓位已按 ZB_POS_SCALE 减半）
     }
     st["positions"].append(p)
     return p, amount, f
@@ -2190,6 +2344,8 @@ def pick_reason(c):
     vr = q.get("vol_ratio") or 0
     if vr >= 2:
         parts.append("量比%.1f" % vr)
+    if c.get("zb"):
+        parts.append("曾炸板")
     return " · ".join(parts)
 
 
@@ -2270,6 +2426,7 @@ def display_pool(st, snap, quotes, dt, today, hm, rec, cands=None):
     h100 = snap.get("h100") or {}
     theme_up = {str(t[0] or "") for t in ths if int(t[1] or 0) >= 60}
     ladder = {str(r[1]): int(r[2] or 0) for r in (snap.get("hn") or []) if len(r) > 2 and r[1]}
+    zbset = zb_break_set(snap, today)
     cmap = {c["code"]: c for c in (cands or [])}
     where = {}
     for ti, t in enumerate(ths):
@@ -2299,6 +2456,8 @@ def display_pool(st, snap, quotes, dt, today, hm, rec, cands=None):
         c["q"] = q
         c["boards"] = c.get("boards") or boards
         c["hot"] = int(h100.get(code) or 0)
+        if code in zbset:
+            c["zb"] = 1
         if w:
             c["strength"] = w["strength"]
             c["rank"] = w["rank"]
@@ -2393,14 +2552,17 @@ def watch_weak_reason(q):
     return "买点结构走弱"
 
 
-def op_prompt_alert(st, dt, today, code, name, theme, q, setups, src="游资买点", first_txt=None):
+def op_prompt_alert(st, dt, today, code, name, theme, q, setups, src="游资买点", first_txt=None,
+                    zb=False):
     """机会/游资买点留痕：不限时间、不限条数；首次命中、涨跌幅明显变化仍符合买点、
-    破位走弱不再满足买点、或出现游资卖点时才追加，避免每轮同质刷屏。"""
+    破位走弱不再满足买点、或出现游资卖点时才追加，避免每轮同质刷屏。
+    zb 为该票当日曾炸板标记：保存在状态里，后续同票买点提示也带「当日曾炸板」标注。"""
     op = st.setdefault("op_prompt", {})
     if op.get("_d") != today:
         op.clear()
     op["_d"] = today
     prev = op.get(code)
+    zb_flag = bool(zb or (prev or {}).get("zb"))
     chg = round(q.get("chg") or 0, 2)
     px = round(q.get("price") or 0, 2)
     su = "/".join(setups or [])
@@ -2442,9 +2604,12 @@ def op_prompt_alert(st, dt, today, code, name, theme, q, setups, src="游资买�
         _tn = tail_note(minute_tail_stats(code, today, hhmm(dt)))
         if _tn:
             txt += "；" + _tn
+    if txt and state == "buy" and zb_flag and "曾炸板" not in txt:
+        txt += "（当日曾炸板）"
     push_alert(st, dt, "机会", txt, "op:" + code)
     op[code] = {"d": today, "chg": chg, "price": px, "setup": su, "state": state,
-                "name": name, "theme": theme or "", "t": dt.strftime("%H:%M")}
+                "name": name, "theme": theme or "", "t": dt.strftime("%H:%M"),
+                "zb": 1 if zb_flag else 0}
     if len([k for k in op if not k.startswith("_")]) > OP_PROMPT_MAX:
         for kk in list(op):
             if not kk.startswith("_") and kk != code:
@@ -2471,11 +2636,13 @@ def flush_op_prompts(st, dt, today, hm, quotes, cands, q_today=None, q_hm=None):
             prefetch_minutes(_mc, today, st, need_vol=False)
     seen = set()
     cands.sort(key=lambda x: -len(x[4] or []))
-    for code, name, theme, q, setups, src, first_txt in cands:
+    for item in cands:
+        code, name, theme, q, setups, src, first_txt = item[:7]
+        zb = bool(item[7]) if len(item) > 7 else False
         if code in seen:
             continue
         seen.add(code)
-        op_prompt_alert(st, dt, today, code, name, theme, q, setups, src, first_txt)
+        op_prompt_alert(st, dt, today, code, name, theme, q, setups, src, first_txt, zb=zb)
     # 本轮不再符合买点但此前提示过的票：检查破位走弱 / 游资卖点
     for code, pv in list((st.get("op_prompt") or {}).items()):
         if code.startswith("_") or code in seen or pv.get("state") in ("weak", "sell"):
@@ -2483,7 +2650,8 @@ def flush_op_prompts(st, dt, today, hm, quotes, cands, q_today=None, q_hm=None):
         q = quotes.get(code)
         if not q or not quote_time_ok(q.get("time"), q_today or today, q_hm if q_hm is not None else hm):
             continue
-        op_prompt_alert(st, dt, today, code, pv.get("name") or code, pv.get("theme") or "--", q, [], "游资买点")
+        op_prompt_alert(st, dt, today, code, pv.get("name") or code, pv.get("theme") or "--", q, [],
+                        "游资买点", zb=bool(pv.get("zb")))
     # 观察票分钟异动（仅仍处于有效买点状态的提示票；持仓票由持仓循环单独提示，避免重复）
     if USE_MINUTE_ALERT and (q_today is None or q_today == today):
         held = {p.get("code") for p in (st.get("positions") or [])}
@@ -2506,7 +2674,8 @@ def entry_reason(c, reg):
                 c["theme_rank"], q.get("open_chg") or 0, q["chg"], q.get("vol_ratio") or 0, main,
                 (q["high"] - q["price"]) / q["high"] * 100 if q["high"] else 0,
                 "首板" if c["boards"] <= 1 else "%d板" % c["boards"],
-                reg["name"]) + ("；" + tail_note(c["tail"]) if c.get("tail") else ""))
+                reg["name"]) + ("；当日曾炸板，自动仓位减半" if c.get("zb") else "")
+            + ("；" + tail_note(c["tail"]) if c.get("tail") else ""))
 
 
 # ---------------- 卖出（分批止盈 / 移动止盈 / 止损 / 低开 / 时间） ----------------
@@ -3551,6 +3720,10 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
             setups = minute_buy_setup(st, code, c, q, hm, today, sector_up=(c["theme"] in theme_up))
             if not setups:
                 continue                                   # 未走出游资六式买点不追（等确认，不买半山腰）
+            if c.get("zb") and "尾盘突袭" in setups:
+                c["zb_late"] = True                        # 当日曾炸板：尾盘突袭仅提示不自动买
+            if "尾盘突袭" in setups:
+                c["tail"] = minute_tail_stats(code, today, hm)   # 尾盘量能/拉速：只记录进文案
             is_bk = any(s in BREAKOUT_SETUPS for s in setups)
             if not is_bk and chg > cap + 0.05:
                 continue                                   # 常规涨幅额度 ≤ 涨停幅度×0.5（主板约5%、20cm约10%）
@@ -3579,11 +3752,13 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
                 skip_codes=set(hold_codes) | set(today_picks) | {c["code"] for sc, c, _th in rec})
 
         for h in hot_hits:
+            _zn = ("（当日曾炸板，仅提示不自动买）" if h.get("zb_late") else
+                   ("（当日曾炸板，自动仓位减半）" if h.get("zb") else ""))
             op_candidates.append((h["code"], h["name"], h["theme"], h["q"], h["setups"],
                                   "热榜买点", "热榜买点：%s(%s) %s·%s榜第%d %.2f(%+.2f%%) [%s]%s" % (
                                       h["name"], h["code"], h["theme"] or "--", h["list"], h["rank"],
-                                      h["price"], h["chg"], h["setup"],
-                                      "（当日曾炸板，仅提示不自动买）" if h.get("zb_late") else "")))
+                                      h["price"], h["chg"], h["setup"], _zn),
+                                  bool(h.get("zb"))))
         # 模拟盘可执行候选（ranked）：在推荐候选基础上再排除已持仓、当日已买、止损冷却期
         ranked = [(sc, c, th) for sc, c, th in rec
                   if c["code"] not in hold_codes and c["code"] not in today_picks
@@ -3601,12 +3776,14 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
             _sp = [(c, th, setups) for sc, c, th in rec if c.get("setups")] + offrank
             for c, th, setups in _sp:
                 _ft = None
-                if c.get("zb") and (c.get("zb_late") or close_auc):
-                    _ft = "游资买点：%s(%s) %s·%s %+.2f%%（当日曾炸板，仅提示不自动买）" % (
+                if c.get("zb"):
+                    _zn = ("（当日曾炸板，仅提示不自动买）" if (c.get("zb_late") or close_auc)
+                           else "（当日曾炸板，自动仓位减半）")
+                    _ft = "游资买点：%s(%s) %s·%s %+.2f%%%s" % (
                         c["name"], c["code"], "/".join(setups or []), c.get("theme") or th or "--",
-                        c["q"].get("chg") or 0)
+                        c["q"].get("chg") or 0, _zn)
                 op_candidates.append((c["code"], c["name"], c.get("theme") or th or "--",
-                                      c["q"], setups, "游资买点", _ft))
+                                      c["q"], setups, "游资买点", _ft, bool(c.get("zb"))))
         if hint_mode:
             # 9:30–9:45 开盘观察期：只做机会提示，不自动下单（9:45 起由正常开仓规则决定）
             if rec:
@@ -3615,8 +3792,9 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
                     for _, c, theme in rec[:3])
                 for _, c, theme in rec:
                     push_alert(st, dt, "机会",
-                               "开盘观察：%s（%s·%s）" % (
-                                   c["name"], theme, "/".join(c.get("setups") or [])),
+                               "开盘观察：%s（%s·%s）%s" % (
+                                   c["name"], theme, "/".join(c.get("setups") or []),
+                                   "（当日曾炸板）" if c.get("zb") else ""),
                                "open_hint_" + c["code"])
                 st["note"] = "开盘观察：%s" % names
             else:
@@ -3719,8 +3897,10 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
                      "themes": ths, "q": h["q"], "boards": int(h.get("boards") or 0),
                      "setups": list(h["setups"]),
                      "main": 0, "strength": 0, "rank": 99, "layer": "热榜", "theme_rank": 99,
-                     "layer_order": 1, "src": "hot"}       # 热榜票来自人气榜前100，视同人气层（关注度达标）
-                rec, amount, f = _book_buy(st, c, entry_score(c), dt, today, equity, room, scale,
+                     "layer_order": 1, "src": "hot",
+                     "zb": 1 if h.get("zb") else 0}        # 热榜票来自人气榜前100，视同人气层（关注度达标）
+                rec, amount, f = _book_buy(st, c, entry_score(c), dt, today, equity, room,
+                                           zb_pos_scale(scale, h.get("zb")),
                                            hot_reason(h, reg), 0 if after_hours else SLIP,
                                            risk=hot_risk(h), max_pct=HOT_MAX_POS_PCT)
                 if not rec:
@@ -3748,7 +3928,8 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
             c_themes = list(c.get("themes") or [theme])
             if held_themes & set(c_themes):
                 continue                                   # 同主线只做一只，且与持仓有任一重叠主线也不叠加（防关联板块集中）
-            rec, amount, f = _book_buy(st, c, sc, dt, today, equity, room, scale,
+            rec, amount, f = _book_buy(st, c, sc, dt, today, equity, room,
+                                       zb_pos_scale(scale, c.get("zb")),
                                        entry_reason(c, reg), 0 if after_hours else SLIP)
             if not rec:
                 continue
@@ -3765,6 +3946,8 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
             held_value += amount
         st["marks"][day_code] = ([{"code": r["code"], "name": r["name"], "logic": r["logic"]} for r in taken]
                                  + (st["marks"].get(day_code) or []))[:20]
+        if any(r.get("zb") for r in taken):
+            scale_notes = list(scale_notes) + ["曾炸板票仓位减半"]
         sc_txt = ("，降杠杆：" + "/".join(scale_notes + total_notes)) if (scale_notes or total_notes) else ""
         if taken:
             st["note"] = "开仓 %s（共%d只）%s" % (
@@ -3805,8 +3988,10 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
                     if not old.get("t"):
                         old["t"] = dt.strftime("%m-%d %H:%M:%S")
                     op_candidates.append((c["code"], c["name"], th, q, c.get("setups") or [],
-                                          "仍有机会", "仍有机会：%s（%s，现价%+.2f%%，主力净入%+.2f亿，评分%.1f）" % (
-                                              c["name"], th, q["chg"], c["main"] / 1e8, sc)))
+                                          "仍有机会", "仍有机会：%s（%s，现价%+.2f%%，主力净入%+.2f亿，评分%.1f）%s" % (
+                                              c["name"], th, q["chg"], c["main"] / 1e8, sc,
+                                              "（当日曾炸板）" if c.get("zb") else ""),
+                                          bool(c.get("zb"))))
     elif trade_now and hard:
         st["note"] = "；".join(hard) + "，不开新仓"
     elif trade_now and not entry_window:
@@ -3836,7 +4021,7 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
         for _sc, _c, _th in _pool:
             if _c.get("setups"):
                 op_candidates.append((_c["code"], _c["name"], _c.get("theme") or _th or "--",
-                                      _c["q"], _c["setups"], "游资买点", None))
+                                      _c["q"], _c["setups"], "游资买点", None, bool(_c.get("zb"))))
         # 收盘后行情时间戳可能刷新到 16:xx，退出检查按行情实际时间核对新鲜度
         _qt = max((str(v.get("time") or "") for v in quotes.values()), default="")
         q_hm_chk = q_hm
@@ -3868,6 +4053,12 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
     # 3.5) 当前研判状态行 + 多维度变动提示（只在变化时追加；非交易日也随最新快照的主线/候选变化留痕）
     if (trade_day and (915 <= hm < 930 or trade_now)) or (not trade_day and quotes):
         update_watch(st, dt, snap, reg, trend, trend_desc, earning, quotes, today)
+    zb_emo_alert(st, dt, today, hm, reg, trade_day)
+    if (trade_day and 930 <= hm <= 1500 and snap.get("td") == dt.strftime("%m-%d")
+            and quotes):
+        # 炸板/回封提示对象：持仓 + 观察票 + 本轮候选/热榜/提示池；只提示，不触发交易
+        zb_watch_notify(st, dt, today, hm, snap, quotes,
+                        extra=[(x[0], x[1]) for x in op_candidates if len(x) >= 2])
     # 3.6) 龙头战法独立观察池（连板天梯 ≥2 板，只提示不自动开仓，与低吸阈值分离）
     if trade_day and 915 <= hm < 1500:
         st["dragon"] = dragon_watch(snap, quotes, today, hm)
@@ -3907,6 +4098,10 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
     st["intraday"] = {k: v for k, v in (st.get("intraday") or {}).items() if v.get("d") == today}
     if (st.get("hot_scan") or {}).get("d") != today:
         st["hot_scan"] = {}
+    if (st.get("zb_watch") or {}).get("d") != today:
+        st["zb_watch"] = {}
+    if (st.get("zb_emo_warn") or {}).get("d") != today:
+        st["zb_emo_warn"] = {}
     # 4.6) 提示记录只留最近 2 天，更早的按日期归入 archive.json 对应快照
     if prune_alerts(st, archive, dt):
         save_json(archive_path, archive)

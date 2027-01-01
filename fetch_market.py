@@ -624,6 +624,7 @@ def compact_market(d):
         "fx": d.get("formula") or "",
         "h100": d.get("h100") or {},              # 同花顺热榜前100（1h/日榜去重取最佳名次）：{代码: 名次}
         "zbp": d.get("zbp") or [],                # 当日曾炸板代码（开盘啦+东财炸板池；仅当日快照有效）
+        "zbt": d.get("zbt") or {},                # 当日曾炸板代码→炸板时间(HHMMSS)：{代码: 时间}
     }
 
 def main(out_path="market_latest.json"):
@@ -754,16 +755,29 @@ def main(out_path="market_latest.json"):
     gap = auction_gap_stats((arc_prev.get(gkey) or {}).get("zt_codes") or pe.get("zt_codes") or [])
     # 当日曾炸板代码（供交易引擎降级“尾盘突袭/收盘竞价”追高）：开盘啦炸板池 + 东财炸板池
     # 开盘啦统计日与快照交易日一致才采用（否则盘前可能拿到上一交易日池）
-    zbp_codes = []
+    zbp_codes, zbt_map = [], {}
     if rf.get("day") and trade_date and rf.get("day") == trade_date:
         try:
-            _, _em_zb = em_pool('getTopicZBPool', 'fbt:asc', zt_ds)
+            _, _em_zb, _em_rows = em_pool('getTopicZBPool', 'fbt:asc', zt_ds, detail=True)
             _em_zb = [str(c) for c in (_em_zb or []) if c]
+            _em_tmap = {}
+            for _x in (_em_rows or []):
+                _c, _f = str(_x.get("c") or ""), _x.get("fbt")
+                if _c and isinstance(_f, (int, float)) and _f > 0:
+                    _em_tmap[_c] = int(_f)
             _kz = kpl_zb_pool() or []
+            _kz_map = {x["c"]: x.get("fbt") for x in _kz}
             _kz_codes = [x["c"] for x in _kz if x.get("fbt") is not None or x["c"] in set(_em_zb)]
             zbp_codes = sorted(set(_em_zb) | set(_kz_codes))
+            for _c in zbp_codes:
+                _t = _kz_map.get(_c) or _em_tmap.get(_c)
+                if _t:
+                    try:
+                        zbt_map[_c] = int(_t)
+                    except (TypeError, ValueError):
+                        pass
         except Exception:
-            zbp_codes = []
+            zbp_codes, zbt_map = [], {}
     kp = {
         "fb": fb_n, "zt": mood.get("zt") if mood.get("zt") is not None else zt_n,
         "dt": rf.get("dt") if rf.get("dt") is not None else mood.get("dt"),
@@ -2025,6 +2039,7 @@ def main(out_path="market_latest.json"):
         "formula": "强度评分(单条满分100) = 席位(展示股中双榜前30，10席封顶/20分) + 涨停(展示股涨停，15家封顶/25分) + 连板高度(展示股连板，7板封顶/10分) + 资金方向(主力合计>0得5分) + 净流入只数(展示股主力为正，15只封顶/15分) + 板块共振(榜单排名5分+涨跌幅15分下跌扣分+全市场涨停5分仅上涨计入+启动加成5分，满分25分)，6因子权重合计100，统计样本=1h热榜100相关 ∪ 双榜前30 ∪ 全市场涨停（不含卡片底部虚线下的跟风票），统一按该样本计算",
         "h100": hot100,
         "zbp": zbp_codes,
+        "zbt": zbt_map,
     }
     data = compact_market(data)
     with open(out_path, "w", encoding="utf-8") as f:
@@ -2300,16 +2315,19 @@ def em_dt_rows(date=None):
     return []
 
 
-def em_pool(ep, sort, date):
-    """东财历史涨停/跌停/炸板池，返回 (家数tc, 代码列表)。失败返回 (None, [])。"""
+def em_pool(ep, sort, date, detail=False):
+    """东财历史涨停/跌停/炸板池，返回 (家数tc, 代码列表)；detail=True 时追加原始明细行。
+    失败返回 (None, [])（detail 时 (None, [], [])）。"""
     u = ('%s%s?ut=%s&dpt=wz.ztzt&Pageindex=0&pagesize=500&sort=%s&date=%s' %
          (EM_ZT_URL, ep, EM_UT, sort, date))
     try:
         d = get(u, headers=EM_HDR, retries=2, timeout=10).json().get('data') or {}
         rows = d.get('pool') or []
+        if detail:
+            return int(d.get('tc') or len(rows)), [str(x.get('c')) for x in rows if x.get('c')], rows
         return int(d.get('tc') or len(rows)), [str(x.get('c')) for x in rows if x.get('c')]
     except Exception:
-        return None, []
+        return (None, [], []) if detail else (None, [])
 
 
 def eod_pools(date):
