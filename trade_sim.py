@@ -1164,8 +1164,23 @@ def fetch_today_minutes(code, today):
     return mins
 
 
-def _avg_vol_per_min(code, today):
-    """近5个已收盘交易日平均每分钟成交量(手)，用于回放重建量比（与回测同口径）。失败返回 None。"""
+def _vpm_store(st, today):
+    """近5日均量按天持久缓存（trade_state.json → st['vpm']）：{d: YYYYMMDD, v: {code: 手/分钟}}，换日清空。"""
+    box = st.get("vpm")
+    if not isinstance(box, dict) or box.get("d") != today or not isinstance(box.get("v"), dict):
+        box = {"d": today, "v": {}}
+        st["vpm"] = box
+    return box["v"]
+
+
+def _avg_vol_per_min(code, today, st=None):
+    """近5个已收盘交易日平均每分钟成交量(手)，用于回放重建量比（与回测同口径）。失败返回 None。
+    传入 st 时按天持久化（换日失效），同一交易日后续轮次不再重复请求日K。"""
+    if st is not None:
+        store = _vpm_store(st, today)
+        if code in store:
+            _KVOL_CACHE[code] = store[code]
+            return store[code]
     if code in _KVOL_CACHE:
         return _KVOL_CACHE[code]
     v = None
@@ -1188,7 +1203,74 @@ def _avg_vol_per_min(code, today):
     except Exception:
         v = None
     _KVOL_CACHE[code] = v
+    if st is not None and v is not None:
+        _vpm_store(st, today)[code] = round(v, 4)
     return v
+
+
+def prefetch_minutes(codes, today, st=None, max_workers=8):
+    """并发预取候选的当日分钟线 + 近5日均量（均量按天持久化到 st['vpm']，当日只抓一次）。
+    只抓本轮缓存里没有的 code；任何单只失败静默忽略，留给 minute_buy_setup 自行降级。"""
+    todo = []
+    store = _vpm_store(st, today) if st is not None else {}
+    for code in dict.fromkeys(str(c) for c in codes if c):
+        mc = _MIN_CACHE.get(code)
+        has_min = mc is not None and mc.get("date") == today
+        has_vpm = code in _KVOL_CACHE or code in store
+        if has_min and has_vpm:
+            continue
+        todo.append(code)
+    if not todo:
+        return
+
+    def _one(code):
+        if fetch_today_minutes(code, today):
+            _avg_vol_per_min(code, today, st)      # 分时拿不到会走降级，不需要均量
+
+    if len(todo) == 1:
+        _one(todo[0])
+        return
+    try:
+        with ThreadPoolExecutor(max_workers=min(max_workers, len(todo))) as ex:
+            list(ex.map(_one, todo))
+    except Exception:
+        pass
+
+
+def _pre_minute_ok(c, q, main, hint_mode, post_close, max_board, today, hm):
+    """分钟级买点判定前的纯读前置过滤（与主线候选循环同口径）：返回 True 才值得抓分时预取。"""
+    code = c["code"]
+    if (q.get("volume") or 0) <= 0 or not quote_time_ok(q.get("time"), today, hm):
+        return False
+    prev = q.get("prev") or 0
+    px = q.get("price") or 0
+    if prev <= 0 or px <= 0:
+        return False
+    lim_up = q.get("limit_up") or prev * (1.2 if code.startswith("30") else 1.1)
+    cap_bk = chg_cap(code, q, True)                # 突破型买点放宽额度（主板7%、20cm12%）
+    chg = q.get("chg") or 0
+    if chg >= (lim_up / prev - 1) * 100 - 0.4:
+        return False                                   # 已涨停/接近涨停
+    if post_close and px >= lim_up * 0.999:
+        return False                                   # 涨停封板：收盘后/盘后提示不纳入追板候选
+    if chg < 0.8 or chg > cap_bk + 0.05:
+        return False                                   # 超过突破型放宽额度（7%/12%）不追
+    if px < (q.get("vwap") or 0) * 0.995:
+        return False                                   # 跌破均价不接
+    if hm <= 1000 and (q.get("open") or 0) > 0 and px < q["open"]:
+        return False                                   # 9:45–10:00 开仓仍要求不破 9:25 竞价开盘价，避免高开低走
+    if c.get("layer_order", 1) > 1:
+        return False                                   # 关注度底线：只做核心层或人气层
+    if (q.get("amount") or 0) < 5000 or (not hint_mode and (main or 0) < 5e6):
+        return False                                   # 流动性+主力净入门槛（观察期不校验主力净入）
+    hi = q.get("high") or px
+    if (hi - px) / hi * 100 > 3.0:
+        return False                                   # 日内回撤 >3% 不追
+    if c.get("boards", 0) >= 3:
+        return False                                   # 不做 3 板及以上
+    if c.get("boards", 0) == 2 and max_board <= 3:
+        return False                                   # 最高板不高时不做 2 板
+    return True
 
 
 def minute_buy_setup(st, code, c, q, hm, today, sector_up=False):
@@ -1203,7 +1285,7 @@ def minute_buy_setup(st, code, c, q, hm, today, sector_up=False):
     if not mins or prev <= 0 or len(mins) < 5:
         ps = _intraday_track(st, code, q, today, hm)        # 降级：原快照近似
         return buy_setup(c, q, hm, ps, sector_up)
-    avgv = _avg_vol_per_min(code, today)
+    avgv = _avg_vol_per_min(code, today, st)
     op = mins[0][1]
     hi = lo = mins[0][1]
     book = {}
@@ -1609,29 +1691,39 @@ def scan_hot_setups(st, snap, dt, today, hm, theme_chg, skip_codes=()):
     # 连板高度（快照 hn 为 lbc≥2 连板天梯：[名称, 代码, 连板数, ...]）：热榜票也套主线同款连板过滤
     ladder = {str(r[1]): int(r[2] or 0) for r in (snap.get("hn") or []) if len(r) > 2 and r[1]}
     max_board = max([int(t[4] or 0) for t in (snap.get("th") or [])[:4]] or [0])
-    hits = []
-    for code in codes:
+
+    def _hot_pass(code):
         q = qs.get(code)
         if not q or (q.get("volume") or 0) <= 0 or not quote_time_ok(q.get("time"), today, hm):
-            continue
+            return None
         prev, px = q.get("prev") or 0, q.get("price") or 0
         vwap, hi = q.get("vwap") or 0, q.get("high") or px
         if prev <= 0 or px <= 0:
-            continue
+            return None
         lim_up = q.get("limit_up") or prev * (1.2 if code.startswith("30") else 1.1)
         chg = q.get("chg") or 0
         std_cap = chg_cap(code, q, False)
         bk_cap = chg_cap(code, q, True)
         if chg < 0.8 or chg > bk_cap + 0.05 or chg >= (lim_up / prev - 1) * 100 - 0.4:
-            continue                               # 涨幅额度：常规按 5%/10%，突破型买点放宽到 7%/12%；不追涨停/接近涨停
+            return None                            # 涨幅额度：常规按 5%/10%，突破型买点放宽到 7%/12%；不追涨停/接近涨停
         if px < vwap * 0.995 or (hi - px) / hi * 100 > 3.0:
-            continue                               # 跌破均价不接；日内回撤 >3% 不追
+            return None                            # 跌破均价不接；日内回撤 >3% 不追
         if (q.get("amount") or 0) < 5000:
-            continue                               # 成交额 ≥5000 万（跟主线同一流动性底线）
+            return None                            # 成交额 ≥5000 万（跟主线同一流动性底线）
         boards = ladder.get(code, 0)
         if boards >= 3 or (boards == 2 and max_board <= 3):
-            continue                               # 不做 3 板及以上；最高板不高时不做 2 板（与主线一致，防高位接力）
-        info = rank[code]
+            return None                            # 不做 3 板及以上；最高板不高时不做 2 板（与主线一致，防高位接力）
+        return q, px, prev, chg, std_cap, bk_cap, boards, rank[code]
+
+    if USE_MINUTE_SETUP and codes:
+        # 并发预取通过前置过滤的热榜票分时 + 均量（均量按天缓存）
+        prefetch_minutes([c for c in codes if _hot_pass(c)], today, st)
+    hits = []
+    for code in codes:
+        r = _hot_pass(code)
+        if not r:
+            continue
+        q, px, prev, chg, std_cap, bk_cap, boards, info = r
         up = any(cs in theme_up or (theme_chg.get(cs) or 0) > 0 for cs in info["cs"])
         setups = minute_buy_setup(st, code, {"code": code}, q, hm, today, sector_up=up)
         if not setups:
@@ -1809,37 +1901,21 @@ def build_rec(st, snap, quotes, dt, today, hm, cands, theme_up, max_board,
     """按统一纯市场可买标准筛出推荐候选 rec 与板块前三之外/offrank 游资买点票。"""
     snap_hot = snap.get("h100") or {}              # 同花顺热榜前100（旧快照无该字段时不启用该门槛）
     rec, offrank = [], []
+    if USE_MINUTE_SETUP and cands:
+        # 先并发预取通过前置过滤候选的当日分钟线 + 均量（均量按天缓存），再逐只回放判定
+        prefetch_minutes([c["code"] for c in cands
+                          if _pre_minute_ok(c, c["q"], c["main"], hint_mode, post_close,
+                                            max_board, today, hm)], today, st)
     for c in cands:
         q, main = c["q"], c["main"]
         code = c["code"]
         if q["volume"] <= 0 or not quote_time_ok(q["time"], today, hm):
             continue
         ps = _intraday_track(st, code, q, today, hm)
-        lim_up = q["limit_up"] or q["prev"] * (1.2 if code.startswith("30") else 1.1)
-        cap = chg_cap(code, q, False)              # 常规涨幅额度（主板约5%、20cm约10%）
-        cap_bk = chg_cap(code, q, True)            # 突破型买点放宽额度（主板7%、20cm12%）
-        chg = q["chg"]
-        if chg >= (lim_up / q["prev"] - 1) * 100 - 0.4:
-            continue                                   # 已涨停/接近涨停
-        if post_close and q["price"] >= lim_up * 0.999:
-            continue                                   # 涨停封板：收盘后/盘后提示不纳入追板候选
-        if chg < 0.8 or chg > cap_bk + 0.05:
-            continue                                   # 超过突破型放宽额度（7%/12%）不追；常规/突破型区分在买点确认后
-        if q["price"] < q["vwap"] * 0.995:
-            continue                                   # 跌破均价不接
-        if hm <= 1000 and q["open"] > 0 and q["price"] < q["open"]:
-            continue                                   # 9:45–10:00 开仓仍要求不破 9:25 竞价开盘价，避免高开低走
-        if c.get("layer_order", 1) > 1:
-            continue                                   # 关注度底线：只做核心层（涨停基因/双榜前30）或人气层（热榜相关），剔除纯涨幅/资金榜冷门票
-        if q["amount"] < 5000 or (not hint_mode and main < 5e6):
-            continue                                   # 流动性+主力净入门槛（≥5000 万；观察期不抓资金流，不校验主力净入）
-        dd_intraday = (q["high"] - q["price"]) / q["high"] * 100
-        if dd_intraday > 3.0:
+        if not _pre_minute_ok(c, q, main, hint_mode, post_close, max_board, today, hm):
             continue
-        if c["boards"] >= 3:
-            continue                                   # 不做 3 板及以上
-        if c["boards"] == 2 and max_board <= 3:
-            continue                                   # 最高板不高时不做 2 板
+        chg = q["chg"]
+        cap = chg_cap(code, q, False)              # 常规涨幅额度（主板约5%、20cm约10%）
         setups = minute_buy_setup(st, code, c, q, hm, today, sector_up=(c["theme"] in theme_up))
         if not setups:
             continue                                   # 未走出游资六式买点不追（等确认，不买半山腰）
@@ -3087,37 +3163,21 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
         snap_hot = snap.get("h100") or {}              # 同花顺热榜前100（旧快照无该字段时不启用该门槛）
         rec = []
         offrank = []      # 命中游资买点但不在板块可买池前 3：只进提示记录，不进候选/不开仓
+        if USE_MINUTE_SETUP and cands:
+            # 先并发预取通过前置过滤候选的当日分钟线 + 均量（均量按天缓存），再逐只回放判定
+            prefetch_minutes([c["code"] for c in cands
+                              if _pre_minute_ok(c, c["q"], c["main"], hint_mode, post_close,
+                                                max_board, today, hm)], today, st)
         for c in cands:
             q, main = c["q"], c["main"]
             code = c["code"]
             if q["volume"] <= 0 or not quote_time_ok(q["time"], today, hm):
                 continue
             ps = _intraday_track(st, code, q, today, hm)
-            lim_up = q["limit_up"] or q["prev"] * (1.2 if code.startswith("30") else 1.1)
-            cap = chg_cap(code, q, False)              # 常规涨幅额度（主板约5%、20cm约10%）
-            cap_bk = chg_cap(code, q, True)            # 突破型买点放宽额度（主板7%、20cm12%）
-            chg = q["chg"]
-            if chg >= (lim_up / q["prev"] - 1) * 100 - 0.4:
-                continue                                   # 已涨停/接近涨停
-            if post_close and q["price"] >= lim_up * 0.999:
-                continue                                   # 涨停封板：收盘后/盘后提示不纳入追板候选
-            if chg < 0.8 or chg > cap_bk + 0.05:
-                continue                                   # 超过突破型放宽额度（7%/12%）不追；常规/突破型区分在买点确认后
-            if q["price"] < q["vwap"] * 0.995:
-                continue                                   # 跌破均价不接
-            if hm <= 1000 and q["open"] > 0 and q["price"] < q["open"]:
-                continue                                   # 9:45–10:00 开仓仍要求不破 9:25 竞价开盘价，避免高开低走
-            if c.get("layer_order", 1) > 1:
-                continue                                   # 关注度底线：只做核心层（涨停基因/双榜前30）或人气层（热榜相关），剔除纯涨幅/资金榜冷门票
-            if q["amount"] < 5000 or (not hint_mode and main < 5e6):
-                continue                                   # 流动性+主力净入门槛（≥5000 万；9:30–9:45 观察提示期不抓资金流，不校验主力净入）
-            dd_intraday = (q["high"] - q["price"]) / q["high"] * 100
-            if dd_intraday > 3.0:
+            if not _pre_minute_ok(c, q, main, hint_mode, post_close, max_board, today, hm):
                 continue
-            if c["boards"] >= 3:
-                continue                                   # 不做 3 板及以上
-            if c["boards"] == 2 and max_board <= 3:
-                continue                                   # 最高板不高时不做 2 板
+            cap = chg_cap(code, q, False)              # 常规涨幅额度（主板约5%、20cm约10%）
+            chg = q["chg"]
             setups = minute_buy_setup(st, code, c, q, hm, today, sector_up=(c["theme"] in theme_up))
             if not setups:
                 continue                                   # 未走出游资六式买点不追（等确认，不买半山腰）
