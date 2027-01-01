@@ -174,31 +174,34 @@ def drop_today_alerts(st, dt):
     return n
 
 
+def alert_in_window(t, now=None):
+    """提示时间是否落在工作日 08:00–16:00 活动窗口（跨年按 MM-DD 相对当前时间回推年份）。"""
+    m = re.search(r"(\d\d)-(\d\d) (\d\d):(\d\d)", str(t or ""))
+    if not m:
+        return False
+    mm, dd, hh, mi = (int(x) for x in m.groups())
+    if not (ALERT_WIN_START <= hh * 100 + mi <= ALERT_WIN_END):
+        return False
+    n = now or now_bj()
+    y = n.year - 1 if (mm, dd) > (n.month, n.day) else n.year
+    try:
+        return datetime(y, mm, dd, tzinfo=TZ).weekday() < 5
+    except ValueError:
+        return False
+
+
 def drop_out_of_window_alerts(st, dt):
-    """清理当日落在 08:00–16:00 活动窗口之外的提示（周末整日清理），
-    保留窗口内已留痕的盘前/主线/候选等热点方向变化提示。返回清理条数。"""
+    """所有提示记录统一限制在交易日（工作日）08:00–16:00 窗口内，不限当日：
+    超窗（含周末整日、00:00–07:59、16:01–23:59）的历史残留一并移除。
+    窗口内已留痕的盘前/主线/候选等热点方向变化提示保留。返回清理条数。"""
     pre = dt.strftime("%m-%d ") + ""
     al = st.get("alerts") or []
-    weekend = dt.weekday() >= 5
-    kept, n = [], 0
-    for a in al:
-        t = str(a.get("t") or "")
-        if t.startswith(pre):
-            if weekend:
-                n += 1
-                continue
-            try:
-                hm = int(t[6:8]) * 100 + int(t[9:11])
-            except (ValueError, IndexError):
-                hm = -1
-            if not (ALERT_WIN_START <= hm <= ALERT_WIN_END):
-                n += 1
-                continue
-        kept.append(a)
+    kept = [a for a in al if alert_in_window(a.get("t") or "", dt)]
+    n = len(al) - len(kept)
     if n:
         st["alerts"] = kept
     pb = st.get("prebase")
-    if weekend and isinstance(pb, dict) and str(pb.get("t") or "").startswith(pre):
+    if dt.weekday() >= 5 and isinstance(pb, dict) and str(pb.get("t") or "").startswith(pre):
         st["prebase"] = None
     return n
 
@@ -3595,6 +3598,57 @@ def _freeze_open_snap(st, snap, archive, quotes, dt, today, orders, hm):
     return False
 
 
+def refresh_display_offwindow(st, snap, dt, state_path):
+    """活动窗口外（含周末/盘后）：只按网站最新快照刷新机会/热点方向展示卡片与快照时间。
+    内容与时间都跟随最新快照；提示记录、持仓/资产/研判/note/status 一律不动，
+    模拟交易模块仍严格只在交易日 08:00–16:00 变化。返回展示是否有变化。"""
+    today = day_key(dt)
+    _m = re.match(r"^(\d\d)-(\d\d)$", str(snap.get("td") or ""))
+    q_today = today
+    if _m:
+        mm, dd = int(_m.group(1)), int(_m.group(2))
+        qy = dt.year - 1 if (mm, dd) > (dt.month, dt.day) else dt.year
+        q_today = "%04d%02d%02d" % (qy, mm, dd)
+    # 窗口外展示按活动窗口末刻 16:00 口径判定收盘行情与买点（新浪收盘行情常标 16:15，
+    # 与 15:30–16:00 展示窗口同口径；不改实盘 quote_time_ok 的新鲜度纪律）
+    q_hm = ALERT_WIN_END
+    cand_hint = []
+    for t in (snap.get("th") or [])[:4]:
+        for arr in (t[8] or [], t[10] or [], t[14] if len(t) >= 16 else [], t[15] if len(t) >= 16 else []):
+            cand_hint.extend(str(r[6] or "") for r in arr if len(r) > 6)
+    codes = list(dict.fromkeys(c for c in cand_hint if c and re.match(r"^(60|00|30)\d{4}$", c)))
+    quotes = live_quotes(codes) if codes else {}
+    if not quotes:
+        return False
+    work = json.loads(json.dumps(st))        # 隔离：分钟回放/跟踪簿等中间状态不落盘
+    _codes0 = [c["code"] for c in candidates(snap, quotes, {})]
+    try:
+        funds = fm.fetch_funds(list(dict.fromkeys(_codes0))) if _codes0 else {}
+    except Exception:
+        funds = {}
+    cands = candidates(snap, quotes, funds)
+    zbset = zb_break_set(snap, q_today)
+    if zbset:
+        for c in cands:
+            if c["code"] in zbset:
+                c["zb"] = 1
+    theme_up = {str(t[0] or "") for t in (snap.get("th") or [])[:4] if int(t[1] or 0) >= 60}
+    ladder = {str(r[1]): int(r[2] or 0) for r in (snap.get("hn") or []) if len(r) > 2 and r[1]}
+    max_board = max([int(t[4] or 0) for t in (snap.get("th") or [])[:4]] or [0])
+    _rec, _off = build_rec(work, snap, quotes, dt, q_today, q_hm, cands, theme_up,
+                           max_board, hint_mode=False, post_close=True)
+    _pool = display_pool(work, snap, quotes, dt, today, q_hm, _rec, cands)
+    old = json.dumps([st.get("top3"), st.get("theme_top3")], ensure_ascii=False, sort_keys=True)
+    write_display_top(work, snap, _pool, dt, cands, star_day=q_today)
+    new = json.dumps([work.get("top3"), work.get("theme_top3")], ensure_ascii=False, sort_keys=True)
+    if old == new:
+        return False
+    for k in ("top3", "theme_top3", "top_stars"):
+        st[k] = work[k]
+    save_json(state_path, st)
+    return True
+
+
 def run(snap_path="market_latest.json", archive_path="archive.json", state_path=STATE_PATH):
     global _ALERT_TRADE_DAY
     snap = load_json(snap_path, {})
@@ -3610,7 +3664,15 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
         st = load_json(state_path, None) or fresh_state()
         _n = drop_non_trade_state(st, dt, state_path)
         if _n:
-            print("[%s] 窗口外：清理当日 08:00–16:00 之外的残留提示" % dt.strftime("%m-%d %H:%M"), flush=True)
+            print("[%s] 窗口外：清理 08:00–16:00 之外的残留提示" % dt.strftime("%m-%d %H:%M"), flush=True)
+        # 展示层跟随网站最新快照（内容与时间），提示/持仓/资产/研判仍锁在活动窗口内
+        if snap.get("th"):
+            try:
+                if refresh_display_offwindow(st, snap, dt, state_path):
+                    print("[%s] 窗口外：机会/热点方向展示已跟随最新快照 %s（不写提示/不改交易状态）"
+                          % (dt.strftime("%m-%d %H:%M"), snap.get("u") or "--"), flush=True)
+            except Exception as e:
+                print("[%s] 窗口外展示刷新失败（保留原状）：%s" % (dt.strftime("%m-%d %H:%M"), e), flush=True)
         return st
     # 概念/行业板块实时涨跌幅（用于游资卖点：板块走强个股掉队 / 板块退潮）
     theme_chg = {}
@@ -3626,6 +3688,7 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
         st.setdefault(k, v)
     st["ver"] = STATE_VER
     st.pop("alert_cleared_day", None)   # 交易日恢复合并（清除非交易日清理标记）
+    drop_out_of_window_alerts(st, dt)   # 提示记录统一只留交易日 08:00–16:00，含历史残留
     migrate_fees(st)
 
     after_hours = is_after_hours(hm)

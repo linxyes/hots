@@ -32,18 +32,31 @@ def alert_hm(t):
     return int(m.group(1)) * 100 + int(m.group(2)) if m else -1
 
 
+def alert_in_window(t, now):
+    """提示是否落在交易日（工作日）08:00–16:00；超窗或周末记录一律不合回。"""
+    m = re.search(r"(\d\d)-(\d\d) (\d\d):(\d\d)", t or "")
+    if not m:
+        return False
+    mm, dd, hh, mi = (int(x) for x in m.groups())
+    if not (800 <= hh * 100 + mi <= 1600):
+        return False
+    y = now.year - 1 if (mm, dd) > (now.month, now.day) else now.year
+    try:
+        return datetime.datetime(y, mm, dd, tzinfo=now.tzinfo).weekday() < 5
+    except ValueError:
+        return False
+
+
 def dedupe_alerts(a, b, drop_day=None):
     now = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8)))
-    drop_weekend = bool(drop_day and datetime.datetime.strptime(drop_day, "%Y%m%d").weekday() >= 5)
     out, seen = [], set()
     for lst in (a or [], b or []):
         for x in lst:
             if not isinstance(x, dict):
                 continue
-            if drop_day and alert_day(x.get("t") or "", now) == drop_day:
-                # 本轮已清理当日 08:00–16:00 之外的提示：窗口内留痕保留，超窗（周末整日）不合回来
-                if drop_weekend or not (800 <= alert_hm(x.get("t") or "") <= 1600):
-                    continue
+            # 提示记录统一限制在工作日 08:00–16:00（含历史与周末），防止超窗旧提示合回来
+            if not alert_in_window(x.get("t") or "", now):
+                continue
             k = (x.get("t"), x.get("k"), x.get("s"))
             if k in seen:
                 continue
