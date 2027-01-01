@@ -1961,8 +1961,9 @@ def op_prompt_alert(st, dt, today, code, name, theme, q, setups, src="游资买�
                     break
 
 
-def flush_op_prompts(st, dt, today, hm, quotes, cands):
-    """机会/游资买点统一提示出口：不限时间、不限条数；首次或明显变化/失效/卖点时才留痕。"""
+def flush_op_prompts(st, dt, today, hm, quotes, cands, q_today=None, q_hm=None):
+    """机会/游资买点统一提示出口：不限时间、不限条数；首次或明显变化/失效/卖点时才留痕。
+    q_today/q_hm 为非交易日行情所属交易日/时间，保证收盘行情能通过新鲜度校验。"""
     if not cands and not st.get("op_prompt"):
         return
     seen = set()
@@ -1977,7 +1978,7 @@ def flush_op_prompts(st, dt, today, hm, quotes, cands):
         if code.startswith("_") or code in seen or pv.get("state") in ("weak", "sell"):
             continue
         q = quotes.get(code)
-        if not q or not quote_time_ok(q.get("time"), today, hm):
+        if not q or not quote_time_ok(q.get("time"), q_today or today, q_hm if q_hm is not None else hm):
             continue
         op_prompt_alert(st, dt, today, code, pv.get("name") or code, pv.get("theme") or "--", q, [], "游资买点")
 
@@ -3272,11 +3273,25 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
                 q_hm = int(qt[8:10]) * 100 + int(qt[10:12])
         _rec, _off = build_rec(st, snap, quotes, dt, q_today, q_hm, cands, theme_up,
                                max_board, hint_mode=False, post_close=True)
-        write_display_top(st, snap, display_pool(st, snap, quotes, dt, today, hm, _rec, cands), dt)
+        _pool = display_pool(st, snap, quotes, dt, today, hm, _rec, cands)
+        write_display_top(st, snap, _pool, dt)
+        # 提示记录同样跟随最新快照：行情不变，但热点评分/热榜/买点按最新快照重算，
+        # 游资买点（含弱转强等六式）与 TOP3/TOP4 同源留痕，不限条数、不刷同质屏
+        for _sc, _c, _th in _pool:
+            if _c.get("setups"):
+                op_candidates.append((_c["code"], _c["name"], _c.get("theme") or _th or "--",
+                                      _c["q"], _c["setups"], "游资买点", None))
+        # 收盘后行情时间戳可能刷新到 16:xx，退出检查按行情实际时间核对新鲜度
+        _qt = max((str(v.get("time") or "") for v in quotes.values()), default="")
+        q_hm_chk = q_hm
+        if len(_qt) == 14 and _qt[:8] == q_today:
+            q_hm_chk = max(q_hm, int(_qt[8:10]) * 100 + int(_qt[10:12]))
 
     # 2.9) 机会/游资买点提示统一留痕（不限时间条数，只在首次/明显变化/失效/游资卖点时追加）
-    if trade_now and quotes:
-        flush_op_prompts(st, dt, today, hm, quotes, op_candidates)
+    if quotes and (trade_now or not rec_active):
+        flush_op_prompts(st, dt, today, hm, quotes, op_candidates,
+                         q_today=q_today if not rec_active else None,
+                         q_hm=q_hm_chk if not rec_active else None)
 
     # 3) 持仓盯市（供前端展示浮盈）
     for p in st["positions"]:
