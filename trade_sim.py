@@ -798,8 +798,10 @@ def quote_time_ok(ts, today, hm=None):
         return False
     qhm = int(ts[8:10]) * 100 + int(ts[10:12])
     cur = hm if hm is not None else hhmm()
-    if is_after_hours(cur):
-        return 1500 <= qhm <= cur + 1
+    if is_after_hours(cur) or (POST_CLOSE_START <= cur <= ALERT_WIN_END):
+        # 盘后固定价格交易及 15:30–16:00 展示窗口：新浪 15:30 后会把收盘行情时间戳刷成 16:15，
+        # 只认当日 15:00 之后刷新的收盘价（run() 内已禁止此时段开仓/推提示，仅重算 TOP 展示）
+        return 1500 <= qhm <= ALERT_WIN_END + 30
     if AUCTION_OPEN <= cur <= 930:
         # 集合竞价 / 撮合等待：接受当日 9:15 之后、不晚于当前（+1 分钟容差）的竞价虚拟撮合行情
         return AUCTION_OPEN <= qhm <= cur + 1
@@ -2480,9 +2482,11 @@ def pick_reason(c):
     rk = c.get("theme_rank")
     if isinstance(rk, int) and rk <= 3:
         parts.append("板块第%d" % rk)
-    if c.get("layer"):
-        _role = c.get("role")
-        parts.append(c["layer"] + ("·" + _role if _role else "") + "层")
+    _role = c.get("role")
+    if _role:
+        parts.append(_role + "层")
+    elif c.get("layer"):
+        parts.append(c["layer"] + "层")
     if main >= 0.1:
         parts.append("主力+%.1f亿" % main)
     hr = int(c.get("hot") or 0)
