@@ -2097,7 +2097,8 @@ def candidates(snap, quotes, funds):
                 rec = rows.setdefault(code, {
                     "code": code, "name": nm, "themes": [], "strength": strength,
                     "theme_limits": limits, "theme_main": mtxt, "layer": layer,
-                    "rank": ti + 1, "main": main, "q": q,
+                    "rank": ti + 1, "theme_board": int(t[4] or 0) if len(t) > 4 else 0,
+                    "main": main, "q": q,
                     "boards": parse_boards(str(r[4] or r[2] or "")),
                     "layer_order": 9, "theme": name,
                     "theme_rank": 99, "theme_rank_std": 99,                     "theme_buyable": 0,
@@ -2473,10 +2474,13 @@ def score_breakdown(c):
     main_y = main / 1e8
     main_ratio = main / (amt * 1e4) * 100 if amt > 0 else 0.0   # 主力净入/成交额(%)，消除体量偏差
 
-    # ① 板块环境 ≤18：强度×0.12(≤12) + 主线名次(≤4) + 强主线(≤2)
-    env = min(c.get("strength") or 0, 100) * 0.12
+    # ① 板块环境 ≤18：强度×0.08(≤8) + 主线名次(≤4) + 强主线(≤2) + 板块最高连板(≤4，题材空间高度)
+    # 板块有 3 板以上说明空间打开、接力情绪与辨识度更强，利好题材内低位票；个股自身 ≥3 板仍在⑥扣分
+    env = min(c.get("strength") or 0, 100) * 0.08
     env += 4 if c.get("rank") == 1 else 2 if c.get("rank") == 2 else 0
     env += 2 if (c.get("strength") or 0) >= 70 else 0
+    tb = int(c.get("theme_board") or 0)
+    env += 4 if tb >= 5 else 3 if tb >= 3 else 1 if tb == 2 else (-2 if tb == 1 else 0)
 
     # ② 题材地位/热度 ≤8：角色(≤3) + 板块内质量排名(≤3) + 热榜(≤1.5)
     role = c.get("role") or c.get("layer") or ""
@@ -2494,10 +2498,15 @@ def score_breakdown(c):
     funds += 5.0 if 1.2 <= vr <= 4 else 2.0 if vr > 4 else 2.0 if vr >= 1.2 else 1.0 if vr >= 0.8 else -3.0 if vr else 0.0
     funds += 1.0 if amt >= 20000 else 0.0
 
-    # ④ 位置与形态 ≤14：均价底线(≤0.5) + 偏离均价(≤1) + 回撤(≤3) + 涨幅倒U(≤4) + 竞价开盘(≤3)
+    # ④ 位置与形态 ≤14：均价底线(≤0.5) + 偏离均价(≤1，>3.5%起扣、>5%重扣) + 回撤(≤3) + 涨幅倒U(≤4) + 竞价开盘(≤3)
     pos = 0.5 if vwap and px >= vwap else -10.0
     dist = (px - vwap) / vwap * 100 if vwap and px else 0.0
-    pos += 1.0 if 0.3 <= dist <= 3.5 else (-5.0 if dist > 7 else 0.0)
+    if 0.3 <= dist <= 3.5:
+        pos += 1.0
+    elif dist > 5.0:
+        pos -= 6.0
+    elif dist > 3.5:
+        pos -= 2.5
     dd = (hi - px) / hi * 100 if hi else 99.0
     pos += 3.0 if dd <= 0.5 else 1.5 if dd <= 1.5 else (-5.0 if dd > 4 else -2.5 if dd > 2.5 else 0.0)
     lim = 15.0 if str(c.get("code") or "").startswith("30") else 10.0
@@ -2649,6 +2658,7 @@ def display_pool(st, snap, quotes, dt, today, hm, rec, cands=None):
                     cur = where.get(code)
                     if cur is None:
                         where[code] = {"theme": tname, "strength": strength, "rank": ti + 1,
+                                       "theme_board": int(t[4] or 0) if len(t) > 4 else 0,
                                        "layer": layer, "lo": LAYER_ORDER.get(layer, 4),
                                        "role": role_of(r[4] if len(r) > 4 else "") or drole}
     pool, seen = [], set()
@@ -2670,6 +2680,7 @@ def display_pool(st, snap, quotes, dt, today, hm, rec, cands=None):
         if w:
             c["strength"] = max(c.get("strength") or 0, w["strength"])
             c["rank"] = min(c.get("rank") or 9, w["rank"])
+            c["theme_board"] = max(c.get("theme_board") or 0, w.get("theme_board") or 0)
             if not c.get("layer"):
                 c["layer"] = w["layer"]
             if c.get("layer_order") is None:
