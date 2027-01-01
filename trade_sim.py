@@ -72,7 +72,7 @@ HOT_SCAN_GAP = 0            # 热榜票买点扫描最小间隔（秒）：机�
 HOT_SCAN_N = 100            # 热榜取前 N（1h 榜 + 日榜各前 N，去重后约 100–170 只）
 SETUP_CHG_STEP = 0.6        # 机会/买点再次提示的涨跌幅明显变化阈值（百分点，0.5%-0.8% 内）
 ALERT_KEEP_DAYS = 2         # 提示记录保留最近 2 天，更早的随当日快照归档到 archive.json
-ALERT_WIN_START, ALERT_WIN_END = 800, 1559  # 模拟交易活动窗口：交易日 08:00–15:59（窗口外整模块不更新、不写状态）
+ALERT_WIN_START, ALERT_WIN_END = 800, 1600  # 模拟交易活动窗口：交易日 08:00–16:00（8小时，窗口外整模块不更新、不写状态）
 OP_PROMPT_MAX = 120         # 当日跟踪提示的标的数上限
 HOT_SLOT_EXTRA = 3          # 好的热榜游资买点票可在 3 个常规仓位之外再加 3 个仓位（总持仓上限 = MAX_POSITIONS + 3 = 6）
 HOT_RISK_TIERS = (0.018, 0.022, 0.025)   # 热榜游资买点单笔风险：1式1.8% / 2式2.2% / 3式及以上2.5%（多式共振给更大仓位）
@@ -144,8 +144,8 @@ _ALERT_TRADE_DAY = True     # run() 每轮更新；供 push_alert 兜底判断�
 
 
 def in_trade_window(dt, trade_day=None):
-    """模拟交易模块活动窗口：仅交易日（工作日，法定节假日按 trade_day 排除）08:00–15:59。
-    窗口外（非交易日、周末、16:00–次日 08:00 前）整个模块不更新状态、不写文件、不产生提示。"""
+    """模拟交易模块活动窗口：仅交易日（工作日，法定节假日按 trade_day 排除）08:00–16:00（整8小时）。
+    窗口外（非交易日、周末、16:01–次日 07:59）整个模块不更新状态、不写文件、不产生提示。"""
     if trade_day is None:
         trade_day = _ALERT_TRADE_DAY
     if not trade_day or dt.weekday() >= 5:
@@ -188,7 +188,7 @@ def drop_non_trade_state(st, dt, state_path):
 
 def push_alert(st, dt, kind, text, key, gap=0):
     """盘中研判/机会提示留痕：同日同 key 同内容不重复写入；gap 为同 key 最短推送间隔（秒）。
-    提示活动窗口外（非交易日或 08:00–15:59 之外）直接丢弃，不写提示也不占去重签名。"""
+    提示活动窗口外（非交易日或 08:00–16:00 之外）直接丢弃，不写提示也不占去重签名。"""
     if not in_trade_window(dt):
         return
     key = day_key(dt) + ":" + key
@@ -3464,7 +3464,7 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
     hm = hhmm(dt)
     trade_day = is_trade_day(snap, archive, dt, hm)   # 周末/法定节假日（快照非今日且归档无今日）→ 非交易日
     _ALERT_TRADE_DAY = trade_day
-    # 模拟交易模块活动窗口：仅交易日（工作日，节假日按快照/归档识别）08:00–15:59。
+    # 模拟交易模块活动窗口：仅交易日（工作日，节假日按快照/归档识别）08:00–16:00（整8小时）。
     # 窗口外直接返回、不写任何状态：不更新持仓/资产/研判/展示卡片，也不产生提示。
     if not in_trade_window(dt, trade_day):
         st = load_json(state_path, None) or fresh_state()

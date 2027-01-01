@@ -46,7 +46,7 @@ jobs:
               AGE=$(python3 -c "import datetime,json,time;u=json.load(open('market_latest.json')).get('u','');bj=datetime.timezone(datetime.timedelta(hours=8));now=datetime.datetime.now(bj);t=datetime.datetime(now.year,int(u[0:2]),int(u[3:5]),int(u[6:8]),int(u[9:11]),tzinfo=bj);t=t.replace(year=now.year-1) if (now-t).total_seconds()>86400*180 else t;print(max(0,int(time.time()-t.timestamp())))" || echo 99999)
             HM=$(TZ=Asia/Shanghai date +%H%M)
             DOW=$(TZ=Asia/Shanghai date +%u)
-            if [ "$DOW" -le 5 ] && [ "$HM" -ge 800 ] && [ "$HM" -le 1555 ]; then
+            if [ "$DOW" -le 5 ] && [ "$HM" -ge 800 ] && [ "$HM" -le 1600 ]; then
               GAP=180
             else
               GAP=900
@@ -156,12 +156,12 @@ jobs:
             return 1
           }
 
-          # 交易日 08:00-15:55（北京）自持循环，约每 3 分钟一轮，最长 5 小时（防止撞 6 小时作业上限）
+          # 交易日 08:00-16:00（北京，8 小时）自持循环，约每 3 分钟一轮，最长 5 小时（防止撞 6 小时作业上限）
           HM0=$((10#$(TZ=Asia/Shanghai date +%H%M)))
           DOW0=$(TZ=Asia/Shanghai date +%u)
-          if [ "$DOW0" -le 5 ] && [ "$HM0" -ge 800 ] && [ "$HM0" -le 1555 ]; then
+          if [ "$DOW0" -le 5 ] && [ "$HM0" -ge 800 ] && [ "$HM0" -le 1600 ]; then
             END=$(( $(date +%s) + 18000 ))
-            CLOSE=$(date -u -d "today 07:56:00" +%s)
+            CLOSE=$(date -u -d "today 08:00:00" +%s)
             [ "$CLOSE" -lt "$END" ] && END="$CLOSE"
             while [ "$(date +%s)" -lt "$END" ]; do
               T0=$(date +%s)
