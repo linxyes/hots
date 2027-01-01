@@ -68,10 +68,10 @@ LAYER_ORDER = {"核心": 0, "人气": 1, "涨幅": 2, "资金": 3}
 CHASE_RATIO = 0.5           # 追涨额度上限 = 当日涨停幅度 × 0.5（主板约 5%、创业板约 10%）
 SETUP_BONUS = 4             # 命中游资六式买点的基础加分（每多命中一式 +2）
 HOT_SCAN_FROM, HOT_SCAN_END = 932, 1457   # 热榜票买点扫描窗口（开盘 2 分钟后至收盘集合竞价前）
-HOT_SCAN_GAP = 120          # 热榜票买点扫描最小间隔（秒），避免每轮都请求热榜+批量行情
+HOT_SCAN_GAP = 0            # 热榜票买点扫描最小间隔（秒）：机会/买点提示不限时间，每轮都扫
 HOT_SCAN_N = 100            # 热榜取前 N（1h 榜 + 日榜各前 N，去重后约 100–170 只）
-HOT_ALERT_MAX = 3           # 单轮最多推送几条热榜买点提示（同票同日只推一次）
-SETUP_ALERT_MAX = 3          # 单轮最多推送几条主线游资买点提示（防一轮刷屏，未推送的下轮继续）
+SETUP_CHG_STEP = 1.5        # 机会/买点再次提示的涨跌幅明显变化阈值（百分点）
+OP_PROMPT_MAX = 120         # 当日跟踪提示的标的数上限
 HOT_SLOT_EXTRA = 3          # 好的热榜游资买点票可在 3 个常规仓位之外再加 3 个仓位（总持仓上限 = MAX_POSITIONS + 3 = 6）
 HOT_RISK_TIERS = (0.018, 0.022, 0.025)   # 热榜游资买点单笔风险：1式1.8% / 2式2.2% / 3式及以上2.5%（多式共振给更大仓位）
 HOT_MAX_POS_PCT = 0.40      # 热榜单票仓位上限（低于主线 50%：T+1 跳空下控制单票隔夜集中度，多式共振也不再顶到 50%）
@@ -584,6 +584,7 @@ def fresh_state():
         "cool": {}, "peak": INIT_CAPITAL,
         "auction": [], "close_orders": [],
         "top3": {"t": "", "items": []}, "theme_top3": {"t": "", "items": []},
+        "op_prompt": {},
         "intraday": {}, "hot_scan": {},
         "review_stats": {}, "dragon": {},
         "status": {}, "chg_state": {}, "chg_cool": {},
@@ -1483,16 +1484,7 @@ def scan_hot_setups(st, snap, dt, today, hm, theme_chg, skip_codes=()):
     st["hot_scan"] = {"d": today, "ts": dt.timestamp(), "t": dt.strftime("%H:%M:%S"),
                       "items": [{k: h[k] for k in ("code", "name", "theme", "rank", "list",
                                                    "price", "chg", "setup", "n_setup")} for h in hits[:8]]}
-    sigs = st.setdefault("alert_sig", {})
-    for h in hits[:HOT_ALERT_MAX]:
-        if ((day_key(dt) + ":hot_setup_" + h["code"]) in sigs
-                or (day_key(dt) + ":setup_pick_" + h["code"]) in sigs):
-            continue                               # 同票同日只提示一次（买点升级/价格变化不重复刷屏；与主线买点提示去重）
-        push_alert(st, dt, "机会",
-                   "热榜买点：%s(%s) %s·%s榜第%d %.2f(%+.2f%%) [%s]" % (
-                       h["name"], h["code"], h["theme"] or "--", h["list"], h["rank"],
-                       h["price"], h["chg"], h["setup"]),
-                   "hot_setup_" + h["code"])
+    for h in hits:
         recs = st.setdefault("rec_picks", {}).setdefault(today, [])
         old = next((x for x in recs if x.get("code") == h["code"]), None)
         pick = {"code": h["code"], "name": h["name"], "theme": h["theme"] or "",
@@ -1647,6 +1639,114 @@ def pick_reason(c):
     if vr >= 2:
         parts.append("量比%.1f" % vr)
     return " · ".join(parts)
+
+
+def watch_sell_signal(q):
+    """观察票的游资卖点（分时结构走坏）。"""
+    px = q.get("price") or 0
+    prev = q.get("prev") or 0
+    vwap = q.get("vwap") or 0
+    hi = q.get("high") or px
+    lu = q.get("limit_up") or 0
+    op = q.get("open") or 0
+    ochg = (op / prev - 1) * 100 if prev and op else 0
+    if lu and hi >= lu * 0.999 and px < lu * 0.985:
+        return "炸板未回封"
+    if ochg >= 0.5 and op and px < op * 0.997:
+        return "高开低走破开盘价"
+    if hi and (hi - px) / hi * 100 >= 3.0 and vwap and px < vwap * 0.998:
+        return "冲高回落跌破均价"
+    return ""
+
+
+def watch_weak_reason(q):
+    """买点失效/破位走弱原因。"""
+    px, vwap = q.get("price") or 0, q.get("vwap") or 0
+    hi = q.get("high") or px
+    if vwap and px < vwap * 0.995:
+        return "跌破分时均价"
+    if hi and (hi - px) / hi * 100 > 3.0:
+        return "日内回撤%.1f%%" % ((hi - px) / hi * 100)
+    if (q.get("chg") or 0) < 0.8:
+        return "涨幅回落至%+.2f%%" % (q.get("chg") or 0)
+    return "买点结构走弱"
+
+
+def op_prompt_alert(st, dt, today, code, name, theme, q, setups, src="游资买点", first_txt=None):
+    """机会/游资买点留痕：不限时间、不限条数；首次命中、涨跌幅明显变化仍符合买点、
+    破位走弱不再满足买点、或出现游资卖点时才追加，避免每轮同质刷屏。"""
+    op = st.setdefault("op_prompt", {})
+    if op.get("_d") != today:
+        op.clear()
+    op["_d"] = today
+    prev = op.get(code)
+    chg = round(q.get("chg") or 0, 2)
+    px = round(q.get("price") or 0, 2)
+    su = "/".join(setups or [])
+    before = (prev or {}).get("setup") or ""
+    sell = watch_sell_signal(q)
+    weak = "" if su else watch_weak_reason(q)
+    if prev is None:
+        if not su:
+            return
+        txt = first_txt or ("%s：%s(%s) %s·%s %+.2f%%" % (src, name, code, su, theme or "--", chg))
+        state = "buy"
+    else:
+        pchg = float(prev.get("chg") or 0)
+        dchg = chg - pchg
+        pstate = prev.get("state") or "buy"
+        if sell and pstate != "sell":
+            txt = "游资卖点：%s(%s) %s，现价%.2f(%+.2f%%)" % (name, code, sell, px, chg)
+            state = "sell"
+        elif (not su or weak) and pstate != "weak":
+            txt = "买点失效：%s(%s) %s，涨幅%+.2f%%→%+.2f%%" % (
+                name, code, weak or "不再满足买点", pchg, chg)
+            state = "weak"
+        elif su and pstate in ("weak", "sell") and abs(dchg) >= SETUP_CHG_STEP:
+            txt = "买点恢复：%s(%s) %s %+.2f%%→%+.2f%%" % (name, code, su, pchg, chg)
+            state = "buy"
+        elif su and abs(dchg) >= SETUP_CHG_STEP:
+            nsu = len([x for x in su.split("/") if x])
+            osu = len([x for x in before.split("/") if x])
+            if nsu > osu:
+                txt = "买点升级：%s(%s) %s→%s %+.2f%%→%+.2f%%" % (
+                    name, code, before or "无", su, pchg, chg)
+            else:
+                txt = "机会变化：%s(%s) %s·%s 涨幅%+.2f%%→%+.2f%%" % (
+                    src, name, code, su, theme or "--", pchg, chg)
+            state = "buy"
+        else:
+            return
+    push_alert(st, dt, "机会", txt, "op:" + code)
+    op[code] = {"d": today, "chg": chg, "price": px, "setup": su, "state": state,
+                "name": name, "theme": theme or "", "t": dt.strftime("%H:%M")}
+    if len([k for k in op if not k.startswith("_")]) > OP_PROMPT_MAX:
+        for kk in list(op):
+            if not kk.startswith("_") and kk != code:
+                del op[kk]
+                if len([k for k in op if not k.startswith("_")]) <= OP_PROMPT_MAX:
+                    break
+
+
+def flush_op_prompts(st, dt, today, hm, quotes, cands):
+    """机会/游资买点统一提示出口：不限时间、不限条数；首次或明显变化/失效/卖点时才留痕。"""
+    if not cands and not st.get("op_prompt"):
+        return
+    seen = set()
+    cands.sort(key=lambda x: -len(x[4] or []))
+    for code, name, theme, q, setups, src, first_txt in cands:
+        if code in seen:
+            continue
+        seen.add(code)
+        op_prompt_alert(st, dt, today, code, name, theme, q, setups, src, first_txt)
+    # 本轮不再符合买点但此前提示过的票：检查破位走弱 / 游资卖点
+    for code, pv in list((st.get("op_prompt") or {}).items()):
+        if code.startswith("_") or code in seen or pv.get("state") in ("weak", "sell"):
+            continue
+        q = quotes.get(code)
+        if not q or not quote_time_ok(q.get("time"), today, hm):
+            continue
+        op_prompt_alert(st, dt, today, code, pv.get("name") or code, pv.get("theme") or "--", q, [], "游资买点")
 
 
 def entry_reason(c, reg):
@@ -2400,6 +2500,7 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
     close_auc = trade_day and CLOSE_AUC_START <= hm < CLOSE_AUC_END
     trade_now = trade_day and (is_trading_session(hm) or after_hours)
     st["last_run"] = dt.strftime("%Y-%m-%d %H:%M:%S")
+    op_candidates = []          # 机会/游资买点统一提示池（不限条数与时间，按明显变化留痕）
     # 跨日保护：非当日生成的 TOP3/主线板块卡片一律清空，防止旧逻辑产物在非交易日/盘前残留
     _td = dt.strftime("%m-%d")
     for _k in ("top3", "theme_top3"):
@@ -2701,6 +2802,11 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
                 st, snap, dt, today, hm, theme_chg,
                 skip_codes=set(hold_codes) | set(today_picks) | {c["code"] for sc, c, _th in rec})
 
+        for h in hot_hits:
+            op_candidates.append((h["code"], h["name"], h["theme"], h["q"], h["setups"],
+                                  "热榜买点", "热榜买点：%s(%s) %s·%s榜第%d %.2f(%+.2f%%) [%s]" % (
+                                      h["name"], h["code"], h["theme"] or "--", h["list"], h["rank"],
+                                      h["price"], h["chg"], h["setup"])))
         # 模拟盘可执行候选（ranked）：在推荐候选基础上再排除已持仓、当日已买、止损冷却期
         ranked = [(sc, c, th) for sc, c, th in rec
                   if c["code"] not in hold_codes and c["code"] not in today_picks
@@ -2735,28 +2841,19 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
                            "reason": pick_reason(c) + " · 评分%.1f" % sc} for sc, c in rows[:3]],
             })
         st["theme_top3"] = {"t": dt.strftime("%m-%d %H:%M"), "items": tgroups}
-        # 游资买点票提示：不限是否 TOP3 / 板块前 3，命中即写提示记录（同票同日一次）
+        # 游资买点票（含板块前三之外）：全部入统一提示池，不限 TOP3 / 前 3 / 条数
         if trade_now and not post_close and not close_auc:
-            _sigs = st.setdefault("alert_sig", {})
             _sp = [(c, th, setups) for sc, c, th in rec if c.get("setups")] + offrank
-            _sp.sort(key=lambda x: (-len(x[2]), -x[0]["q"]["chg"]))
-            for c, th, setups in _sp[:SETUP_ALERT_MAX]:
-                _dc = day_key(dt)
-                if (_dc + ":setup_pick_" + c["code"]) in _sigs or (_dc + ":hot_setup_" + c["code"]) in _sigs:
-                    continue                               # 同票同日只提示一次（热榜买点与主线买点不重复）
-                q = c["q"]
-                push_alert(st, dt, "机会",
-                           "游资买点：%s(%s) %s·%s %+.2f%%" % (
-                               c["name"], c["code"], "/".join(setups),
-                               (c.get("theme") or th or "--"), q["chg"]),
-                           "setup_pick_" + c["code"])
+            for c, th, setups in _sp:
+                op_candidates.append((c["code"], c["name"], c.get("theme") or th or "--",
+                                      c["q"], setups, "游资买点", None))
         if hint_mode:
             # 9:30–9:45 开盘观察期：只做机会提示，不自动下单（9:45 起由正常开仓规则决定）
             if rec:
                 names = "、".join("%s(%s·%s %+.2f%%)" % (
                     c["name"], theme, "/".join(c.get("setups") or []), c["q"]["chg"])
                     for _, c, theme in rec[:3])
-                for _, c, theme in rec[:3]:
+                for _, c, theme in rec:
                     push_alert(st, dt, "机会",
                                "开盘观察：%s（%s·%s）" % (
                                    c["name"], theme, "/".join(c.get("setups") or [])),
@@ -2925,7 +3022,7 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
             main_full = n_main_held + main_open >= MAX_POSITIONS
             if slot_rem <= 0 or room < 10000 or main_full:
                 held_now = set(hold_codes) | set(today_picks) | {r["code"] for r in taken}
-                for sc, c, th in [x for x in ranked if x[0] >= 36 and x[1]["code"] not in held_now][:3]:
+                for sc, c, th in [x for x in ranked if x[0] >= 36 and x[1]["code"] not in held_now]:
                     q = c["q"]
                     recs = st.setdefault("rec_picks", {}).setdefault(today, [])
                     pick = {"code": c["code"], "name": c["name"], "theme": th,
@@ -2938,15 +3035,18 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
                     old.update(pick)
                     if not old.get("t"):
                         old["t"] = dt.strftime("%m-%d %H:%M:%S")
-                    push_alert(st, dt, "机会",
-                               "仍有机会：%s（%s，现价%+.2f%%，主力净入%+.2f亿，评分%.1f）" % (
-                                   c["name"], th, q["chg"], c["main"] / 1e8, sc),
-                               "pick_once:" + c["code"])
+                    op_candidates.append((c["code"], c["name"], th, q, c.get("setups") or [],
+                                          "仍有机会", "仍有机会：%s（%s，现价%+.2f%%，主力净入%+.2f亿，评分%.1f）" % (
+                                              c["name"], th, q["chg"], c["main"] / 1e8, sc)))
     elif trade_now and hard:
         st["note"] = "；".join(hard) + "，不开新仓"
     elif trade_now and not entry_window:
         st["note"] = "非开仓时段：只跟踪持仓、只减不加"
     # 非交易时段不覆盖当日 note
+
+    # 2.9) 机会/游资买点提示统一留痕（不限时间条数，只在首次/明显变化/失效/游资卖点时追加）
+    if trade_now and quotes:
+        flush_op_prompts(st, dt, today, hm, quotes, op_candidates)
 
     # 3) 持仓盯市（供前端展示浮盈）
     for p in st["positions"]:
