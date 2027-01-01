@@ -316,7 +316,7 @@ if(!tg.length&&LIVE&&LIVE.th&&LIVE.th.length)tg=(LIVE.th||[]).slice(0,4).map(fun
 if(tg.length){
 h+='<div class="tpin"><div class="tphd"><b>主线方向 TOP4</b>'+' '+esc((LIVE&&LIVE.u)||st.theme_top3.t||'')+'</div>';
 h+=tg.map(function(g){var its=g.items||[];var hd='<span class="tpt">'+esc(g.theme)+(g.strength!=null?'<u>'+Number(g.strength)+'</u>':'')+'</span>';
-var rows=its.length?its.map(function(x,i){var rs=pickReason(x);return '<div class="tpr">'+(i===0?hd:'<span class="tpt"></span>')+'<span class="tprc"><em>'+(i+1)+'</em><b>'+esc(x.name)+'</b><u>'+(x.chg>=0?'+':'')+Number(x.chg||0).toFixed(2)+'%</u><s>'+esc(rs)+'</s></span></div>'}).join(''):'<div class="tpr">'+hd+'<span class="tps">'+(st.theme_top3&&st.theme_top3.items?'暂无符合条件':'休市 · 待盘中按新逻辑生成')+'</span></div>';
+var rows=its.length?its.map(function(x,i){var rs=pickReason(x);return '<div class="tpr">'+(i===0?hd:'<span class="tpt"></span>')+'<span class="tprc"><em>'+(i+1)+'</em><b>'+esc(x.name)+'</b><u>'+(x.chg>=0?'+':'')+Number(x.chg||0).toFixed(2)+'%</u><s>'+esc(rs)+'</s></span></div>'}).join(''):'<div class="tpr">'+hd+'<span class="tps">'+'暂无符合条件'+'</span></div>';
 return '<div class="tpg">'+rows+'</div>'}).join('');
 h+='</div>';
 }

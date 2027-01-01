@@ -1683,6 +1683,100 @@ def pick_reason(c):
     return " · ".join(parts)
 
 
+def build_rec(st, snap, quotes, dt, today, hm, cands, theme_up, max_board,
+              hint_mode=False, post_close=False, relaxed=False):
+    """按统一纯市场可买标准筛出推荐候选 rec 与板块前三之外/offrank 游资买点票。
+    relaxed=True 用于非交易日/非开仓时段的展示卡片：行情仍是上一交易日收盘价，
+    放宽时间戳与资金缓存门槛，且不写日内跟踪状态；不参与开仓、不下单、不推提示。"""
+    snap_hot = snap.get("h100") or {}              # 同花顺热榜前100（旧快照无该字段时不启用该门槛）
+    rec, offrank = [], []
+    for c in cands:
+        q, main = c["q"], c["main"]
+        code = c["code"]
+        if q["volume"] <= 0:
+            continue
+        if relaxed:
+            if not re.match(r"^\d{14}$", str(q.get("time") or "")):
+                continue
+            ps = {}
+        else:
+            if not quote_time_ok(q["time"], today, hm):
+                continue
+            ps = _intraday_track(st, code, q, today, hm)
+        lim_up = q["limit_up"] or q["prev"] * (1.2 if code.startswith("30") else 1.1)
+        cap = chg_cap(code, q, False)              # 常规涨幅额度（主板约5%、20cm约10%）
+        cap_bk = chg_cap(code, q, True)            # 突破型买点放宽额度（主板7%、20cm12%）
+        chg = q["chg"]
+        if chg >= (lim_up / q["prev"] - 1) * 100 - 0.4:
+            continue                                   # 已涨停/接近涨停
+        if post_close and q["price"] >= lim_up * 0.999:
+            continue                                   # 涨停封板：收盘后/盘后提示不纳入追板候选
+        if chg < 0.8 or chg > cap_bk + 0.05:
+            continue                                   # 超过突破型放宽额度（7%/12%）不追；常规/突破型区分在买点确认后
+        if q["price"] < q["vwap"] * 0.995:
+            continue                                   # 跌破均价不接
+        if not relaxed and hm <= 1000 and q["open"] > 0 and q["price"] < q["open"]:
+            continue                                   # 9:45–10:00 开仓仍要求不破 9:25 竞价开盘价，避免高开低走
+        if c.get("layer_order", 1) > 1:
+            continue                                   # 关注度底线：只做核心层（涨停基因/双榜前30）或人气层（热榜相关），剔除纯涨幅/资金榜冷门票
+        if q["amount"] < 5000 or (not relaxed and not hint_mode and main < 5e6):
+            continue                                   # 流动性+主力净入门槛（≥5000 万；观察期/展示态不校验资金缓存）
+        dd_intraday = (q["high"] - q["price"]) / q["high"] * 100
+        if dd_intraday > 3.0:
+            continue
+        if c["boards"] >= 3:
+            continue                                   # 不做 3 板及以上
+        if c["boards"] == 2 and max_board <= 3:
+            continue                                   # 最高板不高时不做 2 板
+        setups = buy_setup(c, q, hm, ps, sector_up=(c["theme"] in theme_up))
+        if not setups:
+            continue                                   # 未走出游资六式买点不追（等确认，不买半山腰）
+        is_bk = any(s in BREAKOUT_SETUPS for s in setups)
+        if not is_bk and chg > cap + 0.05:
+            continue                                   # 常规涨幅额度 ≤ 涨停幅度×0.5（主板约5%、20cm约10%）
+        rank_ok = c.get("theme_rank") if is_bk else c.get("theme_rank_std", c.get("theme_rank", 99))
+        if snap_hot and not snap_hot.get(code):
+            # 人气榜前100之外（榜外）：不硬剔除、也不加人气分，但须满足补偿条件才做——
+            # 主线核心层（涨停基因/双榜前30，非纯涨幅/资金跟风）+ 成交额≥1亿 + 主力净入≥3000万（观察期不抓资金流，跳过该项）
+            # + 游资买点≥2式共振；否则视为无人接力的冷门票跳过（防 500/1000 名后的票混进推荐）
+            if not (c.get("layer") == "核心" and (q.get("amount") or 0) >= 10000
+                    and (hint_mode or relaxed or main >= 3e7) and len(setups) >= 2):
+                continue
+        c["setups"] = setups
+        if rank_ok > TOPN_THEME:
+            # 只做板块可买池前 3 开仓；游资买点票不受「前三」限制：记录里照样提示（不开仓）
+            offrank.append((c, c["theme"], setups))
+            continue
+        rec.append((entry_score(c), c, c["theme"]))
+    rec.sort(key=lambda x: rec_key(x[0], x[1]))
+    return rec, offrank
+
+
+def write_display_top(st, snap, rec, dt):
+    """机会提示 TOP3 + 主线方向 TOP4：纯市场标准（不受模拟盘持仓/已买影响）。"""
+    st["top3"] = {"t": dt.strftime("%m-%d %H:%M"), "items": [
+        {"code": c["code"], "name": c["name"], "theme": th,
+         "price": round(c["q"]["price"], 2), "chg": round(c["q"]["chg"], 2),
+         "main": round((c.get("main") or 0) / 1e8, 2),
+         "score": round(sc, 1), "setup": "/".join(c.get("setups") or []),
+         "hot": int(c.get("hot") or 0),
+         "reason": pick_reason(c) + " · 评分%.1f" % sc} for sc, c, th in rec[:3]]}
+    tgroups = []
+    for t in (snap.get("th") or [])[:4]:
+        tname, tsv = str(t[0] or ""), int(t[1] or 0)
+        rows = [(sc, c) for sc, c, _th in rec if tname in (c.get("themes") or [])]
+        rows.sort(key=lambda x: rec_key(x[0], x[1]))
+        tgroups.append({
+            "theme": tname, "strength": tsv,
+            "items": [{"code": c["code"], "name": c["name"],
+                       "price": round(c["q"]["price"], 2), "chg": round(c["q"]["chg"], 2),
+                       "score": round(sc, 1), "setup": "/".join(c.get("setups") or []),
+                       "hot": int(c.get("hot") or 0),
+                       "reason": pick_reason(c) + " · 评分%.1f" % sc} for sc, c in rows[:3]],
+        })
+    st["theme_top3"] = {"t": dt.strftime("%m-%d %H:%M"), "items": tgroups}
+
+
 def watch_sell_signal(q):
     """观察票的游资卖点（分时结构走坏）。"""
     px = q.get("price") or 0
@@ -2766,7 +2860,11 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
         au_changed = auction_step(st, snap, archive, quotes, dt, today, hm)
 
     can_enter = trade_now and (entry_window or hint_mode) and (not hard or hint_mode)
-    if (post_close and not hard) or can_enter:
+    max_board = max([int(t[4] or 0) for t in (snap.get("th") or [])[:4]] or [0])
+    theme_up = {str(t[0] or "") for t in (snap.get("th") or [])[:4]
+                if int(t[1] or 0) >= 60 or theme_chg.get(str(t[0] or ""), 0) > 0}
+    rec_active = (post_close and not hard) or can_enter
+    if rec_active:
         max_total = (equity * min(MAX_TOTAL_PCT, float(reg.get("pos_pct") or 1.0)) * total_scale)
         # 情绪档位总仓上限（强100%/中性80%/弱50%）× 总仓降杠杆系数（趋势/回撤/连续止损，下限 25%）
         room = max(0.0, min(st["cash"], max_total - held_value))
@@ -2774,9 +2872,6 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
         n_main_held = sum(1 for x in st["positions"] if (x.get("src") or "main") != "hot")
         held_themes = _held_themes(st["positions"])
         cool = st.get("cool") or {}
-        max_board = max([int(t[4] or 0) for t in (snap.get("th") or [])[:4]] or [0])
-        theme_up = {str(t[0] or "") for t in (snap.get("th") or [])[:4]
-                    if int(t[1] or 0) >= 60 or theme_chg.get(str(t[0] or ""), 0) > 0}
 
         # 推荐候选（rec）：只看市场本身的标准（涨幅额度/均价/资金/回撤/板数/板块前排），
         # 不因模拟盘是否已持有、当日是否已买、主线是否已占而排除——推荐是给其他账户看的信号。
@@ -2859,30 +2954,8 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
             prefetch_klines([h["code"] for h in hot_hits] + [c["code"] for _sc, c, _th in ranked][:8],
                             max_n=12)
 
-        # 机会提示 TOP3：纯市场标准的前 3（不受模拟盘持仓/已买影响；状态随轮更新，变动事件另走 update_watch）
-        # 排序：游资买点命中数优先 → 综合评分（见 rec_key）
-        st["top3"] = {"t": dt.strftime("%m-%d %H:%M"), "items": [
-            {"code": c["code"], "name": c["name"], "theme": th,
-             "price": round(c["q"]["price"], 2), "chg": round(c["q"]["chg"], 2),
-             "main": round((c.get("main") or 0) / 1e8, 2),
-             "score": round(sc, 1), "setup": "/".join(c.get("setups") or []),
-             "hot": int(c.get("hot") or 0),
-             "reason": pick_reason(c) + " · 评分%.1f" % sc} for sc, c, th in rec[:3]]}
-        # 主线板块方向 TOP4：今日热点方向前 4 各自选板块内前 3（同一纯市场可买标准，不因持仓/已买排除）
-        tgroups = []
-        for t in (snap.get("th") or [])[:4]:
-            tname, tsv = str(t[0] or ""), int(t[1] or 0)
-            rows = [(sc, c) for sc, c, _th in rec if tname in (c.get("themes") or [])]
-            rows.sort(key=lambda x: rec_key(x[0], x[1]))
-            tgroups.append({
-                "theme": tname, "strength": tsv,
-                "items": [{"code": c["code"], "name": c["name"],
-                           "price": round(c["q"]["price"], 2), "chg": round(c["q"]["chg"], 2),
-                           "score": round(sc, 1), "setup": "/".join(c.get("setups") or []),
-                           "hot": int(c.get("hot") or 0),
-                           "reason": pick_reason(c) + " · 评分%.1f" % sc} for sc, c in rows[:3]],
-            })
-        st["theme_top3"] = {"t": dt.strftime("%m-%d %H:%M"), "items": tgroups}
+        # 机会提示 TOP3 + 主线方向 TOP4（纯市场标准，不受模拟盘持仓/已买影响）
+        write_display_top(st, snap, rec, dt)
         # 游资买点票（含板块前三之外）：全部入统一提示池，不限 TOP3 / 前 3 / 条数
         if trade_now and not post_close and not close_auc:
             _sp = [(c, th, setups) for sc, c, th in rec if c.get("setups")] + offrank
@@ -3085,6 +3158,12 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
     elif trade_now and not entry_window:
         st["note"] = "非开仓时段：只跟踪持仓、只减不加"
     # 非交易时段不覆盖当日 note
+    # 非交易日/非开仓时段：整站快照的热点方向评分与热榜仍随刷新变化（行情不变），
+    # 机会 TOP3 / 主线方向 TOP4 始终按最新快照重算，但不开仓、不推提示、不改 note
+    if not rec_active:
+        _rec, _off = build_rec(st, snap, quotes, dt, today, hm, cands, theme_up,
+                               max_board, hint_mode=False, post_close=False, relaxed=True)
+        write_display_top(st, snap, _rec, dt)
 
     # 2.9) 机会/游资买点提示统一留痕（不限时间条数，只在首次/明显变化/失效/游资卖点时追加）
     if trade_now and quotes:
@@ -3154,7 +3233,11 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
 
     if not trade_now and not au_changed:
         sig = [today, st["regime"], st["note"], len(st["positions"]), len(st["closed"]),
-               len(st.get("auction") or [])]
+               len(st.get("auction") or []),
+               [(x.get("code"), x.get("score")) for x in ((st.get("top3") or {}).get("items") or [])],
+               [(g.get("theme"), g.get("strength"),
+                 [(x.get("code"), x.get("score")) for x in (g.get("items") or [])])
+                for g in ((st.get("theme_top3") or {}).get("items") or [])]]
         if st.get("idle_sig") == sig:
             print("[%s] 非交易时段状态无变化，跳过写盘 | %s" % (st["last_run"], st["regime"]), flush=True)
             return st
