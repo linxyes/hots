@@ -66,10 +66,14 @@ SNAP_MAX_AGE = 20           # 快照超过 20 分钟视为过期
 TOPN_THEME = 3              # 每主线按「买点质量排名」最多 3 只开仓（非涨幅前三）
 LAYER_ORDER = {"核心": 0, "人气": 1, "涨幅": 2, "资金": 3}  # 题材内角色分层（仅弱加分/展示，全天不作准入门槛）
 CHASE_RATIO = 0.5           # 追涨额度上限 = 当日涨停幅度 × 0.5（主板约 5%、创业板约 10%）
-SETUP_BONUS = 4             # 命中游资六式买点的基础加分（每多命中一式 +2）
+SETUP_BONUS = 10            # 命中游资六式确认买点的基础加分（按形态确认强度分档见 SETUP_WEIGHT）
+SETUP_STACK_BONUS = 5       # 每多命中一式共振的加分（共振=多路径资金共识，样本中 3 式以上胜率显著高于单式）
+# A股盘中证据强度排序：放量突破/竞价抢筹(右侧确认) > 尾盘强证据 > 回踩承接/蓄势(需次日验证)
+SETUP_WEIGHT = {"竞价抢筹": 11, "二次突破": 11, "尾盘突袭": 10,
+                "均线承接": 9, "弱转强": 9, "横盘蓄势": 9}
 USE_HOT_GATE = os.environ.get("HOT_GATE", "0") == "1"    # 旧热度硬门槛开关（默认关：热榜只加分不否决）
 TAIL_EVIDENCE = os.environ.get("TAIL_EVIDENCE", "1") != "0"  # 尾盘末段量价证据判定（A/B 开关）
-PROMPT_ONLY_SETUPS = ("尾盘异动",)   # 尾盘证据不足的形态：只做提示、不自动开仓
+PROMPT_ONLY_SETUPS = ("尾盘异动",)   # 尾盘证据不足的形态：只做提示，不加分、不计共振、不自动开仓
 TAIL_MIN_CHG30 = 1.0        # 尾盘突袭：14:30 后涨幅 ≥1%
 TAIL_MIN_SHARE30 = 12.0     # 尾盘突袭：末 30 分钟成交额占当日 ≥12%
 TAIL_VWAP_UP = 0.0          # 尾盘突袭：分时均价线末段须上移
@@ -2025,7 +2029,7 @@ def quality_rank_score(c, q):
     main = (c.get("main") or 0) / 1e8
     s += min(max(main, -1.0), 2.0) * 2.0
     if vwap > 0 and px > 0:
-        s += 2.0 if px >= vwap else -3.0
+        s += 0.5 if px >= vwap else -3.0      # 站上均价只是可买底线，不当优势加分
         dist = (px - vwap) / vwap * 100
         s += 2.0 if 0 <= dist <= 4.0 else (-2.0 if dist > 7.0 else 0.0)
     dd = (hi - px) / hi * 100 if hi > 0 else 99
@@ -2325,7 +2329,8 @@ def scan_hot_setups(st, snap, dt, today, hm, theme_chg, skip_codes=()):
         hits.append({"code": code, "name": info["n"], "theme": (info["cs"][0] if info["cs"] else ""),
                      "themes": list(info["cs"][:2]), "rank": info["r"], "list": info["lb"],
                      "price": round(px, 2), "chg": round(chg, 2), "setup": "/".join(setups),
-                     "setups": setups, "n_setup": len(setups), "boards": boards, "q": q,
+                     "setups": setups, "n_setup": len(confirmed_setups({"setups": setups})),
+                     "boards": boards, "q": q,
                      "zb": _zb, "zb_late": _zbl,
                      "prompt_late": any(s in PROMPT_ONLY_SETUPS for s in setups),
                      "tail": minute_tail_stats(code, today, hm) if "尾盘突袭" in setups else None})
@@ -2385,7 +2390,7 @@ def dragon_watch(snap, quotes, today, hm):
 
 def hot_risk(h):
     """热榜游资买点单笔风险档位：命中买点越多风险预算越高（1式 1.8% / 2式 2.2% / 3式及以上 2.5%）。"""
-    n = int(h.get("n_setup") or len(h.get("setups") or []) or 1)
+    n = int(h.get("n_setup") or len(confirmed_setups(h)) or 1)
     return HOT_RISK_TIERS[min(max(n, 1), len(HOT_RISK_TIERS)) - 1]
 
 
@@ -2438,10 +2443,15 @@ def _book_buy(st, c, sc, dt, today, equity, room, scale, logic, slip, risk=None,
     return p, amount, f
 
 
+def confirmed_setups(c):
+    """只返回六式确认买点：尾盘异动等只提示档不加分、不计共振、不提仓位档。"""
+    return [s for s in (c.get("setups") or []) if s not in PROMPT_ONLY_SETUPS]
+
+
 def rec_key(sc, c):
     """候选排序键：按全天统一的综合评分（买点质量 × 位置安全 × 板块协同）降序，
-    多式共振只作同分并列时的次级加权。机会 TOP3 / 主线 TOP4 与模拟盘下单顺序同源。"""
-    return (-sc, -len(c.get("setups") or []))
+    确认买点多式共振只作同分并列时的次级加权。机会 TOP3 / 主线 TOP4 与模拟盘下单顺序同源。"""
+    return (-sc, -len(confirmed_setups(c)))
 
 
 def entry_score(c):
@@ -2457,7 +2467,7 @@ def entry_score(c):
     s += min(max(main / 1e8, -3), 3) * 6                   # 主力净入每亿 +6 分
     s += min(max(q["chg"], -5), 12) * 0.6                  # 强势但不追高（降权，避免追高偏倚）
     vwap, px = q.get("vwap") or 0, q.get("price") or 0
-    s += 6 if vwap and px >= vwap else -12                 # 站上均价
+    s += 1 if vwap and px >= vwap else -10                 # 站上均价只是可买底线，轻加分；破均价重扣
     pos_dist = (px - vwap) / vwap * 100 if vwap and px else 0
     s += 3 if 0 <= pos_dist <= 4 else (-4 if pos_dist > 7 else 0)  # 位置安全：不过分偏离分时均价
     dd = (q["high"] - q["price"]) / q["high"] * 100 if q["high"] else 0
@@ -2476,16 +2486,21 @@ def entry_score(c):
     tl = c.get("tail") or {}
     if tl and (tl.get("chg30") or 0) >= TAIL_MIN_CHG30 and (tl.get("share30") or 0) >= TAIL_MIN_SHARE30:
         s += 3                                             # 末段放量抢筹证据（全天生效，尾盘尤重）
-    su = c.get("setups") or []
-    s += (SETUP_BONUS + 2 * (len(su) - 1)) if su else 0
+    su = confirmed_setups(c)
+    if su:
+        s += max(SETUP_WEIGHT.get(x, SETUP_BONUS) for x in su)
+        s += SETUP_STACK_BONUS * (len(su) - 1)             # 多式共振阶梯：单式 9~11 / 两式 14~16 / 三式 19~21
     return round(s, 1)
 
 
 def pick_reason(c):
     """机会票一句话选股原因（面板直接展示，不依赖悬停）。"""
     q, main = c["q"], (c.get("main") or 0) / 1e8
-    su = c.get("setups") or []
-    parts = ["买点" + "/".join(su)] if su else ["站上均价" if q["price"] >= q["vwap"] else "日内承接"]
+    conf = confirmed_setups(c)
+    weak = [s for s in (c.get("setups") or []) if s in PROMPT_ONLY_SETUPS]
+    parts = (["买点" + "/".join(conf)] if conf else []) + ["提示" + s for s in weak]
+    if not parts:
+        parts = ["站上均价" if q["price"] >= q["vwap"] else "日内承接"]
     _role = c.get("role")
     if _role:
         parts.append(_role + "层")
@@ -2677,7 +2692,7 @@ def write_display_top(st, snap, rec, dt, cands=None, star_day=None):
         {"code": c["code"], "name": c["name"], "theme": th,
          "price": round(c["q"]["price"], 2), "chg": round(c["q"]["chg"], 2),
          "main": round((c.get("main") or 0) / 1e8, 2),
-         "score": round(sc, 1), "setup": "/".join(c.get("setups") or []),
+         "score": round(sc, 1), "setup": "/".join(confirmed_setups(c)),
          "hot": int(c.get("hot") or 0),
          "reason": pick_reason(c) + " · 评分%.1f" % sc} for sc, c, th in rec[:3]]}
     tgroups = []
@@ -2692,7 +2707,7 @@ def write_display_top(st, snap, rec, dt, cands=None, star_day=None):
         for sc, c in rows[:3]:
             it = {"code": c["code"], "name": c["name"],
                   "price": round(c["q"]["price"], 2), "chg": round(c["q"]["chg"], 2),
-                  "score": round(sc, 1), "setup": "/".join(c.get("setups") or []),
+                  "score": round(sc, 1), "setup": "/".join(confirmed_setups(c)),
                   "hot": int(c.get("hot") or 0),
                   "reason": pick_reason(c) + " · 评分%.1f" % sc}
             items.append(it)
@@ -3637,6 +3652,20 @@ def refresh_display_offwindow(st, snap, dt, state_path):
     max_board = max([int(t[4] or 0) for t in (snap.get("th") or [])[:4]] or [0])
     _rec, _off = build_rec(work, snap, quotes, dt, q_today, q_hm, cands, theme_up,
                            max_board, hint_mode=False, post_close=True)
+    # 分钟分时接口偶发限流/维护时，沿用同交易日上一轮已确认的买点标签（只提示档仍由 confirmed_setups 排除），
+    # 避免展示层因接口抖动把确认买点误降级成「无买点」并错算评分
+    _old = {}
+    for _it in (st.get("top3") or {}).get("items") or []:
+        if _it.get("setup"):
+            _old[_it["code"]] = _it["setup"]
+    for _g in (st.get("theme_top3") or {}).get("items") or []:
+        for _it in (_g.get("items") or []):
+            if _it.get("setup"):
+                _old[_it["code"]] = _it["setup"]
+    if _old:
+        for _c in cands:
+            if not _c.get("setups") and _old.get(_c["code"]):
+                _c["setups"] = [x for x in _old[_c["code"]].split("/") if x]
     _pool = display_pool(work, snap, quotes, dt, today, q_hm, _rec, cands)
     old = json.dumps([st.get("top3"), st.get("theme_top3")], ensure_ascii=False, sort_keys=True)
     write_display_top(work, snap, _pool, dt, cands, star_day=q_today)
