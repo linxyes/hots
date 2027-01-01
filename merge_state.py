@@ -11,8 +11,19 @@
 
 用法：python3 merge_state.py <线上版本.json> <本轮快照.json> <输出.json>
 """
+import datetime
 import json
+import re
 import sys
+
+
+def alert_day(t, now):
+    m = re.match(r"(\d\d)-(\d\d) ", t or "")
+    if not m:
+        return "99999999"
+    mm, dd = int(m.group(1)), int(m.group(2))
+    y = now.year - 1 if (mm, dd) > (now.month, now.day) else now.year
+    return "%04d%02d%02d" % (y, mm, dd)
 
 
 def dedupe_alerts(a, b):
@@ -26,15 +37,33 @@ def dedupe_alerts(a, b):
                 continue
             seen.add(k)
             out.append(x)
-    return out[-80:]
+    out = out[-160:]
+    now = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8)))
+    days = set(alert_day(x.get("t"), now) for x in out)
+    keep = set(sorted(days)[-2:])   # 与 trade_sim.ALERT_KEEP_DAYS 一致：仅保留最近 2 天
+    return [x for x in out if alert_day(x.get("t"), now) in keep]
+
+
+def norm_rec_day(d, now):
+    """跨年误写到未来年份/月份的推荐池键（如 2027-01-01 写入的 20271231）并回上一年。"""
+    if len(d) == 8 and d.isdigit():
+        y, mm = int(d[:4]), int(d[4:6])
+        if y > now.year or (y == now.year and mm > now.month):
+            return "%04d%s" % (now.year - 1, d[4:])
+    return d
 
 
 def merge_recs(a, b):
+    now = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8)))
+    left, right = {}, {}
+    for src, dst in ((a or {}, left), (b or {}, right)):
+        for k, v in src.items():
+            dst.setdefault(norm_rec_day(k, now), []).extend(v or [])
     out = {}
-    days = list(dict.fromkeys(list((a or {}).keys()) + list((b or {}).keys())))
+    days = list(dict.fromkeys(list(left.keys()) + list(right.keys())))
     for d in days:
         rows = []
-        for src in ((a or {}).get(d) or [], (b or {}).get(d) or []):
+        for src in (left.get(d) or [], right.get(d) or []):
             for x in src:
                 if not isinstance(x, dict):
                     continue

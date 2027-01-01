@@ -70,7 +70,9 @@ SETUP_BONUS = 4             # 命中游资六式买点的基础加分（每多�
 HOT_SCAN_FROM, HOT_SCAN_END = 932, 1457   # 热榜票买点扫描窗口（开盘 2 分钟后至收盘集合竞价前）
 HOT_SCAN_GAP = 0            # 热榜票买点扫描最小间隔（秒）：机会/买点提示不限时间，每轮都扫
 HOT_SCAN_N = 100            # 热榜取前 N（1h 榜 + 日榜各前 N，去重后约 100–170 只）
-SETUP_CHG_STEP = 1.5        # 机会/买点再次提示的涨跌幅明显变化阈值（百分点）
+SETUP_CHG_STEP = 0.6        # 机会/买点再次提示的涨跌幅明显变化阈值（百分点，0.5%-0.8% 内；涨高后不再追高提示）
+SETUP_CHG_CAP = 8.0         # 涨幅≥8% 不再提示「机会变化/买点升级」（追不上），首次/失效/卖点仍提示
+ALERT_KEEP_DAYS = 2         # 提示记录保留最近 2 天，更早的随当日快照归档到 archive.json
 OP_PROMPT_MAX = 120         # 当日跟踪提示的标的数上限
 HOT_SLOT_EXTRA = 3          # 好的热榜游资买点票可在 3 个常规仓位之外再加 3 个仓位（总持仓上限 = MAX_POSITIONS + 3 = 6）
 HOT_RISK_TIERS = (0.018, 0.022, 0.025)   # 热榜游资买点单笔风险：1式1.8% / 2式2.2% / 3式及以上2.5%（多式共振给更大仓位）
@@ -152,7 +154,7 @@ def push_alert(st, dt, kind, text, key, gap=0):
         tsv[key] = dt.timestamp()
     al = st.setdefault("alerts", [])
     al.append({"t": dt.strftime("%m-%d %H:%M:%S"), "k": kind, "s": text})
-    st["alerts"] = al[-80:]
+    st["alerts"] = al[-160:]
 
 
 _REG_RANK = {"弱": 0, "中性": 1, "强": 2}
@@ -482,6 +484,47 @@ def pick_alert_day(mmdd, now=None):
         return day_key(now)
     y = now.year - 1 if (mm, dd) > (now.month, now.day) else now.year
     return "%04d%02d%02d" % (y, mm, dd)
+
+
+def prune_alerts(st, archive, now=None):
+    """提示记录只保留最近 ALERT_KEEP_DAYS 天（今日在前、昨日紧随），更早的按日期并入
+    archive.json 对应交易日快照的 alerts 字段；返回 archive 是否变动。"""
+    now = now or now_bj()
+    al = [a for a in (st.get("alerts") or []) if isinstance(a, dict)]
+    if not al:
+        return False
+
+    def _day(a):
+        t = a.get("t") or ""
+        return pick_alert_day(t, now) if re.match(r"^\d\d-\d\d ", t) else day_key(now)
+
+    groups = {}
+    for a in al:
+        groups.setdefault(_day(a), []).append(a)
+    days = sorted(groups)
+    keep = set(days[-ALERT_KEEP_DAYS:])
+    st["alerts"] = [a for a in al if _day(a) in keep]
+    if not isinstance(archive, dict):
+        return False
+    changed = False
+    for day in days[:-ALERT_KEEP_DAYS]:
+        entry = archive.get(day)
+        if not isinstance(entry, dict):
+            entry = {"date": day}
+            archive[day] = entry
+        merged, seen = [], set()
+        for x in (entry.get("alerts") or []) + groups[day]:
+            if not isinstance(x, dict):
+                continue
+            sig = (x.get("t"), x.get("k"), x.get("s"))
+            if sig in seen:
+                continue
+            seen.add(sig)
+            merged.append(x)
+        merged.sort(key=lambda x: x.get("t") or "")
+        entry["alerts"] = merged[-120:]
+        changed = True
+    return changed
 
 
 def migrate_recs(st, snap=None, quotes=None):
@@ -1702,20 +1745,24 @@ def op_prompt_alert(st, dt, today, code, name, theme, q, setups, src="游资买�
             txt = "买点失效：%s(%s) %s，涨幅%+.2f%%→%+.2f%%" % (
                 name, code, weak or "不再满足买点", pchg, chg)
             state = "weak"
-        elif su and pstate in ("weak", "sell") and abs(dchg) >= SETUP_CHG_STEP:
+        elif su and pstate in ("weak", "sell") and abs(dchg) >= SETUP_CHG_STEP and chg < SETUP_CHG_CAP:
             txt = "买点恢复：%s(%s) %s %+.2f%%→%+.2f%%" % (name, code, su, pchg, chg)
             state = "buy"
-        elif su and abs(dchg) >= SETUP_CHG_STEP:
+        elif su and abs(dchg) >= SETUP_CHG_STEP and chg < SETUP_CHG_CAP:
             nsu = len([x for x in su.split("/") if x])
             osu = len([x for x in before.split("/") if x])
             if nsu > osu:
                 txt = "买点升级：%s(%s) %s→%s %+.2f%%→%+.2f%%" % (
                     name, code, before or "无", su, pchg, chg)
             else:
-                txt = "机会变化：%s(%s) %s·%s 涨幅%+.2f%%→%+.2f%%" % (
+                txt = "机会变化：%s %s(%s) %s·%s %+.2f%%→%+.2f%%" % (
                     src, name, code, su, theme or "--", pchg, chg)
             state = "buy"
         else:
+            # 涨太高不追高提示，但仍刷新基准，避免后续回落时把涨幅差算大
+            if su and chg >= SETUP_CHG_CAP:
+                op[code] = {"d": today, "chg": chg, "price": px, "setup": su, "state": pstate,
+                            "name": name, "theme": theme or "", "t": dt.strftime("%H:%M")}
             return
     push_alert(st, dt, "机会", txt, "op:" + code)
     op[code] = {"d": today, "chg": chg, "price": px, "setup": su, "state": state,
@@ -3106,6 +3153,9 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
     st["intraday"] = {k: v for k, v in (st.get("intraday") or {}).items() if v.get("d") == today}
     if (st.get("hot_scan") or {}).get("d") != today:
         st["hot_scan"] = {}
+    # 4.6) 提示记录只留最近 2 天，更早的按日期归入 archive.json 对应快照
+    if prune_alerts(st, archive, dt):
+        save_json(archive_path, archive)
 
     if not trade_now and not au_changed:
         sig = [today, st["regime"], st["note"], len(st["positions"]), len(st["closed"]),

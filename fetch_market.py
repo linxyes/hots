@@ -2637,6 +2637,9 @@ def sync_archive(data, archive_path):
         return False
 
     entry = dict(data)
+    # 保留按日归档的模拟交易提示记录（trade_sim.prune_alerts 写入），避免定稿覆盖时丢失
+    if isinstance(old, dict) and old.get('alerts'):
+        entry['alerts'] = old['alerts']
     entry['kpl'] = kpl
     entry['kpl_src'] = 'kpl' if kpl else ''
     entry['zt_codes'] = zt_codes
