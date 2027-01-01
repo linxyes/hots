@@ -2473,14 +2473,16 @@ def score_breakdown(c):
     oc = q.get("open_chg") or 0
     main_y = main / 1e8
     main_ratio = main / (amt * 1e4) * 100 if amt > 0 else 0.0   # 主力净入/成交额(%)，消除体量偏差
+    dd = (hi - px) / hi * 100 if hi else 99.0                   # 日内回撤(%)，提前计算供③④共用
 
     # ① 板块环境 ≤18：强度×0.08(≤8) + 主线名次(≤4) + 强主线(≤2) + 板块最高连板(≤4，题材空间高度)
-    # 板块有 3 板以上说明空间打开、接力情绪与辨识度更强，利好题材内低位票；个股自身 ≥3 板仍在⑥扣分
+    # 空间高度按题材演进给分：0板无赚钱效应 −2，1板首日启动(最佳潜伏期) +1，2板 +2，3-4板空间打开 +3，≥5板 +4；
+    # 个股自身 ≥3 板仍在⑥扣分（题材高度利好低位票，不等于可追高位）
     env = min(c.get("strength") or 0, 100) * 0.08
-    env += 4 if c.get("rank") == 1 else 2 if c.get("rank") == 2 else 0
+    env += 4 if c.get("rank") == 1 else 2 if c.get("rank") == 2 else 1 if c.get("rank") else 0
     env += 2 if (c.get("strength") or 0) >= 70 else 0
     tb = int(c.get("theme_board") or 0)
-    env += 4 if tb >= 5 else 3 if tb >= 3 else 1 if tb == 2 else (-2 if tb == 1 else 0)
+    env += 4 if tb >= 5 else 3 if tb >= 3 else 2 if tb == 2 else 1 if tb == 1 else -2
 
     # ② 题材地位/热度 ≤8：角色(≤3) + 板块内质量排名(≤3) + 热榜(≤1.5)
     role = c.get("role") or c.get("layer") or ""
@@ -2495,24 +2497,37 @@ def score_breakdown(c):
     funds = 6.0 if main_ratio >= 6 else 4.0 if main_ratio >= 3 else 2.0 if main_ratio >= 1 else (
         1.0 if main_ratio >= 0 else -4.0 if main_ratio < -2 else 0.0)
     funds += 4.0 if main_y >= 3 else 3.0 if main_y >= 1.5 else 2.0 if main_y >= 0.5 else 1.0 if main_y > 0 else 0.0
-    funds += 5.0 if 1.2 <= vr <= 4 else 2.0 if vr > 4 else 2.0 if vr >= 1.2 else 1.0 if vr >= 0.8 else -3.0 if vr else 0.0
+    # 量比 >4 需分歧判断：贴日高的极端放量是攻击，高位放量回落是分歧/出货
+    if vr > 4:
+        funds += 2.0 if dd <= 1.0 else 0.0
+    elif 1.2 <= vr <= 4:
+        funds += 5.0
+    elif vr >= 0.8:
+        funds += 1.0
+    else:
+        funds += -3.0 if vr else 0.0
     funds += 1.0 if amt >= 20000 else 0.0
 
-    # ④ 位置与形态 ≤14：均价底线(≤0.5) + 偏离均价(≤1，>3.5%起扣、>5%重扣) + 回撤(≤3) + 涨幅倒U(≤4) + 竞价开盘(≤3)
+    # ④ 位置与形态 ≤14：均价底线(≤0.5) + 均价乖离(≤1，阈值按板种缩放) + 回撤(≤3)
+    #   + 涨幅倒U按「占涨停空间比例」(≤4，主板/创业板自适应) + 竞价开盘(≤3)
     pos = 0.5 if vwap and px >= vwap else -10.0
     dist = (px - vwap) / vwap * 100 if vwap and px else 0.0
-    if 0.3 <= dist <= 3.5:
+    dist_hi = 1.5 if str(c.get("code") or "").startswith("30") else 1.0    # 20cm 乖离阈值×1.5
+    if 0.3 <= dist <= 3.5 * dist_hi:
         pos += 1.0
-    elif dist > 5.0:
+    elif dist > 5.0 * dist_hi:
         pos -= 6.0
-    elif dist > 3.5:
+    elif dist > 3.5 * dist_hi:
         pos -= 2.5
-    dd = (hi - px) / hi * 100 if hi else 99.0
     pos += 3.0 if dd <= 0.5 else 1.5 if dd <= 1.5 else (-5.0 if dd > 4 else -2.5 if dd > 2.5 else 0.0)
-    lim = 15.0 if str(c.get("code") or "").startswith("30") else 10.0
-    pos += 4.0 if 2 <= chg <= 5 else 2.0 if 5 < chg <= 7 else 1.0 if 0 <= chg < 2 else (
-        -4.0 if chg >= lim - 0.8 else 0.0)
-    pos += 3.0 if 0.5 <= oc <= 3 else 1.0 if 0 <= oc < 0.5 else (-5.0 if oc < -1 else -3.0 if oc > 5 else 0.0)
+    # 涨幅倒U：按占涨停空间比例分档，主板 2%/5%/7.5% ↔ 创业板 3%/7.5%/11.25% 同一比例线
+    hard = 15.0 if str(c.get("code") or "").startswith("30") else 10.0
+    ratio = chg / hard * 100 if hard else 0.0
+    pos += 4.0 if 20 <= ratio < 50 else 2.0 if 50 <= ratio < 75 else 1.0 if 0 <= ratio < 20 else (
+        -2.0 if ratio >= 75 else 0.0)
+    # 竞价开盘：温和高开最强，3-5% 为竞价抢筹战法常见区给次优档，>7% 过分离才扣
+    pos += 3.0 if 0.5 <= oc <= 3 else 2.0 if 3 < oc <= 5 else 1.0 if 0 <= oc < 0.5 else (
+        -5.0 if oc < -1 else -3.0 if oc > 7 else 0.0)
 
     # ⑤ 六式确认买点 ≤40：单式 20~24，共振每多一式 +8（最多3式）；尾盘异动/站均价不给优势分
     su = confirmed_setups(c)
