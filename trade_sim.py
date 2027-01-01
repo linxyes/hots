@@ -148,6 +148,12 @@ def push_alert(st, dt, kind, text, key, gap=0):
         return
     if sigs.get(key) == text:
         return
+    # 并发合并可能丢失 alert_sig：同日同 key 同文案已留痕则不再重复写入
+    _prefix = dt.strftime("%m-%d ")
+    if any(str(a.get("t") or "").startswith(_prefix) and a.get("k") == kind and a.get("s") == text
+           for a in reversed((st.get("alerts") or [])[-80:])):
+        sigs[key] = text
+        return
     sigs[key] = text
     if gap:
         tsv[key] = dt.timestamp()
@@ -3309,8 +3315,8 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
             p["mark_pnl"] = round((q["price"] - p["open_price"]) * p["shares"], 2)
             p["mark_pct"] = round((q["price"] / p["open_price"] - 1) * 100, 2)
 
-    # 3.5) 当前研判状态行 + 多维度变动提示（只在变化时追加；9:20 前只建基线，9:20 起开始记录）
-    if trade_day and (915 <= hm < 930 or trade_now):
+    # 3.5) 当前研判状态行 + 多维度变动提示（只在变化时追加；非交易日也随最新快照的主线/候选变化留痕）
+    if (trade_day and (915 <= hm < 930 or trade_now)) or (not trade_day and quotes):
         update_watch(st, dt, snap, reg, trend, trend_desc, earning, quotes, today)
     # 3.6) 龙头战法独立观察池（连板天梯 ≥2 板，只提示不自动开仓，与低吸阈值分离）
     if trade_day and 915 <= hm < 1500:

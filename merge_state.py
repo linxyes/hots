@@ -94,6 +94,16 @@ def main():
     book = dict(remote.get("rec_codebook") or {})
     book.update(rnd.get("rec_codebook") or {})
     merged["rec_codebook"] = book
+    # 去重签名与冷却时间取并集（本轮优先），避免并发合并丢掉 alert_sig 造成同条提示重复写入
+    sig = dict(remote.get("alert_sig") or {})
+    sig.update(rnd.get("alert_sig") or {})
+    merged["alert_sig"] = sig
+    cool_ts = dict(remote.get("alert_ts") or {})
+    cool_ts.update(rnd.get("alert_ts") or {})
+    merged["alert_ts"] = cool_ts
+    chg_cool = dict(remote.get("chg_cool") or {})
+    chg_cool.update(rnd.get("chg_cool") or {})
+    merged["chg_cool"] = chg_cool
     with open(out_path, "w", encoding="utf-8") as f:
         json.dump(merged, f, ensure_ascii=False, separators=(",", ":"))
 
