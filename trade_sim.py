@@ -168,21 +168,42 @@ def drop_today_alerts(st, dt):
     return n
 
 
-def drop_non_trade_state(st, dt, state_path):
-    """周末（窗口外）：仅当日存在残留误提示时清理一次并落盘，其余时间不改任何状态。
-    工作日（含法定节假日休市）保留已留痕的盘前/主线/候选等热点方向变化提示，供回看。"""
+def drop_out_of_window_alerts(st, dt):
+    """清理当日落在 08:00–16:00 活动窗口之外的提示（周末整日清理），
+    保留窗口内已留痕的盘前/主线/候选等热点方向变化提示。返回清理条数。"""
     pre = dt.strftime("%m-%d ") + ""
     al = st.get("alerts") or []
+    weekend = dt.weekday() >= 5
+    kept, n = [], 0
+    for a in al:
+        t = str(a.get("t") or "")
+        if t.startswith(pre):
+            if weekend:
+                n += 1
+                continue
+            try:
+                hm = int(t[6:8]) * 100 + int(t[9:11])
+            except (ValueError, IndexError):
+                hm = -1
+            if not (ALERT_WIN_START <= hm <= ALERT_WIN_END):
+                n += 1
+                continue
+        kept.append(a)
+    if n:
+        st["alerts"] = kept
     pb = st.get("prebase")
-    has_al = any(str(a.get("t") or "").startswith(pre) for a in al)
-    has_pb = isinstance(pb, dict) and str(pb.get("t") or "").startswith(pre)
-    if not has_al and not has_pb:
+    if weekend and isinstance(pb, dict) and str(pb.get("t") or "").startswith(pre):
+        st["prebase"] = None
+    return n
+
+
+def drop_non_trade_state(st, dt, state_path):
+    """窗口外：只清理当日 08:00–16:00 之外的残留提示并落盘，其余状态不改。
+    工作日（含节假日休市）窗口内的热点方向变化提示保留供回看，16:00 截止。"""
+    n = drop_out_of_window_alerts(st, dt)
+    if not n:
         return False
-    drop_today_alerts(st, dt)
-    st["alert_cleared_day"] = day_key(dt)       # 合并线上状态时据此丢弃当日旧提示，避免清理后被 merge 合回来
-    op = st.get("op_prompt")
-    if isinstance(op, dict) and op.get("_d") == day_key(dt):
-        st["op_prompt"] = {}
+    st["alert_cleared_day"] = day_key(dt)       # 合并线上状态时据此丢弃当日超窗提示，避免清理后被 merge 合回来
     save_json(state_path, st)
     return True
 
@@ -3469,8 +3490,9 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
     # 窗口外直接返回、不写任何状态：不更新持仓/资产/研判/展示卡片，也不产生提示。
     if not in_trade_window(dt, trade_day):
         st = load_json(state_path, None) or fresh_state()
-        if dt.weekday() >= 5 and drop_non_trade_state(st, dt, state_path):
-            print("[%s] 周末：清理当日残留提示并保存" % dt.strftime("%m-%d %H:%M"), flush=True)
+        _n = drop_non_trade_state(st, dt, state_path)
+        if _n:
+            print("[%s] 窗口外：清理当日 08:00–16:00 之外的残留提示" % dt.strftime("%m-%d %H:%M"), flush=True)
         return st
     # 概念/行业板块实时涨跌幅（用于游资卖点：板块走强个股掉队 / 板块退潮）
     theme_chg = {}

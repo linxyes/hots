@@ -5,7 +5,7 @@
 期间若线上 trade_state 被手工回填/修复（如恢复历史盘中提示记录），
 直接覆盖会把线上独有的 alerts/rec_picks 冲掉。本脚本做无损合并：
   - alerts：两边按 (t,k,s) 去重取并集（保留历史，顺序去重，取最近 80 条）；
-    本轮标记 alert_cleared_day=今日（非交易日已清理当日提示）时，当日旧提示不再从线上合回来
+    本轮标记 alert_cleared_day=今日（已清理当日超窗提示）时，当日 08:00–16:00 之外的旧提示不再从线上合回来
   - rec_picks：按日期合并，同日按 code/name 去重（本轮字段覆盖线上，线上独有条目保留）
   - rec_codebook：合并（本轮优先）
   - 其余字段：本轮快照为准
@@ -27,15 +27,23 @@ def alert_day(t, now):
     return "%04d%02d%02d" % (y, mm, dd)
 
 
+def alert_hm(t):
+    m = re.search(r"\d\d-\d\d (\d\d):(\d\d)", t or "")
+    return int(m.group(1)) * 100 + int(m.group(2)) if m else -1
+
+
 def dedupe_alerts(a, b, drop_day=None):
     now = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8)))
+    drop_weekend = bool(drop_day and datetime.datetime.strptime(drop_day, "%Y%m%d").weekday() >= 5)
     out, seen = [], set()
     for lst in (a or [], b or []):
         for x in lst:
             if not isinstance(x, dict):
                 continue
             if drop_day and alert_day(x.get("t") or "", now) == drop_day:
-                continue                # 本轮已判定非交易日并清理当日提示：不从线上旧状态合回来
+                # 本轮已清理当日 08:00–16:00 之外的提示：窗口内留痕保留，超窗（周末整日）不合回来
+                if drop_weekend or not (800 <= alert_hm(x.get("t") or "") <= 1600):
+                    continue
             k = (x.get("t"), x.get("k"), x.get("s"))
             if k in seen:
                 continue
