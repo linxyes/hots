@@ -1307,9 +1307,10 @@ def _sell_track_step(book, px):
         book["rebounded"] = 1
 
 
-def minute_day_high(code, today, hm):
-    """当日分钟线截至 hm 的日内最高价及其分钟（精确到分钟）；分时不可用返回 None。
-    用于持仓 high/high_hm 精确化：原快照每轮取样会漏掉帧间极值、把最高时点记偏。"""
+def minute_day_high(code, today, hm, start_hm=930):
+    """当日分钟线 [start_hm, hm] 区间的最高价及其分钟（精确到分钟）；分时不可用返回 None。
+    用于持仓 high/high_hm 精确化：原快照每轮取样会漏掉帧间极值、把最高时点记偏；
+    当日新开仓从开仓分钟起算（与回测“买入分钟之后”口径一致），不把买入前的日内高点算进持仓。"""
     mins = fetch_today_minutes(code, today)
     if not mins:
         return None
@@ -1317,7 +1318,9 @@ def minute_day_high(code, today, hm):
     for m, px, cv, ca in mins:
         if m > hm:
             break
-        if px > 0 and (hi_px is None or px > hi_px):
+        if m < start_hm or px <= 0:
+            continue
+        if hi_px is None or px > hi_px:
             hi_px, hi_hm = px, m
     return (hi_px, hi_hm) if hi_px is not None else None
 
@@ -3321,7 +3324,12 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
             if px_now > float(p.get("high") or 0):
                 p["high"], p["high_hm"], p["high_d"] = px_now, hm, today
             if USE_MINUTE_POS:
-                _mh = minute_day_high(p["code"], today, hm)
+                _start = 930
+                if p.get("open_date") == today:
+                    _ot = str(p.get("open_time") or "")
+                    if len(_ot) >= 12:
+                        _start = int(_ot[8:12])          # 当日新开仓从开仓分钟起算，排除买入前日内高点
+                _mh = minute_day_high(p["code"], today, hm, _start)
                 if _mh:
                     _hp, _mhm = _mh
                     _old = float(p.get("high") or 0)
