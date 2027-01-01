@@ -623,6 +623,7 @@ def compact_market(d):
         "hk": mkt_rows(d["hk_top"]), "us": mkt_rows(d["us_top"]),
         "fx": d.get("formula") or "",
         "h100": d.get("h100") or {},              # 同花顺热榜前100（1h/日榜去重取最佳名次）：{代码: 名次}
+        "zbp": d.get("zbp") or [],                # 当日曾炸板代码（开盘啦+东财炸板池；仅当日快照有效）
     }
 
 def main(out_path="market_latest.json"):
@@ -751,6 +752,18 @@ def main(out_path="market_latest.json"):
         if k0 < anchor_day:
             gkey = k0
     gap = auction_gap_stats((arc_prev.get(gkey) or {}).get("zt_codes") or pe.get("zt_codes") or [])
+    # 当日曾炸板代码（供交易引擎降级“尾盘突袭/收盘竞价”追高）：开盘啦炸板池 + 东财炸板池
+    # 开盘啦统计日与快照交易日一致才采用（否则盘前可能拿到上一交易日池）
+    zbp_codes = []
+    if rf.get("day") and trade_date and rf.get("day") == trade_date:
+        try:
+            _, _em_zb = em_pool('getTopicZBPool', 'fbt:asc', zt_ds)
+            _em_zb = [str(c) for c in (_em_zb or []) if c]
+            _kz = kpl_zb_pool() or []
+            _kz_codes = [x["c"] for x in _kz if x.get("fbt") is not None or x["c"] in set(_em_zb)]
+            zbp_codes = sorted(set(_em_zb) | set(_kz_codes))
+        except Exception:
+            zbp_codes = []
     kp = {
         "fb": fb_n, "zt": mood.get("zt") if mood.get("zt") is not None else zt_n,
         "dt": rf.get("dt") if rf.get("dt") is not None else mood.get("dt"),
@@ -2011,6 +2024,7 @@ def main(out_path="market_latest.json"):
         "hk_top": hk_top, "us_top": us_top,
         "formula": "强度评分(单条满分100) = 席位(展示股中双榜前30，10席封顶/20分) + 涨停(展示股涨停，15家封顶/25分) + 连板高度(展示股连板，7板封顶/10分) + 资金方向(主力合计>0得5分) + 净流入只数(展示股主力为正，15只封顶/15分) + 板块共振(榜单排名5分+涨跌幅15分下跌扣分+全市场涨停5分仅上涨计入+启动加成5分，满分25分)，6因子权重合计100，统计样本=1h热榜100相关 ∪ 双榜前30 ∪ 全市场涨停（不含卡片底部虚线下的跟风票），统一按该样本计算",
         "h100": hot100,
+        "zbp": zbp_codes,
     }
     data = compact_market(data)
     with open(out_path, "w", encoding="utf-8") as f:
@@ -2209,6 +2223,32 @@ def kpl_zt_pool(rmap=None, zbc_map=None, lbc_map=None):
                 'kpl_reason': tags,
             })
     return out if out else None
+
+
+def kpl_zb_pool():
+    """开盘啦炸板个股明细（DailyLimitPerformance2 Type=5，PidType=1/2）。
+    PidType=1 行带炸板时间戳；PidType=2 行无时间戳且掺有大幅回撤股，调用方需按东财炸板池过滤。"""
+    out = {}
+    for pid in (1, 2):
+        body = {'PhoneOSNew': 1, 'apiv': 'w43', 'VerSion': '5.22.0.2', 'Order': 1,
+                'PidType': pid, 'Type': 5, 'st': 1000, 'Index': 0,
+                'c': 'HomeDingPan', 'a': 'DailyLimitPerformance2'}
+        try:
+            j = post(KPL_URLS['whhq'], headers=KPL_HDR, data=body, retries=1, timeout=8).json()
+        except Exception:
+            continue
+        if str(j.get('errcode')) != '0':
+            continue
+        for r in kpl_info_rows(j):
+            if not isinstance(r, list) or len(r) < 18 or not re.match(r'^\d{6}$', str(r[0])):
+                continue
+            c = str(r[0])
+            if pid == 2 and c in out:
+                continue
+            ts = r[13] if pid == 1 and isinstance(r[13], (int, float)) and r[13] > 1e9 else None
+            out[c] = {'c': c, 'n': str(r[1] or ''), 'fbt': kpl_ep_to_hhmmss(ts),
+                      'hybk': str(r[6] or ''), 'zdp': r[5] if isinstance(r[5], (int, float)) else None}
+    return list(out.values()) if out else None
 
 
 def em_zt_rows(date=None):
