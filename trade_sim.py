@@ -2585,9 +2585,9 @@ def display_pool(st, snap, quotes, dt, today, hm, rec, cands=None):
     where = {}
     for ti, t in enumerate(ths):
         tname, strength = str(t[0] or ""), int(t[1] or 0)
-        for arr, layer in ((t[8] or [], "核心"), (t[10] or [], "人气"),
-                           (t[14] if len(t) >= 16 else [], "涨幅"),
-                           (t[15] if len(t) >= 16 else [], "资金")):
+        for arr, layer, drole in ((t[8] or [], "核心", ""), (t[10] or [], "人气", "卡位"),
+                                  (t[14] if len(t) >= 16 else [], "涨幅", "启动"),
+                                  (t[15] if len(t) >= 16 else [], "资金", "边际")):
             for r in arr:
                 code = str(r[6] or "")
                 if len(code) == 6 and code.isdigit():
@@ -2595,7 +2595,7 @@ def display_pool(st, snap, quotes, dt, today, hm, rec, cands=None):
                     if cur is None:
                         where[code] = {"theme": tname, "strength": strength, "rank": ti + 1,
                                        "layer": layer, "lo": LAYER_ORDER.get(layer, 4),
-                                       "role": role_of(r[4] if len(r) > 4 else "")}
+                                       "role": role_of(r[4] if len(r) > 4 else "") or drole}
     pool, seen = [], set()
 
     def _add(c, th):
