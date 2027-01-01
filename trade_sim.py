@@ -1121,7 +1121,9 @@ def atr_stop_pct(code, price):
 # 背景：原六式判定用每轮实时快照跨轮差分近似分时形态（30秒–3分钟一帧），存在采样混叠，
 # 而命中式数直接决定仓位。这里改为取当日真实分钟线逐分钟回放，判定精度与回测一致；
 # 分时接口失败时自动降级回原快照近似，保证引擎不中断。可用环境变量 MINUTE_SETUP=0 关闭。
+# 游资卖点（持仓离场/观察票卖点提示）同样走分钟回放（MINUTE_SELL=0 可只关卖点；MINUTE_SETUP=0 全关）。
 USE_MINUTE_SETUP = os.environ.get("MINUTE_SETUP", "1") != "0"
+USE_MINUTE_SELL = USE_MINUTE_SETUP and os.environ.get("MINUTE_SELL", "1") != "0"
 _MIN_CACHE = {}      # {code: {"date": YYYYMMDD, "mins": [[hm,px,cumvol手,cumamt元],...]}}（每轮进程内缓存）
 _KVOL_CACHE = {}     # {code: 近5日平均每分钟成交量(手)}
 
@@ -1208,15 +1210,16 @@ def _avg_vol_per_min(code, today, st=None):
     return v
 
 
-def prefetch_minutes(codes, today, st=None, max_workers=8):
+def prefetch_minutes(codes, today, st=None, max_workers=8, need_vol=True):
     """并发预取候选的当日分钟线 + 近5日均量（均量按天持久化到 st['vpm']，当日只抓一次）。
-    只抓本轮缓存里没有的 code；任何单只失败静默忽略，留给 minute_buy_setup 自行降级。"""
+    need_vol=False 只预取分时（卖点回放只需分时，不请求日K）。
+    只抓本轮缓存里没有的 code；任何单只失败静默忽略，留给回放判定自行降级。"""
     todo = []
-    store = _vpm_store(st, today) if st is not None else {}
+    store = _vpm_store(st, today) if (st is not None and need_vol) else {}
     for code in dict.fromkeys(str(c) for c in codes if c):
         mc = _MIN_CACHE.get(code)
         has_min = mc is not None and mc.get("date") == today
-        has_vpm = code in _KVOL_CACHE or code in store
+        has_vpm = (not need_vol) or code in _KVOL_CACHE or code in store
         if has_min and has_vpm:
             continue
         todo.append(code)
@@ -1224,7 +1227,7 @@ def prefetch_minutes(codes, today, st=None, max_workers=8):
         return
 
     def _one(code):
-        if fetch_today_minutes(code, today):
+        if fetch_today_minutes(code, today) and need_vol:
             _avg_vol_per_min(code, today, st)      # 分时拿不到会走降级，不需要均量
 
     if len(todo) == 1:
@@ -1235,6 +1238,102 @@ def prefetch_minutes(codes, today, st=None, max_workers=8):
             list(ex.map(_one, todo))
     except Exception:
         pass
+
+
+def _minute_replay_quote(q, mins, hm):
+    """用当日分钟线重建截至 hm 的“当前快照” qq（现价/开/高/低/均价/涨幅/成交额/量），
+    返回 (qq, 上一分钟价)；分钟数据无效返回 None。卖点判定用（不判断历史信号，只看当前状态）。"""
+    prev = q.get("prev") or 0
+    if prev <= 0 or not mins:
+        return None
+    hi = lo = None
+    last = prev_last = cur = None
+    for (mhm, px, cv, ca) in mins:
+        if mhm > hm:
+            break
+        if px <= 0:
+            continue
+        if hi is None:
+            hi = lo = px
+        else:
+            if px > hi:
+                hi = px
+            if px < lo:
+                lo = px
+        prev_last = last
+        last = px
+        cur = (mhm, px, cv, ca)
+    if cur is None:
+        return None
+    _, _, cv, ca = cur
+    vwap = (ca / (cv * 100)) if cv > 0 else (q.get("vwap") or 0)
+    qq = dict(q)
+    qq.update({
+        "price": last,
+        "open": q.get("open") or (mins[0][1] if mins else last),
+        "high": max(hi, q.get("high") or 0),
+        "low": min(lo, q.get("low") or lo),
+        "vwap": vwap,
+        "chg": round((last / prev - 1) * 100, 2),
+        "amount": round(ca / 1e4, 1),
+        "volume": cv,
+    })
+    return qq, prev_last
+
+
+def _sell_track_step(book, px):
+    """卖点分时跟踪簿逐分钟推进（与 manage_position 跨轮跟踪同规则，分钟级精度）：
+    d_high 日内高点 / d_low 日内低点 / reb_high 自高点回落后的反抽高点 / rebounded 低点后是否反抽过。"""
+    if "d_low" not in book:
+        book["d_high"] = book["d_low"] = px
+        return
+    if px > (book.get("d_high") or 0):
+        book["d_high"], book["reb_high"] = px, None
+    if px < (book.get("d_low") or px):
+        book["d_low"] = px
+    if book.get("d_high") and px < book["d_high"] * 0.998:
+        if not book.get("reb_high") or px > book["reb_high"]:
+            book["reb_high"] = px
+    if book.get("d_low") and px > book["d_low"] * 1.01:
+        book["rebounded"] = 1
+
+
+def minute_sell_quote(code, q, hm, today):
+    """观察票游资卖点（盘中提示用）：当日分钟线回放重建的当前快照 qq；不可用/关闭返回 None（调用方用原快照）。"""
+    if not USE_MINUTE_SELL or not q:
+        return None
+    mins = fetch_today_minutes(code, today)
+    if not mins or len(mins) < 5:
+        return None
+    r = _minute_replay_quote(q, mins, hm)
+    return r[0] if r else None
+
+
+def minute_sell_state(p, q, hm, today):
+    """持仓游资卖点分钟回放：用当日分钟线逐分钟重建截至 hm 的跟踪簿（d_high/d_low/reb_high/rebounded）
+    与当前快照 qq，写回 p 供降级轮复用；返回 (qq, 上一分钟价)；分时不可用/关闭返回 None（调用方走跨轮近似）。"""
+    if not USE_MINUTE_SELL:
+        return None
+    mins = fetch_today_minutes(p.get("code"), today)
+    if not mins or len(mins) < 5:
+        return None
+    r = _minute_replay_quote(q, mins, hm)
+    if not r:
+        return None
+    qq, prev_last = r
+    book = {}
+    for (mhm, px, cv, ca) in mins:
+        if mhm > hm:
+            break
+        if px > 0:
+            _sell_track_step(book, px)
+    if not book:
+        return None
+    p["d_high"], p["d_low"] = book.get("d_high"), book.get("d_low")
+    p["reb_high"] = book.get("reb_high")
+    p["rebounded"] = book.get("rebounded") or 0
+    p["d_day"] = today
+    return qq, prev_last
 
 
 def _pre_minute_ok(c, q, main, hint_mode, post_close, max_board, today, hm):
@@ -2104,7 +2203,7 @@ def op_prompt_alert(st, dt, today, code, name, theme, q, setups, src="游资买�
     px = round(q.get("price") or 0, 2)
     su = "/".join(setups or [])
     before = (prev or {}).get("setup") or ""
-    sell = watch_sell_signal(q)
+    sell = watch_sell_signal(minute_sell_quote(code, q, hhmm(dt), today) or q)   # 卖点分钟回放，不可用降级原快照
     weak = "" if su else watch_weak_reason(q)
     if prev is None:
         if not su:
@@ -2153,6 +2252,17 @@ def flush_op_prompts(st, dt, today, hm, quotes, cands, q_today=None, q_hm=None):
     q_today/q_hm 为非交易日行情所属交易日/时间，保证收盘行情能通过新鲜度校验。"""
     if not cands and not st.get("op_prompt"):
         return
+    if USE_MINUTE_SELL and (q_today is None or q_today == today):
+        # 观察票卖点回放只需分时（不抓均量）：预取候选 + 仍处买点状态、待复查卖点的历史提示票
+        _mc = [x[0] for x in cands]
+        for _code, _pv in (st.get("op_prompt") or {}).items():
+            if _code.startswith("_") or _pv.get("state") in ("weak", "sell"):
+                continue
+            _q = quotes.get(_code)
+            if _q and quote_time_ok(_q.get("time"), today, hm):
+                _mc.append(_code)
+        if _mc:
+            prefetch_minutes(_mc, today, st, need_vol=False)
     seen = set()
     cands.sort(key=lambda x: -len(x[4] or []))
     for code, name, theme, q, setups, src, first_txt in cands:
@@ -2258,22 +2368,35 @@ def manage_position(st, p, q, ctx):
     ret = price / cost - 1
     peak = high / cost - 1
     pp = profit_params(sp)
-    # 当日分时结构跟踪（跨轮）：d_high 日内高点 / d_low 日内低点 / reb_high 自高点回落后的反抽高点
+    # 当日分时结构跟踪：优先用当日分钟线逐分钟重建（精确到分钟，与回测同口径）；
+    # 分时不可用/关闭时沿用旧的跨轮快照近似（当日首轮只建跟踪不触发，避免单点快照误判）
+    _ms = minute_sell_state(p, q, hm, today)
     tracked = "d_low" in p
     prev_rb = p.get("reb_high") or 0
-    if not tracked:
-        p["d_high"], p["d_low"] = q.get("high") or price, q.get("low") or price
-    else:
-        if (q.get("high") or 0) > (p.get("d_high") or 0):
-            p["d_high"], p["reb_high"] = q["high"], None
-        if q.get("low") and q["low"] < (p.get("d_low") or q["low"]):
-            p["d_low"] = q["low"]
-        if p.get("d_high") and price < p["d_high"] * 0.998:
-            if not p.get("reb_high") or price > p["reb_high"]:
-                p["reb_high"] = price
-        if p.get("d_low") and price > p["d_low"] * 1.01:
-            p["rebounded"] = 1
     last_px = p.get("last_px")
+    if _ms is not None:
+        jq, jpx, jlast = _ms[0], _ms[0]["price"], _ms[1]          # 分钟回放重建的判定快照
+        tracked, prev_rb = True, p.get("reb_high") or 0
+    else:
+        if p.get("d_day") != today:
+            # 跨日重置：当日分时结构只属于当天，避免沿用昨日高低点
+            for _k in ("d_high", "d_low", "reb_high", "rebounded", "last_px"):
+                p.pop(_k, None)
+            p["d_day"] = today
+            tracked, prev_rb, last_px = False, 0, None
+        if not tracked:
+            p["d_high"], p["d_low"] = q.get("high") or price, q.get("low") or price
+        else:
+            if (q.get("high") or 0) > (p.get("d_high") or 0):
+                p["d_high"], p["reb_high"] = q["high"], None
+            if q.get("low") and q["low"] < (p.get("d_low") or q["low"]):
+                p["d_low"] = q["low"]
+            if p.get("d_high") and price < p["d_high"] * 0.998:
+                if not p.get("reb_high") or price > p["reb_high"]:
+                    p["reb_high"] = price
+            if p.get("d_low") and price > p["d_low"] * 1.01:
+                p["rebounded"] = 1
+        jq, jpx, jlast = q, price, last_px
     qop, qprev = q.get("open") or 0, q.get("prev") or 0
     ochg = (qop / qprev - 1) * 100 if (qop > 0 and qprev > 0) else 0
 
@@ -2321,24 +2444,24 @@ def manage_position(st, p, q, ctx):
     # 4) 结构止损：跌破开仓日低点（缓冲 0.3R：主板 1.5%、20cm 2.25%）
     if p.get("open_low") and price <= p["open_low"] * (1 - 0.3 * sp) and price < cost:
         return _stop(sell_px, "跌破开仓日低点，承接失效止损", "结构止损")
-    # 4.5) 游资六式卖点（分时结构走坏；首轮仅建跟踪不触发，避免单点快照误判）
+    # 4.5) 游资六式卖点（分时结构走坏；分钟回放成功时 jpx/jq/jlast 为分钟重建状态，否则为实时快照）
     if tracked:
-        lu = q.get("limit_up") or 0
-        if lu and (q.get("high") or 0) >= lu * 0.999 and price < lu * 0.985 \
-                and (last_px is None or price < last_px):
+        lu = jq.get("limit_up") or 0
+        if lu and (jq.get("high") or 0) >= lu * 0.999 and jpx < lu * 0.985 \
+                and (jlast is None or jpx < jlast):
             return [_exit(p["shares"], sell_px, "涨停打开（炸板）未回封，按游资卖点离场", act="炸板离场")]
-        if ochg >= 0.5 and qop and price < qop * 0.997 and (last_px is None or price < last_px):
+        if ochg >= 0.5 and qop and jpx < qop * 0.997 and (jlast is None or jpx < jlast):
             return [_exit(p["shares"], sell_px,
                           "高开低走（高开%+.2f%%）跌破开盘价未站回，离场" % ochg, act="高开低走")]
         dh, rb = p.get("d_high") or 0, prev_rb
-        if dh and rb and rb < dh * 0.997 and price < rb * 0.994 and price < dh * 0.992 \
-                and (last_px is None or price <= last_px):
+        if dh and rb and rb < dh * 0.997 and jpx < rb * 0.994 and jpx < dh * 0.992 \
+                and (jlast is None or jpx <= jlast):
             return [_exit(p["shares"], sell_px,
                           "冲高回落（前高%.2f、二次上冲仅%.2f未过前高）拐头向下，离场" % (dh, rb),
                           act="冲高回落")]
         dl = p.get("d_low") or 0
-        if dl and int(p.get("rebounded") or 0) >= 1 and price <= dl * 1.002 \
-                and (last_px is None or price < last_px):
+        if dl and int(p.get("rebounded") or 0) >= 1 and jpx <= dl * 1.002 \
+                and (jlast is None or jpx < jlast):
             return [_exit(p["shares"], sell_px, "跌破前低（%.2f）反抽受压，离场" % dl, act="跌破前低")]
     # 5) 保本 / 移动止盈（止损线随浮盈上移，只上不下；不等到 +4% 才管）
     estop, etag = effective_stop(cost, high, sp)
@@ -2347,30 +2470,30 @@ def manage_position(st, p, q, ctx):
                      "%s：最高浮盈%+.1f%%，回落至 %.2f 触及上移止损线 %.2f，离场锁定" % (
                          etag, peak * 100, price, estop), etag, sl_flag=False)
     # 5.5) 游资卖点：板块在涨它却跌（掉队）/ 所属板块退潮 / 昨日涨停今日未转强
-    vwap = q.get("vwap") or 0
+    vwap = jq.get("vwap") or 0
     th_chg = ctx.get("theme_chg")
     theme = p.get("theme")
     if th_chg is not None:
         tc = th_chg.get(theme)
         if theme and theme not in ctx["themes_now"] and tc is not None and tc < -0.5 \
-                and vwap and price < vwap * 0.998 and (last_px is None or price < last_px):
+                and vwap and jpx < vwap * 0.998 and (jlast is None or jpx < jlast):
             return [_exit(p["shares"], sell_px,
                           "所属板块「%s」退潮（%+.2f%%）且跌破均价，离场" % (theme, tc), act="板块退潮")]
         if theme in ctx["themes_now"] and tc is not None and tc > 0.5 \
-                and q["chg"] < -0.5 and vwap and price < vwap * 0.998 \
-                and (last_px is None or price < last_px):
+                and (jq.get("chg") or 0) < -0.5 and vwap and jpx < vwap * 0.998 \
+                and (jlast is None or jpx < jlast):
             return [_exit(p["shares"], sell_px,
-                          "板块「%s」上涨（%+.2f%%）个股掉队（%+.2f%%），离场" % (theme, tc, q["chg"]),
+                          "板块「%s」上涨（%+.2f%%）个股掉队（%+.2f%%），离场" % (theme, tc, jq.get("chg") or 0),
                           act="板块掉队")]
     zt_prev = ctx.get("zt_prev")
-    if zt_prev and p["code"] in zt_prev and q["chg"] < 0 and vwap and price < vwap * 0.998 \
-            and qop and price < qop:
+    if zt_prev and p["code"] in zt_prev and (jq.get("chg") or 0) < 0 and vwap and jpx < vwap * 0.998 \
+            and qop and jpx < qop:
         return [_exit(p["shares"], sell_px,
-                      "昨日涨停今日未能转强（%+.2f%%）且跌破均价，离场" % q["chg"], act="昨日涨停转弱")]
+                      "昨日涨停今日未能转强（%+.2f%%）且跌破均价，离场" % (jq.get("chg") or 0), act="昨日涨停转弱")]
     # 6) 获利后的走弱信号（统一以 +1.5R 为门槛，避免在 0.5R 就把强势票卖飞）
     #    a 跌破分时均价  b 高位停滞 45 分钟未创新高且回落
-    vwap = q.get("vwap") or 0
-    if peak >= pp["half_at"] and ret > 0 and vwap and price < vwap * 0.998:
+    vwap = jq.get("vwap") or 0
+    if peak >= pp["half_at"] and ret > 0 and vwap and jpx < vwap * 0.998:
         return [_exit(p["shares"], sell_px,
                       "获利后跌破分时均价（%.3f），承接走弱止盈" % vwap, act="破均价止盈")]
     hh = p.get("high_hm") if p.get("high_d") == today else None
@@ -3041,6 +3164,9 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
     if trade_day and 925 <= hm <= 945 and st["positions"]:
         _auction_confirm_sells(st, quotes, dt, today)
     if trade_now and st["positions"]:
+        if USE_MINUTE_SELL:
+            # 先并发预取持仓当日分时（卖点回放用，均量不需要），避免逐只串行
+            prefetch_minutes([p["code"] for p in st["positions"]], today, st, need_vol=False)
         themes_now = [t[0] for t in (snap.get("th") or [])[:5]]
         ma_map = {}
         for p in st["positions"]:
