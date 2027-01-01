@@ -1236,7 +1236,7 @@ def chg_cap(code, q, breakout=False):
 
 def candidates(snap, quotes, funds):
     """从今日热点方向前 3 主线提取候选，并计算板块内「可买池」涨幅排名。"""
-    themes = (snap.get("th") or [])[:3]
+    themes = (snap.get("th") or [])[:4]
     hot = snap.get("h100") or {}                  # 同花顺热榜前100名次 {代码: 名次}
     out = {}
     theme_buyable = {}
@@ -1442,11 +1442,11 @@ def scan_hot_setups(st, snap, dt, today, hm, theme_chg, skip_codes=()):
     if not codes:
         return []
     qs = live_quotes(codes)
-    theme_up = {str(t[0] or "") for t in (snap.get("th") or [])[:3]
+    theme_up = {str(t[0] or "") for t in (snap.get("th") or [])[:4]
                 if int(t[1] or 0) >= 60 or theme_chg.get(str(t[0] or ""), 0) > 0}
     # 连板高度（快照 hn 为 lbc≥2 连板天梯：[名称, 代码, 连板数, ...]）：热榜票也套主线同款连板过滤
     ladder = {str(r[1]): int(r[2] or 0) for r in (snap.get("hn") or []) if len(r) > 2 and r[1]}
-    max_board = max([int(t[4] or 0) for t in (snap.get("th") or [])[:3]] or [0])
+    max_board = max([int(t[4] or 0) for t in (snap.get("th") or [])[:4]] or [0])
     hits = []
     for code in codes:
         q = qs.get(code)
@@ -2407,7 +2407,7 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
     zt_prev = [str(c) for c in ((archive.get(prev_key) or {}).get("zt_codes") or [])
                if re.match(r"^(60|00|30)\d{4}$", str(c))]
     cand_hint = []
-    for t in (snap.get("th") or [])[:3]:
+    for t in (snap.get("th") or [])[:4]:
         for arr in (t[8] or [], t[10] or [], t[14] if len(t) >= 16 else [], t[15] if len(t) >= 16 else []):
             cand_hint.extend(str(r[6] or "") for r in arr if len(r) > 6)
     # 竞价窗口：昨日归档主线的候选也要抓行情（竞价打板候选池来自 archive，不依赖当日快照）
@@ -2607,8 +2607,8 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
         n_main_held = sum(1 for x in st["positions"] if (x.get("src") or "main") != "hot")
         held_themes = _held_themes(st["positions"])
         cool = st.get("cool") or {}
-        max_board = max([int(t[4] or 0) for t in (snap.get("th") or [])[:3]] or [0])
-        theme_up = {str(t[0] or "") for t in (snap.get("th") or [])[:3]
+        max_board = max([int(t[4] or 0) for t in (snap.get("th") or [])[:4]] or [0])
+        theme_up = {str(t[0] or "") for t in (snap.get("th") or [])[:4]
                     if int(t[1] or 0) >= 60 or theme_chg.get(str(t[0] or ""), 0) > 0}
 
         # 推荐候选（rec）：只看市场本身的标准（涨幅额度/均价/资金/回撤/板数/板块前排），
