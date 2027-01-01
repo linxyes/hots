@@ -1903,10 +1903,10 @@ def main(out_path="market_latest.json"):
             return (0, 0, 0, 0, fv, s.get("chg") or 0)
 
         # 角色分层（全天统一，四层按「题材内角色」而非热度/涨幅排名）：
-        # ① 核心层 top_view：涨停(连板/首板) ∪ 双榜前30 ∪ 板块中军(概念成分主力净入靠前、非涨停、有定价权)
+        # ① 核心层 top_view：涨停(连板/首板) ∪ 双榜前30 ∪ 板块核心(概念成分主力净入靠前、非涨停、有定价权)
         # ② 卡位层 mid_view：样本其余票，按「卡位助攻」质量排序（资金承接 + 涨幅温和 + 热榜名次）
         # ③ 启动层 chg_rank：概念成分中低位启动（涨幅在可买额度内、资金为正、不过分追高）
-        # ④ 边际层 fund_rank：概念成分中资金效率（主力净入 / 涨幅）靠前的边际资金票
+        # ④ 潜伏层 fund_rank：概念成分中资金效率（主力净入 / 涨幅）靠前的潜伏资金票
         core = sorted([s for s in cand.values() if s["is_limit"] or s["code"] in union_top30_codes],
                       key=core_key, reverse=True)
         core_codes = {s["code"] for s in core}
@@ -1915,7 +1915,7 @@ def main(out_path="market_latest.json"):
             orig = s["orig"] or ("%d连板" % s["boards"] if (s["is_limit"] and s["boards"] >= 2) else "")
             push(top, s["code"], s["name"], s["chg"], orig, main_of(s["code"], s["is_limit"]))
 
-        # 板块中军：非涨停、主力净入靠前且涨幅健康，补足核心层里「真正可买、有资金定价权」的一批
+        # 板块核心：非涨停、主力净入靠前且涨幅健康，补足核心层里「真正可买、有资金定价权」的一批
         mid_money = []
         for r in (em_members_by_key.get(key) or []):
             c0 = str(r.get("code") or "")
@@ -1935,7 +1935,7 @@ def main(out_path="market_latest.json"):
             mid_money.append((mv0, c0, nm0, ch0))
         mid_money.sort(reverse=True)
         for mv0, c0, nm0, ch0 in mid_money[:3]:
-            push(top, c0, nm0, ch0, "中军", mv0)
+            push(top, c0, nm0, ch0, "核心", mv0)
             core_codes.add(c0)
 
         # 卡位/助攻：样本其余票按资金承接与涨幅健康度排序（不再单纯按热榜名次）
@@ -1992,7 +1992,7 @@ def main(out_path="market_latest.json"):
         for x in chg_pick:
             x[1]["orig"] = "启动"
         cc = {x[0] for x in chg_pick}
-        # 边际资金：单位涨幅对应的主力净入（净入效率），剔除已进启动层的票
+        # 潜伏资金：单位涨幅对应的主力净入（净入效率），剔除已进启动层的票
         fund_pool = []
         for x in pool:
             c0, cp, mv0 = x[0], x[1], x[2]
@@ -2002,7 +2002,7 @@ def main(out_path="market_latest.json"):
         fund_pool.sort(key=lambda t: -t[0])
         fund_pick = [x for _, x in fund_pool[:6]]
         for x in fund_pick:
-            x[1]["orig"] = "边际"
+            x[1]["orig"] = "潜伏"
         t["chg_rank"] = [x[1] for x in chg_pick]
         t["fund_rank"] = [x[1] for x in fund_pick]
 

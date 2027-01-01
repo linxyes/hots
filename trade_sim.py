@@ -2034,15 +2034,19 @@ def quality_rank_score(c, q):
     return round(s, 2)
 
 
-ROLE_WORDS = ("中军", "卡位", "启动", "边际")
+ROLE_WORDS = ("核心", "卡位", "启动", "潜伏")
+ROLE_ALIAS = {"中军": "核心", "边际": "潜伏"}
 
 
 def role_of(orig):
-    """从快照四层 chip 的 orig 标签提取题材内角色（兼容旧连板标签）。"""
+    """从快照四层 chip 的 orig 标签提取题材内角色（兼容旧「中军/边际」标签）。"""
     o = str(orig or "")
     for w in ROLE_WORDS:
         if w in o:
             return w
+    for old, new in ROLE_ALIAS.items():
+        if old in o:
+            return new
     return ""
 
 
@@ -2054,14 +2058,14 @@ def candidates(snap, quotes, funds):
     theme_buyable = {}
     for ti, t in enumerate(themes):
         name, strength, limits, mtxt = t[0], t[1], t[3], t[5]
-        groups = [(t[8] or [], "核心"), (t[10] or [], "人气")]
+        groups = [(t[8] or [], "核心", "核心"), (t[10] or [], "人气", "卡位")]
         if len(t) >= 16:
-            groups.append((t[14] or [], "涨幅"))
-            groups.append((t[15] or [], "资金"))
+            groups.append((t[14] or [], "涨幅", "启动"))
+            groups.append((t[15] or [], "资金", "潜伏"))
         else:
-            groups.append((t[10] or [], "观察"))
+            groups.append((t[10] or [], "观察", ""))
         rows = {}
-        for arr, layer in groups:
+        for arr, layer, drole in groups:
             for r in arr:
                 code = str(r[6] or "")
                 if not re.match(r"^(60|00|30)\d{4}$", code):
@@ -2084,7 +2088,7 @@ def candidates(snap, quotes, funds):
                     "layer_order": 9, "theme": name,
                     "theme_rank": 99, "theme_rank_std": 99,                     "theme_buyable": 0,
                     "hot": int(hot.get(code) or 0),       # 0=不在热榜前100
-                    "role": role_of(r[4] if len(r) > 4 else ""),
+                    "role": role_of(r[4] if len(r) > 4 else "") or drole,
                 })
                 if name not in rec["themes"]:
                     rec["themes"].append(name)
@@ -2092,7 +2096,7 @@ def candidates(snap, quotes, funds):
                 if lo < rec["layer_order"]:
                     rec["layer_order"] = lo
                     rec["layer"] = layer
-                _role = role_of(r[4] if len(r) > 4 else "")
+                _role = role_of(r[4] if len(r) > 4 else "") or drole
                 if _role and not rec["role"]:
                     rec["role"] = _role
                 rec["strength"] = max(rec["strength"], strength)
@@ -2479,9 +2483,6 @@ def pick_reason(c):
     q, main = c["q"], (c.get("main") or 0) / 1e8
     su = c.get("setups") or []
     parts = ["买点" + "/".join(su)] if su else ["站上均价" if q["price"] >= q["vwap"] else "日内承接"]
-    rk = c.get("theme_rank")
-    if isinstance(rk, int) and rk <= 3:
-        parts.append("板块第%d" % rk)
     _role = c.get("role")
     if _role:
         parts.append(_role + "层")
@@ -2573,9 +2574,10 @@ def display_buyable(code, q, boards=0):
 
 
 def display_pool(st, snap, quotes, dt, today, hm, rec, cands=None):
-    """机会 TOP3 / 主线 TOP4 统一候选池（昨天选股口径）：
-    主线严格 rec + 推荐池 rec_picks（满仓机会/热榜买点评分通道）合并，按同一可买底线复核，
-    用最新快照主线强度/热榜名次重算评分并排序；不涨停、不凑数、无特例放宽。"""
+    """机会 TOP1-2-3 / 主线方向 TOP4 统一候选池（全天同口径）：
+    rec + 推荐池 rec_picks + 全部主线可买候选 cands 合并，按同一 display_buyable 底线复核；
+    六式买点只作 entry_score 加分，不再作为展示/排行的硬门槛，未命中买点的票同样
+    按质量评分参与板块内排行、机会 TOP3 与热点方向★标注。不涨停、不凑数、无特例放宽。"""
     ths = (snap.get("th") or [])[:4]
     h100 = snap.get("h100") or {}
     theme_up = {str(t[0] or "") for t in ths if int(t[1] or 0) >= 60}
@@ -2585,9 +2587,9 @@ def display_pool(st, snap, quotes, dt, today, hm, rec, cands=None):
     where = {}
     for ti, t in enumerate(ths):
         tname, strength = str(t[0] or ""), int(t[1] or 0)
-        for arr, layer, drole in ((t[8] or [], "核心", ""), (t[10] or [], "人气", "卡位"),
+        for arr, layer, drole in ((t[8] or [], "核心", "核心"), (t[10] or [], "人气", "卡位"),
                                   (t[14] if len(t) >= 16 else [], "涨幅", "启动"),
-                                  (t[15] if len(t) >= 16 else [], "资金", "边际")):
+                                  (t[15] if len(t) >= 16 else [], "资金", "潜伏")):
             for r in arr:
                 code = str(r[6] or "")
                 if len(code) == 6 and code.isdigit():
@@ -2598,7 +2600,7 @@ def display_pool(st, snap, quotes, dt, today, hm, rec, cands=None):
                                        "role": role_of(r[4] if len(r) > 4 else "") or drole}
     pool, seen = [], set()
 
-    def _add(c, th):
+    def _add(c, th, try_setup=True):
         code = c["code"]
         if code in seen or code not in quotes:
             return
@@ -2623,7 +2625,7 @@ def display_pool(st, snap, quotes, dt, today, hm, rec, cands=None):
                 c["role"] = w["role"]
             if w["theme"] not in (c.get("themes") or []):
                 c["themes"] = list(c.get("themes") or []) + [w["theme"]]
-        if not c.get("setups"):
+        if try_setup and not c.get("setups"):
             try:
                 c["setups"] = buy_setup(c, q, hm, {}, sector_up=(c.get("theme") in theme_up))
             except Exception:
@@ -2650,14 +2652,19 @@ def display_pool(st, snap, quotes, dt, today, hm, rec, cands=None):
                          "theme_rank_std": base.get("theme_rank_std") or 99,
                          "boards": base.get("boards") or 0, "setups": list(base.get("setups") or [])})
             _add(base, base["theme"])
+    # 六式买点只加分不设门槛：全部主线可买候选（含未命中买点的原「备选」票）统一入池，
+    # 按同一质量评分参与机会 TOP3 / 板块 3 排 / 热点方向★标注，不强行补 setups
+    for c in (cands or []):
+        _add(dict(c), c.get("theme") or "", try_setup=False)
     pool.sort(key=lambda x: rec_key(x[0], x[1]))
     return pool
 
 
-def write_display_top(st, snap, rec, dt, cands=None):
-    """机会提示 TOP3 + 主线方向 TOP4：统一纯市场可买标准（不受模拟盘持仓/已买影响）。
-    每个热点方向固定 3 排推荐位：买点票优先，不足按同方向可买候选质量分补齐并标「备选」，
-    仍守 display_buyable 底线（不涨停、不超涨幅额度、站均价、回撤≤3%、成交额≥5000万）。
+def write_display_top(st, snap, rec, dt, cands=None, star_day=None):
+    """机会 TOP1-2-3 + 主线方向 TOP4：统一纯市场可买标准（不受模拟盘持仓/已买影响）。
+    rec 已由 display_pool 合并全部守 display_buyable 底线的主线候选；六式买点只作评分加分，
+    不再区分「买点票/备选票」，各方向固定 3 排，不足留占位，不凑涨停/高位票。
+    展示票同步写入 top_stars（热点方向模块★数据源）。
     时间直接取所用快照的 u（与页面顶部快照时间一致：非交易时段为最新一次刷新，
     交易日 08:00–16:00 内即该窗口最后一份快照），快照缺 u 时才回退当前运行时间。"""
     _t = str(snap.get("u") or "")
@@ -2671,38 +2678,37 @@ def write_display_top(st, snap, rec, dt, cands=None):
          "hot": int(c.get("hot") or 0),
          "reason": pick_reason(c) + " · 评分%.1f" % sc} for sc, c, th in rec[:3]]}
     tgroups = []
+    stars = {}
+    for it in st["top3"]["items"]:
+        stars[it["code"]] = {"code": it["code"], "name": it["name"], "t": _t}
     for t in (snap.get("th") or [])[:4]:
         tname, tsv = str(t[0] or ""), int(t[1] or 0)
         rows = [(sc, c) for sc, c, _th in rec if tname in (c.get("themes") or [])]
         rows.sort(key=lambda x: rec_key(x[0], x[1]))
-        if len(rows) < 3 and cands:
-            have = {c["code"] for _, c in rows}
-            fill = []
-            for c in cands:
-                if c["code"] in have or tname not in (c.get("themes") or []):
-                    continue
-                q0 = c.get("q")
-                if not q0 or not display_buyable(c["code"], q0, c.get("boards", 0)):
-                    continue
-                try:
-                    sc0 = entry_score(c)
-                except Exception:
-                    continue
-                cc = dict(c)
-                cc["alt"] = True
-                fill.append((sc0, cc))
-            fill.sort(key=lambda x: rec_key(x[0], x[1]))
-            rows.extend(fill[:3 - len(rows)])
-        tgroups.append({
-            "theme": tname, "strength": tsv,
-            "items": [{"code": c["code"], "name": c["name"],
-                       "price": round(c["q"]["price"], 2), "chg": round(c["q"]["chg"], 2),
-                       "score": round(sc, 1), "setup": "/".join(c.get("setups") or []),
-                       "hot": int(c.get("hot") or 0),
-                       "reason": ("备选 · " if c.get("alt") else "") + pick_reason(c) + " · 评分%.1f" % sc}
-                      for sc, c in rows[:3]],
-        })
+        items = []
+        for sc, c in rows[:3]:
+            it = {"code": c["code"], "name": c["name"],
+                  "price": round(c["q"]["price"], 2), "chg": round(c["q"]["chg"], 2),
+                  "score": round(sc, 1), "setup": "/".join(c.get("setups") or []),
+                  "hot": int(c.get("hot") or 0),
+                  "reason": pick_reason(c) + " · 评分%.1f" % sc}
+            items.append(it)
+            stars[it["code"]] = {"code": it["code"], "name": it["name"], "t": _t}
+        tgroups.append({"theme": tname, "strength": tsv, "items": items})
     st["theme_top3"] = {"t": _t, "items": tgroups}
+    _sd = str(star_day or "")
+    if not re.match(r"^\d{8}$", _sd):
+        _m = re.match(r"^(\d\d)-(\d\d)$", str(snap.get("td") or ""))
+        if _m:
+            yy = dt.year - 1 if (int(_m.group(1)), int(_m.group(2))) > (dt.month, dt.day) else dt.year
+            _sd = "%04d%s%s" % (yy, _m.group(1), _m.group(2))
+        else:
+            _sd = dt.strftime("%Y%m%d")
+    ts_map = st.get("top_stars")
+    if not isinstance(ts_map, dict):
+        ts_map = {}
+    ts_map[_sd] = list(stars.values())
+    st["top_stars"] = dict(sorted(ts_map.items())[-30:])
 
 
 def watch_sell_signal(q):
@@ -3968,7 +3974,8 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
                             max_n=12)
 
         # 机会提示 TOP3 + 主线方向 TOP4（纯市场可买标准，不受模拟盘持仓/已买影响）
-        write_display_top(st, snap, display_pool(st, snap, quotes, dt, today, hm, rec, cands), dt, cands)
+        write_display_top(st, snap, display_pool(st, snap, quotes, dt, today, hm, rec, cands),
+                          dt, cands, star_day=today)
         # 游资买点票（含板块前三之外）：全部入统一提示池，不限 TOP3 / 前 3 / 条数
         if trade_now and not post_close:
             _sp = [(c, th, setups) for sc, c, th in rec if c.get("setups")] + offrank
@@ -4213,7 +4220,7 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
         _rec, _off = build_rec(st, snap, quotes, dt, q_today, q_hm, cands, theme_up,
                                max_board, hint_mode=False, post_close=True)
         _pool = display_pool(st, snap, quotes, dt, today, hm, _rec, cands)
-        write_display_top(st, snap, _pool, dt, cands)
+        write_display_top(st, snap, _pool, dt, cands, star_day=q_today)
         # 提示记录同样跟随最新快照：行情不变，但热点评分/热榜/买点按最新快照重算，
         # 游资买点（含弱转强等六式）与 TOP3/TOP4 同源留痕，不限条数、不刷同质屏
         for _sc, _c, _th in _pool:
