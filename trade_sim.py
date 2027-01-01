@@ -1694,26 +1694,16 @@ def pick_reason(c):
 
 
 def build_rec(st, snap, quotes, dt, today, hm, cands, theme_up, max_board,
-              hint_mode=False, post_close=False, relaxed=False):
-    """按统一纯市场可买标准筛出推荐候选 rec 与板块前三之外/offrank 游资买点票。
-    relaxed=True 仅用于非交易日/非开仓时段：行情仍是上一交易日收盘价，
-    只放宽行情时间戳与资金缓存门槛，涨停/涨幅额度/均价/回撤/板数/买点/板块前三等
-    可买条件一概不放宽；不参与开仓、不下单、不推提示。"""
+              hint_mode=False, post_close=False):
+    """按统一纯市场可买标准筛出推荐候选 rec 与板块前三之外/offrank 游资买点票。"""
     snap_hot = snap.get("h100") or {}              # 同花顺热榜前100（旧快照无该字段时不启用该门槛）
     rec, offrank = [], []
     for c in cands:
         q, main = c["q"], c["main"]
         code = c["code"]
-        if q["volume"] <= 0:
+        if q["volume"] <= 0 or not quote_time_ok(q["time"], today, hm):
             continue
-        if relaxed:
-            if not re.match(r"^\d{14}$", str(q.get("time") or "")):
-                continue
-            ps = {}
-        else:
-            if not quote_time_ok(q["time"], today, hm):
-                continue
-            ps = _intraday_track(st, code, q, today, hm)
+        ps = _intraday_track(st, code, q, today, hm)
         lim_up = q["limit_up"] or q["prev"] * (1.2 if code.startswith("30") else 1.1)
         cap = chg_cap(code, q, False)              # 常规涨幅额度（主板约5%、20cm约10%）
         cap_bk = chg_cap(code, q, True)            # 突破型买点放宽额度（主板7%、20cm12%）
@@ -1726,12 +1716,12 @@ def build_rec(st, snap, quotes, dt, today, hm, cands, theme_up, max_board,
             continue                                   # 超过突破型放宽额度（7%/12%）不追；常规/突破型区分在买点确认后
         if q["price"] < q["vwap"] * 0.995:
             continue                                   # 跌破均价不接
-        if not relaxed and hm <= 1000 and q["open"] > 0 and q["price"] < q["open"]:
+        if hm <= 1000 and q["open"] > 0 and q["price"] < q["open"]:
             continue                                   # 9:45–10:00 开仓仍要求不破 9:25 竞价开盘价，避免高开低走
         if c.get("layer_order", 1) > 1:
             continue                                   # 关注度底线：只做核心层（涨停基因/双榜前30）或人气层（热榜相关），剔除纯涨幅/资金榜冷门票
-        if q["amount"] < 5000 or (not relaxed and not hint_mode and main < 5e6):
-            continue                                   # 流动性+主力净入门槛（≥5000 万；观察期/展示态不校验资金缓存）
+        if q["amount"] < 5000 or (not hint_mode and main < 5e6):
+            continue                                   # 流动性+主力净入门槛（≥5000 万；观察期不抓资金流，不校验主力净入）
         dd_intraday = (q["high"] - q["price"]) / q["high"] * 100
         if dd_intraday > 3.0:
             continue
@@ -1751,7 +1741,7 @@ def build_rec(st, snap, quotes, dt, today, hm, cands, theme_up, max_board,
             # 主线核心层（涨停基因/双榜前30，非纯涨幅/资金跟风）+ 成交额≥1亿 + 主力净入≥3000万（观察期不抓资金流，跳过该项）
             # + 游资买点≥2式共振；否则视为无人接力的冷门票跳过（防 500/1000 名后的票混进推荐）
             if not (c.get("layer") == "核心" and (q.get("amount") or 0) >= 10000
-                    and (hint_mode or relaxed or main >= 3e7) and len(setups) >= 2):
+                    and (hint_mode or main >= 3e7) and len(setups) >= 2):
                 continue
         c["setups"] = setups
         if rank_ok > TOPN_THEME:
@@ -1761,6 +1751,102 @@ def build_rec(st, snap, quotes, dt, today, hm, cands, theme_up, max_board,
         rec.append((entry_score(c), c, c["theme"]))
     rec.sort(key=lambda x: rec_key(x[0], x[1]))
     return rec, offrank
+
+
+def display_buyable(code, q, boards=0):
+    """机会展示的统一可买底线：涨停/接近涨停、超涨幅额度、破均价、高回撤、低成交额、3板+ 一律不进卡片。"""
+    if not q or (q.get("volume") or 0) <= 0:
+        return False
+    prev, px = q.get("prev") or 0, q.get("price") or 0
+    if prev <= 0 or px <= 0:
+        return False
+    lu = q.get("limit_up") or prev * (1.2 if code.startswith("30") else 1.1)
+    chg = (px / prev - 1) * 100
+    hi = q.get("high") or px
+    if chg >= (lu / prev - 1) * 100 - 0.4 or px >= lu * 0.999:
+        return False
+    if chg < 0.8 or chg > chg_cap(code, q, True) + 0.05:
+        return False
+    if px < (q.get("vwap") or 0) * 0.995 or (q.get("amount") or 0) < 5000:
+        return False
+    if hi > 0 and (hi - px) / hi * 100 > 3.0:
+        return False
+    return boards < 3
+
+
+def display_pool(st, snap, quotes, dt, today, hm, rec, cands=None):
+    """机会 TOP3 / 主线 TOP4 统一候选池（昨天选股口径）：
+    主线严格 rec + 推荐池 rec_picks（满仓机会/热榜买点评分通道）合并，按同一可买底线复核，
+    用最新快照主线强度/热榜名次重算评分并排序；不涨停、不凑数、无特例放宽。"""
+    ths = (snap.get("th") or [])[:4]
+    h100 = snap.get("h100") or {}
+    theme_up = {str(t[0] or "") for t in ths if int(t[1] or 0) >= 60}
+    ladder = {str(r[1]): int(r[2] or 0) for r in (snap.get("hn") or []) if len(r) > 2 and r[1]}
+    cmap = {c["code"]: c for c in (cands or [])}
+    where = {}
+    for ti, t in enumerate(ths):
+        tname, strength = str(t[0] or ""), int(t[1] or 0)
+        for arr, layer in ((t[8] or [], "核心"), (t[10] or [], "人气"),
+                           (t[14] if len(t) >= 16 else [], "涨幅"),
+                           (t[15] if len(t) >= 16 else [], "资金")):
+            for r in arr:
+                code = str(r[6] or "")
+                if len(code) == 6 and code.isdigit():
+                    lo = LAYER_ORDER.get(layer, 4)
+                    cur = where.get(code)
+                    if cur is None or lo < cur["lo"]:
+                        where[code] = {"theme": tname, "strength": strength, "rank": ti + 1,
+                                       "layer": layer, "lo": lo}
+    pool, seen = [], set()
+
+    def _add(c, th):
+        code = c["code"]
+        if code in seen or code not in quotes:
+            return
+        q = quotes[code]
+        boards = ladder.get(code, 0)
+        if not display_buyable(code, q, boards):
+            return
+        w = where.get(code) or {}
+        c["q"] = q
+        c["boards"] = c.get("boards") or boards
+        c["hot"] = int(h100.get(code) or 0)
+        if w:
+            c["strength"] = w["strength"]
+            c["rank"] = w["rank"]
+            c["layer"] = w["layer"]
+            c["layer_order"] = w["lo"]
+            if w["theme"] not in (c.get("themes") or []):
+                c["themes"] = list(c.get("themes") or []) + [w["theme"]]
+        if not c.get("setups"):
+            try:
+                c["setups"] = buy_setup(c, q, hm, {}, sector_up=(c.get("theme") in theme_up))
+            except Exception:
+                c["setups"] = []
+        seen.add(code)
+        pool.append((entry_score(c), c, c.get("theme") or th or ""))
+
+    for _sc, c, th in rec:
+        _add(c, th)
+    days = sorted((st.get("rec_picks") or {}).keys())[-2:]
+    for d in days:
+        for x in (st.get("rec_picks") or {}).get(d) or []:
+            code = str(x.get("code") or "")
+            if len(code) != 6 or not code.isdigit() or code in seen:
+                continue
+            base = dict(cmap.get(code) or {})
+            base.update({"code": code, "name": x.get("name") or base.get("name") or "",
+                         "main": base.get("main") or float(x.get("main") or 0) * 1e8,
+                         "theme": x.get("theme") or base.get("theme") or "",
+                         "themes": list(base.get("themes") or ([x["theme"]] if x.get("theme") else [])),
+                         "strength": base.get("strength") or 60, "rank": base.get("rank") or 9,
+                         "layer": base.get("layer") or "人气", "layer_order": base.get("layer_order") or 2,
+                         "theme_rank": base.get("theme_rank") or 99,
+                         "theme_rank_std": base.get("theme_rank_std") or 99,
+                         "boards": base.get("boards") or 0, "setups": list(base.get("setups") or [])})
+            _add(base, base["theme"])
+    pool.sort(key=lambda x: rec_key(x[0], x[1]))
+    return pool
 
 
 def write_display_top(st, snap, rec, dt):
@@ -2965,8 +3051,8 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
             prefetch_klines([h["code"] for h in hot_hits] + [c["code"] for _sc, c, _th in ranked][:8],
                             max_n=12)
 
-        # 机会提示 TOP3 + 主线方向 TOP4（纯市场标准，不受模拟盘持仓/已买影响）
-        write_display_top(st, snap, rec, dt)
+        # 机会提示 TOP3 + 主线方向 TOP4（纯市场可买标准，不受模拟盘持仓/已买影响）
+        write_display_top(st, snap, display_pool(st, snap, quotes, dt, today, hm, rec, cands), dt)
         # 游资买点票（含板块前三之外）：全部入统一提示池，不限 TOP3 / 前 3 / 条数
         if trade_now and not post_close and not close_auc:
             _sp = [(c, th, setups) for sc, c, th in rec if c.get("setups")] + offrank
@@ -3173,9 +3259,20 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
     # 机会 TOP3 / 主线方向 TOP4 始终按最新快照重算，但不开仓、不推提示、不改 note
     if not rec_active:
         refresh_status(st, dt, snap, reg, trend, trend_desc, earning, quotes)
-        _rec, _off = build_rec(st, snap, quotes, dt, today, hm, cands, theme_up,
-                               max_board, hint_mode=False, post_close=True, relaxed=True)
-        write_display_top(st, snap, _rec, dt)
+        # 非交易日行情仍是上一交易日收盘价：按行情所属交易日/收盘时间走同一套正常选股口径，
+        # 不设放宽分支；整站快照的热点评分/热榜仍实时刷新展示卡片
+        _m = re.match(r"^(\d\d)-(\d\d)$", str(snap.get("td") or ""))
+        q_today, q_hm = today, hm
+        if _m:
+            mm, dd = int(_m.group(1)), int(_m.group(2))
+            qy = dt.year - 1 if (mm, dd) > (dt.month, dt.day) else dt.year
+            q_today = "%04d%02d%02d" % (qy, mm, dd)
+            qt = max((str(v.get("time") or "") for v in quotes.values()), default="")
+            if len(qt) == 14:
+                q_hm = int(qt[8:10]) * 100 + int(qt[10:12])
+        _rec, _off = build_rec(st, snap, quotes, dt, q_today, q_hm, cands, theme_up,
+                               max_board, hint_mode=False, post_close=True)
+        write_display_top(st, snap, display_pool(st, snap, quotes, dt, today, hm, _rec, cands), dt)
 
     # 2.9) 机会/游资买点提示统一留痕（不限时间条数，只在首次/明显变化/失效/游资卖点时追加）
     if trade_now and quotes:
