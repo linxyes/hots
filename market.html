@@ -328,16 +328,18 @@ h+='</div>';
 }
 h+='<div class="ttab"><b>提示记录</b></div>';
 if(al.length){
-var byDay={},order=[];
-al.slice(-160).forEach(function(a){var d=(a.t||'').slice(0,5)||'今日';if(!byDay[d]){byDay[d]=[];order.push(d);}byDay[d].push(a);});
-if(st.prebase&&st.prebase.s&&!al.some(function(a){return a.k==='盘前'&&a.s===st.prebase.s;})){var pd=(st.prebase.t||'').slice(0,5)||'今日';if(!byDay[pd]){byDay[pd]=[];order.push(pd);}byDay[pd].unshift(st.prebase);}
+var dk=function(t){var m=/^(\d\d)-(\d\d) /.exec(t||'');if(!m)return'99999999';var mm=+m[1],dd=+m[2],n=new Date(),y=n.getFullYear();if(mm>n.getMonth()+1||(mm===n.getMonth()+1&&dd>n.getDate()))y-=1;return y+('0'+mm).slice(-2)+('0'+dd).slice(-2);};
+var byDay={};
+al.slice(-160).forEach(function(a){var d=dk(a.t);(byDay[d]||(byDay[d]=[])).push(a);});
+if(st.prebase&&st.prebase.s&&!al.some(function(a){return a.k==='盘前'&&a.s===st.prebase.s;})){var pd=dk(st.prebase.t);(byDay[pd]||(byDay[pd]=[])).push(st.prebase);}
 var alh='';
-order.reverse().forEach(function(d){alh+='<div class="taday">'+esc(d)+'</div>'+byDay[d].reverse().map(function(a){var k=a.k||'变动',cls=(k==='机会'||k==='竞价机会'||k==='竞价打板'||k==='成交')?'rec':(k==='情绪'?'weak':(k==='持仓'||k==='隔夜止损'?'risk':'pm'));return '<div class="ta '+cls+'"><span class="tat">'+esc(a.t||'')+'</span><span class="tak">'+esc(k)+'</span><span class="tas">'+esc(a.s||'')+'</span></div>';}).join('');});
+Object.keys(byDay).sort().reverse().forEach(function(d){var arr=byDay[d].slice().sort(function(x,y){return String(x.t||'').localeCompare(String(y.t||''))}).reverse();
+alh+='<div class="taday">'+esc(d.slice(4))+'</div>'+arr.map(function(a){var k=a.k||'变动',cls=(k==='机会'||k==='竞价机会'||k==='竞价打板'||k==='成交')?'rec':(k==='情绪'?'weak':(k==='持仓'||k==='隔夜止损'?'risk':'pm'));return '<div class="ta '+cls+'"><span class="tat">'+esc(a.t||'')+'</span><span class="tak">'+esc(k)+'</span><span class="tas">'+esc(a.s||'')+'</span></div>';}).join('');});
 h+='<div class="tal" id="talert">'+alh+'</div>';
 }else h+='<div class="tlogic">暂无提示</div>';
 $('tbox').innerHTML=h;fitAlerts();
 }
-function fitAlerts(){var tl=$('talert');if(!tl)return;var k=tl.children[13];tl.style.maxHeight=k?(k.offsetTop+k.offsetHeight+3)+'px':'none';}
+function fitAlerts(){var tl=$('talert');if(!tl)return;var k=tl.children[9];tl.style.maxHeight=k?(k.offsetTop+k.offsetHeight+3)+'px':'none';}
 window.addEventListener('resize',fitAlerts);
 function loadTrade(){
 var srcs=[
