@@ -1,0 +1,73 @@
+name: 六式胜率回测（盘后）
+
+on:
+  schedule:
+    # 北京时间 15:50（UTC 07:50），周一至周五；法定节假日由脚本内交易日判断跳过
+    - cron: '50 7 * * 1-5'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: backtest-daily
+  cancel-in-progress: false
+
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: 安装依赖
+        run: pip install requests
+
+      # 分时/日K缓存跨天积累：不入 git（避免仓库膨胀），靠 Actions cache 持久化。
+      # cache 上限 10GB、7 天未访问会驱逐；每日运行即保活。长假（>7天）后可能丢失，
+      # 脚本会重新抓取最近5日分时，历史样本需重新积累。
+      - name: 恢复分时缓存
+        uses: actions/cache@v4
+        with:
+          path: bt_data
+          key: bt-data-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: |
+            bt-data-${{ runner.os }}-
+
+      - name: 交易日判断
+        id: day
+        run: |
+          python3 - <<'PY'
+          import json, os
+          from datetime import datetime, timezone, timedelta
+          bj = datetime.now(timezone(timedelta(hours=8)))
+          try:
+              td = json.load(open('market_latest.json')).get('td')
+          except Exception:
+              td = None
+          ok = (td == bj.strftime('%m-%d')) and bj.weekday() < 5
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+              f.write('trade=%s\n' % ('true' if ok else 'false'))
+          print('今日 %s 快照td=%s → 交易日=%s' % (bj.strftime('%m-%d'), td, ok))
+          PY
+
+      - name: 抓取数据并回测
+        if: steps.day.outputs.trade == 'true'
+        run: python3 -u backtest_setups.py 2>&1 | tail -40
+
+      - name: 提交报告与明细
+        if: steps.day.outputs.trade == 'true'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add 六式胜率回测报告.md 回测交易明细.csv
+          if git diff --cached --quiet; then
+            echo "报告无变化，跳过提交"
+          else
+            git commit -m "chore: 六式胜率回测报告 $(date -u +%Y%m%d) [skip ci]"
+            for i in 1 2 3; do
+              git pull --rebase origin main && git push && break || sleep 5
+            done
+          fi

@@ -1,2 +1,5 @@
 __pycache__/
 *.pyc
+
+# 回测分时/日K缓存（靠 Actions cache 积累，不入 git）
+bt_data/

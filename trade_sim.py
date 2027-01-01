@@ -1117,6 +1117,112 @@ def atr_stop_pct(code, price):
     return round(min(max(r, lo), hi), 4)
 
 
+# ---------- 分钟级真分时六式判定（与回测 backtest_setups 同源同精度） ----------
+# 背景：原六式判定用每轮实时快照跨轮差分近似分时形态（30秒–3分钟一帧），存在采样混叠，
+# 而命中式数直接决定仓位。这里改为取当日真实分钟线逐分钟回放，判定精度与回测一致；
+# 分时接口失败时自动降级回原快照近似，保证引擎不中断。可用环境变量 MINUTE_SETUP=0 关闭。
+USE_MINUTE_SETUP = os.environ.get("MINUTE_SETUP", "1") != "0"
+_MIN_CACHE = {}      # {code: {"date": YYYYMMDD, "mins": [[hm,px,cumvol手,cumamt元],...]}}（每轮进程内缓存）
+_KVOL_CACHE = {}     # {code: 近5日平均每分钟成交量(手)}
+
+
+def _elapsed_min(hm):
+    h, m = hm // 100, hm % 100
+    if hm <= 1130:
+        return max(1, (h - 9) * 60 + m - 30)
+    return 120 + max(0, (h - 13) * 60 + m)
+
+
+def fetch_today_minutes(code, today):
+    """当日实时分钟分时（腾讯 minute/query，交易时段含当日实时分钟）。
+    返回 [[hm,px,cumvol手,cumamt元],...]（9:30–15:00）；非当日/失败返回 None。每轮独立进程，缓存仅本轮复用。"""
+    c = _MIN_CACHE.get(code)
+    if c is not None:
+        return c["mins"] if c["date"] == today else None
+    mins = None
+    try:
+        sym = _sym(code)
+        r = requests.get("https://web.ifzq.gtimg.cn/appstock/app/minute/query?code=" + sym,
+                         headers={"User-Agent": fm.UA}, timeout=8)
+        node = r.json()["data"][sym]["data"]
+        if str(node.get("date") or "") == today:
+            mins = []
+            for s in (node.get("data") or []):
+                p = s.split()
+                if len(p) >= 4:
+                    try:
+                        hm = int(p[0])
+                        if 930 <= hm <= 1500:
+                            mins.append([hm, float(p[1]), float(p[2]), float(p[3])])
+                    except ValueError:
+                        continue
+            if not mins:
+                mins = None
+    except Exception:
+        mins = None
+    _MIN_CACHE[code] = {"date": today, "mins": mins}
+    return mins
+
+
+def _avg_vol_per_min(code, today):
+    """近5个已收盘交易日平均每分钟成交量(手)，用于回放重建量比（与回测同口径）。失败返回 None。"""
+    if code in _KVOL_CACHE:
+        return _KVOL_CACHE[code]
+    v = None
+    try:
+        sym = _sym(code)
+        r = requests.get("https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get"
+                         "?param=%s,day,,,12,qfq" % sym, headers={"User-Agent": fm.UA}, timeout=8)
+        node = r.json()["data"][sym]
+        vols = []
+        for x in (node.get("qfqday") or node.get("day") or []):
+            d = str(x[0]).replace("-", "")
+            if d < today and len(x) >= 6:
+                try:
+                    vols.append(float(x[5]))
+                except (TypeError, ValueError):
+                    pass
+        vols = vols[-5:]
+        if vols:
+            v = sum(vols) / len(vols) / 240.0
+    except Exception:
+        v = None
+    _KVOL_CACHE[code] = v
+    return v
+
+
+def minute_buy_setup(st, code, c, q, hm, today, sector_up=False):
+    """六式买点判定（分钟级真分时回放）。取当日分钟线从开盘逐分钟回放 _intraday_track + buy_setup
+    至当前 hm，返回最后一分钟的 setups；分时不可用或关闭时降级为原跨轮快照近似（行为与旧版完全一致）。
+    无论走哪条路径都同步刷新 st['intraday'] 持久簿，保证降级时跨轮跟踪连续。"""
+    if not USE_MINUTE_SETUP:
+        ps = _intraday_track(st, code, q, today, hm)
+        return buy_setup(c, q, hm, ps, sector_up)
+    mins = fetch_today_minutes(code, today)
+    prev = q.get("prev") or 0
+    if not mins or prev <= 0 or len(mins) < 5:
+        ps = _intraday_track(st, code, q, today, hm)        # 降级：原快照近似
+        return buy_setup(c, q, hm, ps, sector_up)
+    avgv = _avg_vol_per_min(code, today)
+    op = mins[0][1]
+    hi = lo = mins[0][1]
+    book = {}
+    setups = []
+    for (mhm, px, cv, ca) in mins:
+        if mhm > hm:
+            break
+        hi, lo = max(hi, px), min(lo, px)
+        vwap = ca / (cv * 100) if cv > 0 else 0
+        vr = cv / (avgv * _elapsed_min(mhm)) if avgv else 0
+        qq = {"price": px, "open": op, "high": hi, "low": lo, "prev": prev,
+              "vwap": vwap, "vol_ratio": round(vr, 2), "amount": round(ca / 1e4, 1),
+              "chg": (px / prev - 1) * 100}
+        ps = _intraday_track(book, code, qq, today, mhm)
+        setups = buy_setup(c, qq, mhm, ps, sector_up)
+    _intraday_track(st, code, q, today, hm)                 # 同步持久簿（用实时快照 q，与过滤口径一致）
+    return setups
+
+
 def index_state():
     """指数 10 日线状态：allow / mixed / below / unknown，附说明。"""
     syms = [("sh000001", "上证"), ("sz399006", "创业板")]
@@ -1525,10 +1631,9 @@ def scan_hot_setups(st, snap, dt, today, hm, theme_chg, skip_codes=()):
         boards = ladder.get(code, 0)
         if boards >= 3 or (boards == 2 and max_board <= 3):
             continue                               # 不做 3 板及以上；最高板不高时不做 2 板（与主线一致，防高位接力）
-        ps = _intraday_track(st, code, q, today, hm)
         info = rank[code]
         up = any(cs in theme_up or (theme_chg.get(cs) or 0) > 0 for cs in info["cs"])
-        setups = buy_setup({"code": code}, q, hm, ps, sector_up=up)
+        setups = minute_buy_setup(st, code, {"code": code}, q, hm, today, sector_up=up)
         if not setups:
             continue
         is_bk = any(s in BREAKOUT_SETUPS for s in setups)
@@ -1735,7 +1840,7 @@ def build_rec(st, snap, quotes, dt, today, hm, cands, theme_up, max_board,
             continue                                   # 不做 3 板及以上
         if c["boards"] == 2 and max_board <= 3:
             continue                                   # 最高板不高时不做 2 板
-        setups = buy_setup(c, q, hm, ps, sector_up=(c["theme"] in theme_up))
+        setups = minute_buy_setup(st, code, c, q, hm, today, sector_up=(c["theme"] in theme_up))
         if not setups:
             continue                                   # 未走出游资六式买点不追（等确认，不买半山腰）
         is_bk = any(s in BREAKOUT_SETUPS for s in setups)
@@ -3013,7 +3118,7 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
                 continue                                   # 不做 3 板及以上
             if c["boards"] == 2 and max_board <= 3:
                 continue                                   # 最高板不高时不做 2 板
-            setups = buy_setup(c, q, hm, ps, sector_up=(c["theme"] in theme_up))
+            setups = minute_buy_setup(st, code, c, q, hm, today, sector_up=(c["theme"] in theme_up))
             if not setups:
                 continue                                   # 未走出游资六式买点不追（等确认，不买半山腰）
             is_bk = any(s in BREAKOUT_SETUPS for s in setups)
