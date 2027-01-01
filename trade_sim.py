@@ -1488,8 +1488,9 @@ def scan_hot_setups(st, snap, dt, today, hm, theme_chg, skip_codes=()):
                                                    "price", "chg", "setup", "n_setup")} for h in hits[:8]]}
     sigs = st.setdefault("alert_sig", {})
     for h in hits[:HOT_ALERT_MAX]:
-        if (day_key(dt) + ":hot_setup_" + h["code"]) in sigs:
-            continue                               # 同票同日只提示一次（买点升级/价格变化不重复刷屏）
+        if ((day_key(dt) + ":hot_setup_" + h["code"]) in sigs
+                or (day_key(dt) + ":setup_pick_" + h["code"]) in sigs):
+            continue                               # 同票同日只提示一次（买点升级/价格变化不重复刷屏；与主线买点提示去重）
         push_alert(st, dt, "机会",
                    "热榜买点：%s(%s) %s·%s榜第%d %.2f(%+.2f%%) [%s]" % (
                        h["name"], h["code"], h["theme"] or "--", h["list"], h["rank"],
@@ -2614,6 +2615,7 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
         # 不因模拟盘是否已持有、当日是否已买、主线是否已占而排除——推荐是给其他账户看的信号。
         snap_hot = snap.get("h100") or {}              # 同花顺热榜前100（旧快照无该字段时不启用该门槛）
         rec = []
+        offrank = []      # 命中游资买点但不在板块可买池前 3：只进提示记录，不进候选/不开仓
         for c in cands:
             q, main = c["q"], c["main"]
             code = c["code"]
@@ -2652,8 +2654,6 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
             if not is_bk and chg > cap + 0.05:
                 continue                                   # 常规涨幅额度 ≤ 涨停幅度×0.5（主板约5%、20cm约10%）
             rank_ok = c.get("theme_rank") if is_bk else c.get("theme_rank_std", c.get("theme_rank", 99))
-            if rank_ok > TOPN_THEME:
-                continue                                   # 只做板块可买池前 3（前排；突破型按放宽后可买池排名）
             if snap_hot and not snap_hot.get(code):
                 # 人气榜前100之外（榜外）：不硬剔除、也不加人气分，但须满足补偿条件才做——
                 # 主线核心层（涨停基因/双榜前30，非纯涨幅/资金跟风）+ 成交额≥1亿 + 主力净入≥3000万（观察期不抓资金流，跳过该项）
@@ -2662,6 +2662,10 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
                         and (hint_mode or main >= 3e7) and len(setups) >= 2):
                     continue
             c["setups"] = setups
+            if rank_ok > TOPN_THEME:
+                # 只做板块可买池前 3 开仓；游资买点票不受「前三」限制：记录里照样提示（不开仓）
+                offrank.append((c, c["theme"], setups))
+                continue
             rec.append((entry_score(c), c, c["theme"]))
         rec.sort(key=lambda x: rec_key(x[0], x[1]))
 
@@ -2691,9 +2695,9 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
              "main": round((c.get("main") or 0) / 1e8, 2),
              "score": round(sc, 1), "setup": "/".join(c.get("setups") or []),
              "hot": int(c.get("hot") or 0)} for sc, c, th in rec[:3]]}
-        # 主线板块方向 TOP3：今日热点方向前 3 各自选板块内评分前 3（同一纯市场可买标准，不因持仓/已买排除）
+        # 主线板块方向 TOP4：今日热点方向前 4 各自选板块内前 3（同一纯市场可买标准，不因持仓/已买排除）
         tgroups = []
-        for t in (snap.get("th") or [])[:3]:
+        for t in (snap.get("th") or [])[:4]:
             tname, tsv = str(t[0] or ""), int(t[1] or 0)
             rows = [(sc, c) for sc, c, _th in rec if tname in (c.get("themes") or [])]
             rows.sort(key=lambda x: rec_key(x[0], x[1]))
@@ -2705,6 +2709,21 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
                            "hot": int(c.get("hot") or 0)} for sc, c in rows[:3]],
             })
         st["theme_top3"] = {"t": dt.strftime("%m-%d %H:%M"), "items": tgroups}
+        # 游资买点票提示：不限是否 TOP3 / 板块前 3，命中即写提示记录（同票同日一次）
+        if trade_now and not post_close and not close_auc:
+            _sigs = st.setdefault("alert_sig", {})
+            _sp = [(c, th, setups) for sc, c, th in rec if c.get("setups")] + offrank
+            _sp.sort(key=lambda x: (-len(x[2]), -x[0]["q"]["chg"]))
+            for c, th, setups in _sp:
+                _dc = day_key(dt)
+                if (_dc + ":setup_pick_" + c["code"]) in _sigs or (_dc + ":hot_setup_" + c["code"]) in _sigs:
+                    continue                               # 同票同日只提示一次（热榜买点与主线买点不重复）
+                q = c["q"]
+                push_alert(st, dt, "机会",
+                           "游资买点：%s(%s) %s·%s %+.2f%%" % (
+                               c["name"], c["code"], "/".join(setups),
+                               (c.get("theme") or th or "--"), q["chg"]),
+                           "setup_pick_" + c["code"])
         if hint_mode:
             # 9:30–9:45 开盘观察期：只做机会提示，不自动下单（9:45 起由正常开仓规则决定）
             if rec:
