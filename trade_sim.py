@@ -71,6 +71,7 @@ HOT_SCAN_FROM, HOT_SCAN_END = 932, 1457   # 热榜票买点扫描窗口（开盘
 HOT_SCAN_GAP = 120          # 热榜票买点扫描最小间隔（秒），避免每轮都请求热榜+批量行情
 HOT_SCAN_N = 100            # 热榜取前 N（1h 榜 + 日榜各前 N，去重后约 100–170 只）
 HOT_ALERT_MAX = 3           # 单轮最多推送几条热榜买点提示（同票同日只推一次）
+SETUP_ALERT_MAX = 3          # 单轮最多推送几条主线游资买点提示（防一轮刷屏，未推送的下轮继续）
 HOT_SLOT_EXTRA = 3          # 好的热榜游资买点票可在 3 个常规仓位之外再加 3 个仓位（总持仓上限 = MAX_POSITIONS + 3 = 6）
 HOT_RISK_TIERS = (0.018, 0.022, 0.025)   # 热榜游资买点单笔风险：1式1.8% / 2式2.2% / 3式及以上2.5%（多式共振给更大仓位）
 HOT_MAX_POS_PCT = 0.40      # 热榜单票仓位上限（低于主线 50%：T+1 跳空下控制单票隔夜集中度，多式共振也不再顶到 50%）
@@ -198,7 +199,7 @@ def update_watch(st, dt, snap, reg, trend, trend_desc, earning, quotes, today):
     9:25 前后代表竞价方向，9:32 后代表开盘方向，按真实变化逐条记录昨日→竞价→开盘的演变。
     跨日首轮若落在 9:20 后，则直接用昨日收盘状态作为对比基准。"""
     hm = hhmm(dt)
-    ths = (snap.get("th") or [])[:3]
+    ths = (snap.get("th") or [])[:4]
     themes = [str(t[0] or "") for t in ths if t]
     tstr = [int(t[1] or 0) for t in ths if t]
     ctop = [str(x[0]) for x in (snap.get("ctop") or [])[:3] if x]
@@ -314,7 +315,7 @@ def update_watch(st, dt, snap, reg, trend, trend_desc, earning, quotes, today):
         else: up += 1
     if seg:
         head = "情绪转弱" if down > up else ("情绪回暖" if up > down else "情绪变化")
-        _chg_push(st, dt, today, "emo", 900, "情绪", "%s：%s" % (head, "、".join(seg)))
+        _chg_push(st, dt, today, "emo", 1200, "情绪", "%s：%s" % (head, "、".join(seg)))
 
     # 2) 主线
     h0, h1 = old.get("themes") or [], themes
@@ -330,10 +331,10 @@ def update_watch(st, dt, snap, reg, trend, trend_desc, earning, quotes, today):
                 if i < len(old.get("theme_strength") or []):
                     o_s = old["theme_strength"][i]
                     c_s = tstr[i] if i < len(tstr) else 0
-                    if abs(c_s - o_s) >= 15:
+                    if abs(c_s - o_s) >= 20:
                         seg.append("%s强度%d→%d" % (n, o_s, c_s))
         if seg:
-            _chg_push(st, dt, today, "theme", 900, "主线", "主线变化：" + "；".join(seg))
+            _chg_push(st, dt, today, "theme", 1200, "主线", "主线变化：" + "；".join(seg))
 
     # 3) 指数 / 赚钱效应
     seg = []
@@ -366,12 +367,8 @@ def update_watch(st, dt, snap, reg, trend, trend_desc, earning, quotes, today):
         if o3 and n3 and o3[0] != n3[0]:
             seg.append("第一 %s→%s" % ((old.get("top_name") or {}).get(o3[0], o3[0]),
                                          cur["top_name"].get(n3[0], n3[0])))
-        for c in n3:
-            os_ = (old.get("top_score") or {}).get(c)
-            if os_ is not None and abs(float(cur["top_score"].get(c) or 0) - float(os_)) >= 8:
-                seg.append("%s评分%.1f→%.1f" % (cur["top_name"].get(c, c), float(os_), float(cur["top_score"].get(c) or 0)))
         if seg:
-            _chg_push(st, dt, today, "top3", 300, "候选", "候选TOP3：" + "；".join(seg))
+            _chg_push(st, dt, today, "top3", 1200, "候选", "候选TOP3：" + "；".join(seg))
 
     # 5) 持仓预警
     pe = []
@@ -398,7 +395,7 @@ def update_watch(st, dt, snap, reg, trend, trend_desc, earning, quotes, today):
             pe.append("%s 跌破分时均价" % nm)
         th = c.get("theme")
         if th and th in h0 and th not in h1:
-            pe.append("%s 所属主线「%s」掉出前3" % (nm, th))
+            pe.append("%s 所属主线「%s」掉出前4" % (nm, th))
     if pe:
         _chg_push(st, dt, today, "pos:" + "|".join(sorted(pe))[:80], 600, "持仓", "持仓预警：" + "；".join(pe[:3]))
 
@@ -2743,7 +2740,7 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
             _sigs = st.setdefault("alert_sig", {})
             _sp = [(c, th, setups) for sc, c, th in rec if c.get("setups")] + offrank
             _sp.sort(key=lambda x: (-len(x[2]), -x[0]["q"]["chg"]))
-            for c, th, setups in _sp:
+            for c, th, setups in _sp[:SETUP_ALERT_MAX]:
                 _dc = day_key(dt)
                 if (_dc + ":setup_pick_" + c["code"]) in _sigs or (_dc + ":hot_setup_" + c["code"]) in _sigs:
                     continue                               # 同票同日只提示一次（热榜买点与主线买点不重复）
@@ -2942,25 +2939,9 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
                     if not old.get("t"):
                         old["t"] = dt.strftime("%m-%d %H:%M:%S")
                     push_alert(st, dt, "机会",
-                               "仍有机会：%s（%s，开仓价%.2f，现价%+.2f%%，主力净入%+.2f亿，评分%.1f）" % (
-                                   c["name"], th, q["price"], q["chg"], c["main"] / 1e8, sc),
-                               "pick:" + c["code"], gap=1800)
-        # 盘中研判留痕：情绪转弱 / 午后无新增开仓的一句话分析（标注具体时间）
-        if trade_now and not hint_mode and not post_close and not close_auc:
-            weak_now = reg["name"] == "弱" or reg["dt"] >= 42 or reg["zbl"] >= 35
-            if weak_now:
-                push_alert(st, dt, "情绪",
-                           "情绪转弱：涨停%d 跌停%d 炸板%.0f%% 不开新仓" % (
-                               reg["zt"], reg["dt"], reg["zbl"]),
-                           "weak:%d:%d" % (hm // 30, reg["score"]))
-            elif hm >= 1300 and not taken:
-                th0 = (snap.get("th") or [None])[0]
-                top_name = th0[0] if th0 else "--"
-                top_str = th0[1] if th0 else "--"
-                push_alert(st, dt, "研判",
-                           "午后%s · 涨停%d 跌停%d 炸板%.0f%% · 主线%s%s · 持仓%d只" % (
-                               reg["name"], reg["zt"], reg["dt"], reg["zbl"], top_name, top_str,
-                               len(st["positions"])), "pm:%d" % (hm // 30))
+                               "仍有机会：%s（%s，现价%+.2f%%，主力净入%+.2f亿，评分%.1f）" % (
+                                   c["name"], th, q["chg"], c["main"] / 1e8, sc),
+                               "pick_once:" + c["code"])
     elif trade_now and hard:
         st["note"] = "；".join(hard) + "，不开新仓"
     elif trade_now and not entry_window:
