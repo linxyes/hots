@@ -1631,6 +1631,27 @@ def entry_score(c):
     return round(s, 1)
 
 
+def pick_reason(c):
+    """机会票一句话选股原因（面板直接展示，不依赖悬停）。"""
+    q, main = c["q"], (c.get("main") or 0) / 1e8
+    su = c.get("setups") or []
+    parts = ["买点" + "/".join(su)] if su else ["站上均价" if q["price"] >= q["vwap"] else "日内承接"]
+    rk = c.get("theme_rank")
+    if isinstance(rk, int) and rk <= 3:
+        parts.append("板块第%d" % rk)
+    if c.get("layer"):
+        parts.append(c["layer"] + "层")
+    if main >= 0.1:
+        parts.append("主力+%.1f亿" % main)
+    hr = int(c.get("hot") or 0)
+    if 1 <= hr <= 100:
+        parts.append("热榜%d" % hr)
+    vr = q.get("vol_ratio") or 0
+    if vr >= 2:
+        parts.append("量比%.1f" % vr)
+    return " · ".join(parts)
+
+
 def entry_reason(c, reg):
     q, main = c["q"], c["main"] / 1e8
     return ("游资买点[%s]；%s主线(强度%d/%d涨停)%s层第%d位，竞价开%+.2f%%、现价%+.2f%%站上均价、量比%.1f、主力净入%+.2f亿，"
@@ -2382,6 +2403,12 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
     close_auc = trade_day and CLOSE_AUC_START <= hm < CLOSE_AUC_END
     trade_now = trade_day and (is_trading_session(hm) or after_hours)
     st["last_run"] = dt.strftime("%Y-%m-%d %H:%M:%S")
+    # 跨日保护：非当日生成的 TOP3/主线板块卡片一律清空，防止旧逻辑产物在非交易日/盘前残留
+    _td = dt.strftime("%m-%d")
+    for _k in ("top3", "theme_top3"):
+        _v = st.get(_k)
+        if isinstance(_v, dict) and _v.get("items") and not str(_v.get("t") or "").startswith(_td):
+            st[_k] = {"t": "", "items": []}
 
     # 9:44 第一轮全量由工作流置 OPEN_OBSERVE=1：只更新快照做观察提示、不开仓，确保 9:45 第二轮全量跑完再动手
     observe_round = os.environ.get("OPEN_OBSERVE") == "1"
@@ -2694,7 +2721,8 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
              "price": round(c["q"]["price"], 2), "chg": round(c["q"]["chg"], 2),
              "main": round((c.get("main") or 0) / 1e8, 2),
              "score": round(sc, 1), "setup": "/".join(c.get("setups") or []),
-             "hot": int(c.get("hot") or 0)} for sc, c, th in rec[:3]]}
+             "hot": int(c.get("hot") or 0),
+             "reason": pick_reason(c) + " · 评分%.1f" % sc} for sc, c, th in rec[:3]]}
         # 主线板块方向 TOP4：今日热点方向前 4 各自选板块内前 3（同一纯市场可买标准，不因持仓/已买排除）
         tgroups = []
         for t in (snap.get("th") or [])[:4]:
@@ -2706,7 +2734,8 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
                 "items": [{"code": c["code"], "name": c["name"],
                            "price": round(c["q"]["price"], 2), "chg": round(c["q"]["chg"], 2),
                            "score": round(sc, 1), "setup": "/".join(c.get("setups") or []),
-                           "hot": int(c.get("hot") or 0)} for sc, c in rows[:3]],
+                           "hot": int(c.get("hot") or 0),
+                           "reason": pick_reason(c) + " · 评分%.1f" % sc} for sc, c in rows[:3]],
             })
         st["theme_top3"] = {"t": dt.strftime("%m-%d %H:%M"), "items": tgroups}
         # 游资买点票提示：不限是否 TOP3 / 板块前 3，命中即写提示记录（同票同日一次）
