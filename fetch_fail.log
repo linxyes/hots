@@ -1,0 +1,3 @@
+rc=1 at 2027-01-02 07:58:16
+ths h1 失败: HTTPSConnectionPool(host='dq.10jqka.com.cn', port=443): Read timed out. (read timeout=15.0)
+同花顺核心榜单为空，保留旧快照
