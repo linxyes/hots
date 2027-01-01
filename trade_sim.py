@@ -1694,10 +1694,11 @@ def pick_reason(c):
 
 
 def build_rec(st, snap, quotes, dt, today, hm, cands, theme_up, max_board,
-              hint_mode=False, post_close=False, relaxed=False, display=False):
+              hint_mode=False, post_close=False, relaxed=False):
     """按统一纯市场可买标准筛出推荐候选 rec 与板块前三之外/offrank 游资买点票。
-    relaxed=True 用于非交易日/非开仓时段的展示卡片：行情仍是上一交易日收盘价，
-    放宽时间戳与资金缓存门槛，且不写日内跟踪状态；不参与开仓、不下单、不推提示。"""
+    relaxed=True 仅用于非交易日/非开仓时段：行情仍是上一交易日收盘价，
+    只放宽行情时间戳与资金缓存门槛，涨停/涨幅额度/均价/回撤/板数/买点/板块前三等
+    可买条件一概不放宽；不参与开仓、不下单、不推提示。"""
     snap_hot = snap.get("h100") or {}              # 同花顺热榜前100（旧快照无该字段时不启用该门槛）
     rec, offrank = [], []
     for c in cands:
@@ -1759,27 +1760,11 @@ def build_rec(st, snap, quotes, dt, today, hm, cands, theme_up, max_board,
             continue
         rec.append((entry_score(c), c, c["theme"]))
     rec.sort(key=lambda x: rec_key(x[0], x[1]))
-    if display:
-        # 非交易日/非开仓时段仅做展示：行情已收盘、盘中买点不再成立，
-        # 按最新快照的热点评分/热榜/分层名单补出各主线方向前 3，使卡片随整站刷新而更新（不开仓、不推提示）
-        have = {c["code"] for _sc, c, _th in rec}
-        for t in (snap.get("th") or [])[:4]:
-            tname = str(t[0] or "")
-            pool = [c for c in cands
-                    if c["code"] not in have and tname in (c.get("themes") or [])
-                    and c["q"].get("volume", 0) > 0
-                    and re.match(r"^\d{14}$", str(c["q"].get("time") or ""))]
-            pool.sort(key=lambda c: (-entry_score(c), -int(c.get("hot") or 0)))
-            for c in pool[:3]:
-                c["setups"] = c.get("setups") or []
-                rec.append((entry_score(c), c, tname))
-                have.add(c["code"])
-        rec.sort(key=lambda x: -x[0])   # 展示态无盘中买点意义，统一按最新快照评分排
     return rec, offrank
 
 
-def write_display_top(st, snap, rec, dt, cands=None, display=False):
-    """机会提示 TOP3 + 主线方向 TOP4：纯市场标准（不受模拟盘持仓/已买影响）。"""
+def write_display_top(st, snap, rec, dt):
+    """机会提示 TOP3 + 主线方向 TOP4：统一纯市场可买标准（不受模拟盘持仓/已买影响）。"""
     st["top3"] = {"t": dt.strftime("%m-%d %H:%M"), "items": [
         {"code": c["code"], "name": c["name"], "theme": th,
          "price": round(c["q"]["price"], 2), "chg": round(c["q"]["chg"], 2),
@@ -1791,14 +1776,7 @@ def write_display_top(st, snap, rec, dt, cands=None, display=False):
     for t in (snap.get("th") or [])[:4]:
         tname, tsv = str(t[0] or ""), int(t[1] or 0)
         rows = [(sc, c) for sc, c, _th in rec if tname in (c.get("themes") or [])]
-        rows.sort(key=(lambda x: -x[0]) if display else (lambda x: rec_key(x[0], x[1])))
-        if len(rows) < 3 and cands:
-            # 收盘/非交易日展示：方向内强势票多已涨停，按最新快照分层+热榜补足该方向前 3（仅展示，不提示可买）
-            have = {c["code"] for _sc, c in rows}
-            extra = [c for c in cands if tname in (c.get("themes") or []) and c["code"] not in have]
-            extra.sort(key=lambda c: (-entry_score(c), -int(c.get("hot") or 0)))
-            rows.extend((entry_score(c), c) for c in extra[:3 - len(rows)])
-            rows.sort(key=lambda x: -x[0])
+        rows.sort(key=lambda x: rec_key(x[0], x[1]))
         tgroups.append({
             "theme": tname, "strength": tsv,
             "items": [{"code": c["code"], "name": c["name"],
@@ -3196,8 +3174,8 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
     if not rec_active:
         refresh_status(st, dt, snap, reg, trend, trend_desc, earning, quotes)
         _rec, _off = build_rec(st, snap, quotes, dt, today, hm, cands, theme_up,
-                               max_board, hint_mode=False, post_close=False, relaxed=True, display=True)
-        write_display_top(st, snap, _rec, dt, cands, display=True)
+                               max_board, hint_mode=False, post_close=True, relaxed=True)
+        write_display_top(st, snap, _rec, dt)
 
     # 2.9) 机会/游资买点提示统一留痕（不限时间条数，只在首次/明显变化/失效/游资卖点时追加）
     if trade_now and quotes:
