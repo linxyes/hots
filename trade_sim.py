@@ -66,11 +66,16 @@ SNAP_MAX_AGE = 20           # 快照超过 20 分钟视为过期
 TOPN_THEME = 3              # 每主线按「买点质量排名」最多 3 只开仓（非涨幅前三）
 LAYER_ORDER = {"核心": 0, "人气": 1, "涨幅": 2, "资金": 3}  # 题材内角色分层（仅弱加分/展示，全天不作准入门槛）
 CHASE_RATIO = 0.5           # 追涨额度上限 = 当日涨停幅度 × 0.5（主板约 5%、创业板约 10%）
-SETUP_BONUS = 10            # 命中游资六式确认买点的基础加分（按形态确认强度分档见 SETUP_WEIGHT）
-SETUP_STACK_BONUS = 5       # 每多命中一式共振的加分（共振=多路径资金共识，样本中 3 式以上胜率显著高于单式）
+# 百分制综合评分（满分 100，六维预算合计 100）：
+# ①板块环境 18 + ②题材地位/热度 8 + ③资金与量能 16 + ④位置与形态 14
+# + ⑤六式确认买点 40 + ⑥协同与板位 4 = 100，负分项为风控扣分，最终 clamp 至 [0,100]
+SCORE_CAP = 100.0
+SETUP_BONUS = 20            # 六式确认买点缺省权重（按形态确认强度分档见 SETUP_WEIGHT）
+SETUP_STACK_BONUS = 8       # 每多命中一式共振的加分（最多计 3 式，避免无上限膨胀）
+SETUP_MAX_COUNT = 3         # 共振计分上限（第 4 式起不再加分，仅作提示文本）
 # A股盘中证据强度排序：放量突破/竞价抢筹(右侧确认) > 尾盘强证据 > 回踩承接/蓄势(需次日验证)
-SETUP_WEIGHT = {"竞价抢筹": 11, "二次突破": 11, "尾盘突袭": 10,
-                "均线承接": 9, "弱转强": 9, "横盘蓄势": 9}
+SETUP_WEIGHT = {"竞价抢筹": 24, "二次突破": 24, "尾盘突袭": 22,
+                "均线承接": 20, "弱转强": 20, "横盘蓄势": 20}
 USE_HOT_GATE = os.environ.get("HOT_GATE", "0") == "1"    # 旧热度硬门槛开关（默认关：热榜只加分不否决）
 TAIL_EVIDENCE = os.environ.get("TAIL_EVIDENCE", "1") != "0"  # 尾盘末段量价证据判定（A/B 开关）
 PROMPT_ONLY_SETUPS = ("尾盘异动",)   # 尾盘证据不足的形态：只做提示，不加分、不计共振、不自动开仓
@@ -2025,7 +2030,9 @@ def quality_rank_score(c, q):
     涨幅只作额度内的弱加分，不再「谁涨得多谁排前面」。"""
     px, vwap = q.get("price") or 0, q.get("vwap") or 0
     hi = q.get("high") or px
-    s = {"核心": 3.0, "人气": 2.0, "涨幅": 1.0, "资金": 1.0}.get(c.get("layer"), 0.0)
+    role = c.get("role") or c.get("layer") or ""
+    s = {"核心": 3.0, "卡位": 2.0, "启动": 1.5, "潜伏": 1.0,
+         "人气": 2.0, "涨幅": 1.0, "资金": 1.0}.get(role, 0.0)
     main = (c.get("main") or 0) / 1e8
     s += min(max(main, -1.0), 2.0) * 2.0
     if vwap > 0 and px > 0:
@@ -2454,43 +2461,71 @@ def rec_key(sc, c):
     return (-sc, -len(confirmed_setups(c)))
 
 
-def entry_score(c):
-    """全天统一的开仓综合打分：板块状态 + 角色定位(弱) + 资金承接 + 买点质量 + 位置安全 + 板块协同。
-    层标签与热榜名次只做轻加分，不再决定准入；排序核心是「买点质量 × 位置安全 × 板块协同」。"""
+def score_breakdown(c):
+    """百分制综合评分的六维明细（预算合计 100，用于定位每一分的来源）。"""
     q, main = c["q"], c["main"]
-    s = 0.0
-    s += min(c["strength"], 100) * 0.12                    # 板块状态（环境系数）
-    s += 10 if c["rank"] == 1 else 6 if c["rank"] == 2 else 3
-    s += {"核心": 4.0, "人气": 2.0, "涨幅": 1.0, "资金": 1.0}.get(c.get("layer"), 0.0)  # 角色弱加分
-    hr = c.get("hot") or 0                                 # 热榜只加分不否决（前30 +2 / 前100 +1）
-    s += 2 if 1 <= hr <= 30 else 1 if 31 <= hr <= 100 else 0
-    s += min(max(main / 1e8, -3), 3) * 6                   # 主力净入每亿 +6 分
-    s += min(max(q["chg"], -5), 12) * 0.6                  # 强势但不追高（降权，避免追高偏倚）
     vwap, px = q.get("vwap") or 0, q.get("price") or 0
-    s += 1 if vwap and px >= vwap else -10                 # 站上均价只是可买底线，轻加分；破均价重扣
-    pos_dist = (px - vwap) / vwap * 100 if vwap and px else 0
-    s += 3 if 0 <= pos_dist <= 4 else (-4 if pos_dist > 7 else 0)  # 位置安全：不过分偏离分时均价
-    dd = (q["high"] - q["price"]) / q["high"] * 100 if q["high"] else 0
-    s -= min(dd, 6) * 2                                    # 日内回撤扣分
-    s += 4 if q["amount"] >= 20000 else 0                  # 成交额≥2亿（流动性）
-    s += 10 if c["theme_rank"] == 1 else 6 if c["theme_rank"] == 2 else 2 if c["theme_rank"] == 3 else 0  # 板块内买点质量排名（主排序轴）
-    s += 3 if len(c.get("themes") or []) >= 2 else 0       # 多主线协同
-    s += 3 if c.get("strength", 0) >= 70 else 0            # 强主线协同
-    s += 4 if c.get("boards") == 1 else 0                  # 首板加分
-    s -= 6 if c["boards"] >= 3 else 0
-    # 9:25 集合竞价开盘：温和高开（0.5%~3%）最强，低开/高开过多减分
-    oc = q.get("open_chg") or 0
-    s += 3 if 0.5 <= oc <= 3 else 1 if 0 <= oc < 0.5 else -4 if oc < -1 else 0
+    hi = q.get("high") or px
+    amt = q.get("amount") or 0                      # 万元
+    chg = q.get("chg") or 0
     vr = q.get("vol_ratio") or 0
-    s += 3 if vr >= 3 else 2 if vr >= 2 else 1 if vr >= 1.2 else 0
-    tl = c.get("tail") or {}
-    if tl and (tl.get("chg30") or 0) >= TAIL_MIN_CHG30 and (tl.get("share30") or 0) >= TAIL_MIN_SHARE30:
-        s += 3                                             # 末段放量抢筹证据（全天生效，尾盘尤重）
+    oc = q.get("open_chg") or 0
+    main_y = main / 1e8
+    main_ratio = main / (amt * 1e4) * 100 if amt > 0 else 0.0   # 主力净入/成交额(%)，消除体量偏差
+
+    # ① 板块环境 ≤18：强度×0.12(≤12) + 主线名次(≤4) + 强主线(≤2)
+    env = min(c.get("strength") or 0, 100) * 0.12
+    env += 4 if c.get("rank") == 1 else 2 if c.get("rank") == 2 else 0
+    env += 2 if (c.get("strength") or 0) >= 70 else 0
+
+    # ② 题材地位/热度 ≤8：角色(≤3) + 板块内质量排名(≤3) + 热榜(≤1.5)
+    role = c.get("role") or c.get("layer") or ""
+    status = {"核心": 3.0, "卡位": 2.0, "启动": 1.5, "潜伏": 1.0,
+              "人气": 2.0, "涨幅": 1.0, "资金": 1.0}.get(role, 0.0)
+    tr = c.get("theme_rank") or 99
+    status += 3.0 if tr == 1 else 1.5 if tr == 2 else 0.5 if tr == 3 else 0.0
+    hr = c.get("hot") or 0
+    status += 1.5 if 1 <= hr <= 30 else 0.5 if 31 <= hr <= 100 else 0.0
+
+    # ③ 资金与量能 ≤16：净入占比(≤6) + 净入规模(≤4) + 量比(≤5) + 流动性底线(+1)
+    funds = 6.0 if main_ratio >= 6 else 4.0 if main_ratio >= 3 else 2.0 if main_ratio >= 1 else (
+        1.0 if main_ratio >= 0 else -4.0 if main_ratio < -2 else 0.0)
+    funds += 4.0 if main_y >= 3 else 3.0 if main_y >= 1.5 else 2.0 if main_y >= 0.5 else 1.0 if main_y > 0 else 0.0
+    funds += 5.0 if 1.2 <= vr <= 4 else 2.0 if vr > 4 else 2.0 if vr >= 1.2 else 1.0 if vr >= 0.8 else -3.0 if vr else 0.0
+    funds += 1.0 if amt >= 20000 else 0.0
+
+    # ④ 位置与形态 ≤14：均价底线(≤0.5) + 偏离均价(≤1) + 回撤(≤3) + 涨幅倒U(≤4) + 竞价开盘(≤3)
+    pos = 0.5 if vwap and px >= vwap else -10.0
+    dist = (px - vwap) / vwap * 100 if vwap and px else 0.0
+    pos += 1.0 if 0.3 <= dist <= 3.5 else (-5.0 if dist > 7 else 0.0)
+    dd = (hi - px) / hi * 100 if hi else 99.0
+    pos += 3.0 if dd <= 0.5 else 1.5 if dd <= 1.5 else (-5.0 if dd > 4 else -2.5 if dd > 2.5 else 0.0)
+    lim = 15.0 if str(c.get("code") or "").startswith("30") else 10.0
+    pos += 4.0 if 2 <= chg <= 5 else 2.0 if 5 < chg <= 7 else 1.0 if 0 <= chg < 2 else (
+        -4.0 if chg >= lim - 0.8 else 0.0)
+    pos += 3.0 if 0.5 <= oc <= 3 else 1.0 if 0 <= oc < 0.5 else (-5.0 if oc < -1 else -3.0 if oc > 5 else 0.0)
+
+    # ⑤ 六式确认买点 ≤40：单式 20~24，共振每多一式 +8（最多3式）；尾盘异动/站均价不给优势分
     su = confirmed_setups(c)
-    if su:
-        s += max(SETUP_WEIGHT.get(x, SETUP_BONUS) for x in su)
-        s += SETUP_STACK_BONUS * (len(su) - 1)             # 多式共振阶梯：单式 9~11 / 两式 14~16 / 三式 19~21
-    return round(s, 1)
+    n = min(len(su), SETUP_MAX_COUNT)
+    setup = (max(SETUP_WEIGHT.get(x, SETUP_BONUS) for x in su) + SETUP_STACK_BONUS * (n - 1)) if su else 0.0
+
+    # ⑥ 协同与板位 ≤4：多主线 +2、首板 +2、≥3板 -8
+    syn = 2.0 if len(c.get("themes") or []) >= 2 else 0.0
+    boards = c.get("boards") or 0
+    syn += 2.0 if boards == 1 else (-8.0 if boards >= 3 else 0.0)
+
+    return {"env": round(env, 2), "status": round(status, 2), "funds": round(funds, 2),
+            "pos": round(pos, 2), "setup": round(setup, 2), "syn": round(syn, 2)}
+
+
+def entry_score(c):
+    """全天统一的百分制开仓综合打分（满分 100）：
+    ①板块环境18 + ②题材地位/热度8 + ③资金与量能16 + ④位置与形态14
+    + ⑤六式确认买点40 + ⑥协同与板位4；负项为风控扣分，最终截断至 [0,100]。
+    核心是「六式确认买点 × 资金密度 × 位置安全」，站均价/尾盘异动只是底线或提示、不给优势分。"""
+    d = score_breakdown(c)
+    return round(min(SCORE_CAP, max(0.0, sum(d.values()))), 1)
 
 
 def pick_reason(c):
@@ -2694,7 +2729,7 @@ def write_display_top(st, snap, rec, dt, cands=None, star_day=None):
          "main": round((c.get("main") or 0) / 1e8, 2),
          "score": round(sc, 1), "setup": "/".join(confirmed_setups(c)),
          "hot": int(c.get("hot") or 0),
-         "reason": pick_reason(c) + " · 评分%.1f" % sc} for sc, c, th in rec[:3]]}
+         "reason": pick_reason(c) + " · 评分%.1f/100" % sc} for sc, c, th in rec[:3]]}
     tgroups = []
     stars = {}
     for it in st["top3"]["items"]:
@@ -2709,7 +2744,7 @@ def write_display_top(st, snap, rec, dt, cands=None, star_day=None):
                   "price": round(c["q"]["price"], 2), "chg": round(c["q"]["chg"], 2),
                   "score": round(sc, 1), "setup": "/".join(confirmed_setups(c)),
                   "hot": int(c.get("hot") or 0),
-                  "reason": pick_reason(c) + " · 评分%.1f" % sc}
+                  "reason": pick_reason(c) + " · 评分%.1f/100" % sc}
             items.append(it)
             stars[it["code"]] = {"code": it["code"], "name": it["name"], "t": _t}
         tgroups.append({"theme": tname, "strength": tsv, "items": items})
