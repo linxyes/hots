@@ -70,8 +70,7 @@ SETUP_BONUS = 4             # 命中游资六式买点的基础加分（每多�
 HOT_SCAN_FROM, HOT_SCAN_END = 932, 1457   # 热榜票买点扫描窗口（开盘 2 分钟后至收盘集合竞价前）
 HOT_SCAN_GAP = 0            # 热榜票买点扫描最小间隔（秒）：机会/买点提示不限时间，每轮都扫
 HOT_SCAN_N = 100            # 热榜取前 N（1h 榜 + 日榜各前 N，去重后约 100–170 只）
-SETUP_CHG_STEP = 0.6        # 机会/买点再次提示的涨跌幅明显变化阈值（百分点，0.5%-0.8% 内；涨高后不再追高提示）
-SETUP_CHG_CAP = 8.0         # 涨幅≥8% 不再提示「机会变化/买点升级」（追不上），首次/失效/卖点仍提示
+SETUP_CHG_STEP = 0.6        # 机会/买点再次提示的涨跌幅明显变化阈值（百分点，0.5%-0.8% 内）
 ALERT_KEEP_DAYS = 2         # 提示记录保留最近 2 天，更早的随当日快照归档到 archive.json
 OP_PROMPT_MAX = 120         # 当日跟踪提示的标的数上限
 HOT_SLOT_EXTRA = 3          # 好的热榜游资买点票可在 3 个常规仓位之外再加 3 个仓位（总持仓上限 = MAX_POSITIONS + 3 = 6）
@@ -1745,10 +1744,10 @@ def op_prompt_alert(st, dt, today, code, name, theme, q, setups, src="游资买�
             txt = "买点失效：%s(%s) %s，涨幅%+.2f%%→%+.2f%%" % (
                 name, code, weak or "不再满足买点", pchg, chg)
             state = "weak"
-        elif su and pstate in ("weak", "sell") and abs(dchg) >= SETUP_CHG_STEP and chg < SETUP_CHG_CAP:
+        elif su and pstate in ("weak", "sell") and abs(dchg) >= SETUP_CHG_STEP:
             txt = "买点恢复：%s(%s) %s %+.2f%%→%+.2f%%" % (name, code, su, pchg, chg)
             state = "buy"
-        elif su and abs(dchg) >= SETUP_CHG_STEP and chg < SETUP_CHG_CAP:
+        elif su and abs(dchg) >= SETUP_CHG_STEP:
             nsu = len([x for x in su.split("/") if x])
             osu = len([x for x in before.split("/") if x])
             if nsu > osu:
@@ -1759,10 +1758,6 @@ def op_prompt_alert(st, dt, today, code, name, theme, q, setups, src="游资买�
                     src, name, code, su, theme or "--", pchg, chg)
             state = "buy"
         else:
-            # 涨太高不追高提示，但仍刷新基准，避免后续回落时把涨幅差算大
-            if su and chg >= SETUP_CHG_CAP:
-                op[code] = {"d": today, "chg": chg, "price": px, "setup": su, "state": pstate,
-                            "name": name, "theme": theme or "", "t": dt.strftime("%H:%M")}
             return
     push_alert(st, dt, "机会", txt, "op:" + code)
     op[code] = {"d": today, "chg": chg, "price": px, "setup": su, "state": state,
