@@ -248,7 +248,7 @@ var stt=st.status||{}, tp=(st.top3&&st.top3.items)||[];
 var rgm=String(st.regime||'--').match(/情绪分(\d+)/);
 var rgLabel=String(st.regime||'--').split(' · ')[0]+(rgm?'·'+rgm[1]:'');
 var rgName=String(st.regime||'--').split(' · ')[0];
-var rgTitle=[st.regime||'', st.note||'', (stt.t?'研判 '+snapT(st)+':'+(stt.txt||''):'')].filter(Boolean).join(' ｜ ');
+var rgTitle=[st.regime||'', stt.txt?('研判 '+snapT(st)+'：'+stt.txt):(st.note||'')].filter(Boolean).join(' ｜ ');
 var h='';
 // 研判：情绪档位 + 赚钱效应关键数字 + 一句话研判
 var km=(LIVE&&LIVE.kp)||{};
