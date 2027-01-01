@@ -193,13 +193,8 @@ def _chg_push(st, dt, today, cool_key, cool_sec, kind, text):
     return True
 
 
-def update_watch(st, dt, snap, reg, trend, trend_desc, earning, quotes, today):
-    """当前研判状态行（每轮覆盖）+ 多维度变动提示（只在变化时追加，不再每 30 分钟复读）。
-    维度：情绪 / 主线 / 指数（含赚钱效应）/ 候选 TOP3 / 持仓 / 板块（领涨概念）。
-    9:20 前只建基线不推事件；9:20 起开始推送：9:20 的基线代表昨日/盘前热点方向，
-    9:25 前后代表竞价方向，9:32 后代表开盘方向，按真实变化逐条记录昨日→竞价→开盘的演变。
-    跨日首轮若落在 9:20 后，则直接用昨日收盘状态作为对比基准。"""
-    hm = hhmm(dt)
+def refresh_status(st, dt, snap, reg, trend, trend_desc, earning, quotes):
+    """按最新快照刷新当前研判状态行（每轮覆盖，只更新展示数据，不推送提示）。"""
     ths = (snap.get("th") or [])[:4]
     themes = [str(t[0] or "") for t in ths if t]
     tstr = [int(t[1] or 0) for t in ths if t]
@@ -219,6 +214,21 @@ def update_watch(st, dt, snap, reg, trend, trend_desc, earning, quotes, today):
         "zt": reg["zt"], "dt": reg["dt"], "zbl": reg["zbl"],
         "trend": trend, "themes": themes, "theme_strength": tstr, "concept": ctop,
     }
+
+
+def update_watch(st, dt, snap, reg, trend, trend_desc, earning, quotes, today):
+    """当前研判状态行（每轮覆盖）+ 多维度变动提示（只在变化时追加，不再每 30 分钟复读）。
+    维度：情绪 / 主线 / 指数（含赚钱效应）/ 候选 TOP3 / 持仓 / 板块（领涨概念）。
+    9:20 前只建基线不推事件；9:20 起开始推送：9:20 的基线代表昨日/盘前热点方向，
+    9:25 前后代表竞价方向，9:32 后代表开盘方向，按真实变化逐条记录昨日→竞价→开盘的演变。
+    跨日首轮若落在 9:20 后，则直接用昨日收盘状态作为对比基准。"""
+    hm = hhmm(dt)
+    refresh_status(st, dt, snap, reg, trend, trend_desc, earning, quotes)
+    ths = (snap.get("th") or [])[:4]
+    themes = [str(t[0] or "") for t in ths if t]
+    tstr = [int(t[1] or 0) for t in ths if t]
+    ctop = [str(x[0]) for x in (snap.get("ctop") or [])[:3] if x]
+    pos = st.get("positions") or []
     pstate = {}
     for p in pos:
         q = quotes.get(p["code"]) or {}
@@ -3184,6 +3194,7 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
     # 非交易日/非开仓时段：整站快照的热点方向评分与热榜仍随刷新变化（行情不变），
     # 机会 TOP3 / 主线方向 TOP4 始终按最新快照重算，但不开仓、不推提示、不改 note
     if not rec_active:
+        refresh_status(st, dt, snap, reg, trend, trend_desc, earning, quotes)
         _rec, _off = build_rec(st, snap, quotes, dt, today, hm, cands, theme_up,
                                max_board, hint_mode=False, post_close=False, relaxed=True, display=True)
         write_display_top(st, snap, _rec, dt, cands, display=True)

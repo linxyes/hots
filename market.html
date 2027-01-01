@@ -242,11 +242,13 @@ if(x.hot)a.push('热榜'+x.hot);
 a.push('评分'+Number(x.score||0).toFixed(1));
 return a.join(' · ');
 }
+function snapNum(s){var m=/^(\d\d)-(\d\d)[ T](\d\d):(\d\d)/.exec(s||'');if(!m)return 0;var a=+m[1],b=+m[2],n=new Date(),y=n.getFullYear();if(a>n.getMonth()+1||(a===n.getMonth()+1&&b>n.getDate()))y-=1;return y*100000000+a*1000000+b*10000+(+m[3])*100+(+m[4]);}
+function snapT(st){var lu=(LIVE&&LIVE.u)||'',mt=((st&&st.status&&st.status.t)||(st&&st.top3&&st.top3.t)||'').slice(0,16);return snapNum(mt)>snapNum(lu)?mt:lu;}
 var stt=st.status||{}, tp=(st.top3&&st.top3.items)||[];
 var rgm=String(st.regime||'--').match(/情绪分(\d+)/);
 var rgLabel=String(st.regime||'--').split(' · ')[0]+(rgm?'·'+rgm[1]:'');
 var rgName=String(st.regime||'--').split(' · ')[0];
-var rgTitle=[st.regime||'', st.note||'', (stt.t?'研判 '+stt.t+':'+(stt.txt||''):'')].filter(Boolean).join(' ｜ ');
+var rgTitle=[st.regime||'', st.note||'', (stt.t?'研判 '+snapT(st)+':'+(stt.txt||''):'')].filter(Boolean).join(' ｜ ');
 var h='';
 // 研判：情绪档位 + 赚钱效应关键数字 + 一句话研判
 var km=(LIVE&&LIVE.kp)||{};
@@ -262,7 +264,7 @@ if(pp.total)jn.push('晋级<b>'+Number(pp.adv||0)+'/'+Number(pp.total)+'</b>');
 var jtxt=stt.txt||st.note||'';
 h+='<div class="tjudge" title="'+esc(rgTitle)+'"><span class="tjb'+(rgName==='弱'?' weak':'')+'">'+esc(rgLabel)+'</span><span class="tjn">'+jn.join('')+'</span>'+(jtxt?'<div class="tjd">'+esc(jtxt)+'</div>':'')+'</div>';
 // 机会 TOP3 卡片
-h+='<div class="topt"><div class="tophd"><b>机会 TOP3</b>'+'<span class="tsnap">'+esc((LIVE&&LIVE.u)||(st.top3&&st.top3.t)||'')+'</span></div>';
+h+='<div class="topt"><div class="tophd"><b>机会 TOP3</b>'+'<span class="tsnap">'+esc(snapT(st))+'</span></div>';
 if(tp.length){
 h+='<div class="tocards">'+tp.map(function(x,i){var rs=pickReason(x);return '<div class="toc" title="'+esc((x.code?x.code+' · ':'')+(x.theme||'')+' · '+rs)+'"><div class="toch"><em>'+(i+1)+'</em><b>'+esc(x.name)+'</b><i class="'+cl(x.chg)+'">'+(x.chg>=0?'+':'')+Number(x.chg||0).toFixed(2)+'%</i></div><div class="tocs">'+esc(rs)+'</div></div>'}).join('')+'</div>';
 }else h+='<div class="tlogic">暂无符合条件的买点</div>';
@@ -281,7 +283,7 @@ return p.length?'<div class="tlogic"><b>'+x[1]+(a.t||b.t?' '+esc(a.t||b.t):'')+'
 if(ahr)h+='<div class="ttab"><b>竞价/开盘方向</b></div>'+ahr;
 h+='<div class="tstat"><div><span>总资产</span><b>'+fmtMoney(total)+'</b></div><div><span>可用资金</span><b>'+fmtMoney(st.cash)+'</b></div><div><span>持仓市值</span><b>'+fmtMoney(mv)+'</b></div><div><span>累计盈亏</span><b class="'+(pnl>=0?'up':'dn')+'">'+(pnl>=0?'+':'')+fmtMoney(pnl)+'</b></div><div><span>胜率</span><b>'+(closed.length?Math.round(win/closed.length*100)+'%':'--')+'</b></div></div>';
 if(pos.length){
-h+='<div class="ttab"><b>当前持仓</b><span class="tsnap">'+esc((LIVE&&LIVE.u)||'--')+'</span></div>';
+h+='<div class="ttab"><b>当前持仓</b><span class="tsnap">'+esc(snapT(st)||'--')+'</span></div>';
 h+='<div class="tw"><table class="tt ttsim"><thead><tr><th>个股 / 开仓时间</th><th class="r">市值 / 仓位</th><th class="r">盈亏</th><th class="r">持仓/可用</th><th class="r">成本/现价</th><th class="r">当日盈亏</th><th class="r">持股</th><th>代码</th></tr></thead><tbody>';
 h+=pos.map(function(p){var c=posCalc(p,total);return '<tr title="'+esc(p.logic||'')+'"><td class="nm">'+c.star+esc(p.name)+'<span class="tsub">'+fmtTradeTime(p.open_time)+'</span></td>'
 +'<td class="r">'+fmtMoney(c.val)+'<span class="v2">仓位 '+c.w.toFixed(1)+'%</span></td>'
@@ -314,7 +316,7 @@ if(st.prebase&&st.prebase.s&&!al.some(function(a){return a.k==='盘前'&&a.s===s
 var tg=(st.theme_top3&&st.theme_top3.items)||[];
 if(!tg.length&&LIVE&&LIVE.th&&LIVE.th.length)tg=(LIVE.th||[]).slice(0,4).map(function(t){return {theme:t[0],strength:t[1],items:[]}});
 if(tg.length){
-h+='<div class="tpin"><div class="tphd"><b>主线方向 TOP4</b>'+' '+esc((LIVE&&LIVE.u)||st.theme_top3.t||'')+'</div>';
+h+='<div class="tpin"><div class="tphd"><b>主线方向 TOP4</b>'+' '+esc(snapT(st))+'</div>';
 h+=tg.map(function(g){var its=g.items||[];var hd='<span class="tpt">'+esc(g.theme)+(g.strength!=null?'<u>'+Number(g.strength)+'</u>':'')+'</span>';
 var rows=its.length?its.map(function(x,i){var rs=pickReason(x);return '<div class="tpr">'+(i===0?hd:'<span class="tpt"></span>')+'<span class="tprc"><em>'+(i+1)+'</em><b>'+esc(x.name)+'</b><u>'+(x.chg>=0?'+':'')+Number(x.chg||0).toFixed(2)+'%</u><s>'+esc(rs)+'</s></span></div>'}).join(''):'<div class="tpr">'+hd+'<span class="tps">'+'暂无符合条件'+'</span></div>';
 return '<div class="tpg">'+rows+'</div>'}).join('');
