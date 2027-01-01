@@ -36,6 +36,11 @@ def dedupe_alerts(a, b, drop_day=None):
                 continue
             if drop_day and alert_day(x.get("t") or "", now) == drop_day:
                 continue                # 本轮已判定非交易日并清理当日提示：不从线上旧状态合回来
+            _k, _txt = x.get("k"), str(x.get("s") or "")
+            if _k == "研判" and "按纪律跟踪" in _txt:
+                continue                # 旧版每轮复读的研判刷屏，不符合现行「变化/异动才提示」规则
+            if _k == "机会" and "仓位/额度已满" in _txt and "仍有好机会" in _txt:
+                continue                # 旧版满仓刷屏机会，现行规则只在首次命中/涨跌幅明显变化时提示
             k = (x.get("t"), x.get("k"), x.get("s"))
             if k in seen:
                 continue
