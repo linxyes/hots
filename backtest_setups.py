@@ -16,6 +16,7 @@
 数据限制（报告中如实披露）：
   · 腾讯历史分时接口只返回最近 5 个交易日 → 首跑样本窗口小；脚本把分时/日K缓存到
     bt_data/，每日跑一次即可滚动积累样本（--update-only 只抓数据不回测）；
+    缓存只保留最近 30 个交易日，更早日期循环删除，控制缓存体积；
   · 历史主力净入/人气榜名次无法重建 → 实盘的资金/热度过滤未纳入（回测口径比实盘宽松，
     胜率应视为该买点的「上限估计」）；
   · 06 尾盘突袭的「板块走强」用同主线股票池同时刻平均涨幅 >0.5% 代理；
@@ -39,6 +40,7 @@ import requests
 import trade_sim as ts
 
 BT_DIR = "bt_data"
+KEEP_DAYS = 30  # 分时缓存只保留最近 N 个交易日（滚动替换，控制 bt_data 体积）
 OFFLINE = False
 UA = {"User-Agent": "Mozilla/5.0", "Referer": "https://gu.qq.com/"}
 SLIP = ts.SLIP
@@ -54,9 +56,17 @@ def _get_json(url, timeout=15):
     return r.json()
 
 
+def trim_minutes(cache, keep=KEEP_DAYS):
+    """只保留最近 keep 个交易日（date 为 YYYYMMDD，字符串序即时间序）。"""
+    if len(cache) > keep:
+        for d in sorted(cache)[:-keep]:
+            cache.pop(d, None)
+    return cache
+
+
 def fetch_minutes(code):
     """腾讯历史分时（最近 5 个交易日）。返回 {date: {"prec":float,"mins":[[hm,px,cv_lots,ca_yuan],...]}}，
-    与本地缓存合并（滚动积累）。"""
+    与本地缓存合并后只保留最近 KEEP_DAYS 个交易日（滚动替换）。"""
     sym = ts._sym(code)
     path = os.path.join(BT_DIR, "min_%s.json" % code)
     cache = {}
@@ -86,6 +96,7 @@ def fetch_minutes(code):
     except Exception as e:
         print("  [warn] 分时 %s: %s" % (code, e))
     if cache:
+        cache = trim_minutes(cache)
         os.makedirs(BT_DIR, exist_ok=True)
         json.dump({"code": code, "days": cache}, open(path, "w"))
     return cache
@@ -427,7 +438,7 @@ def main():
     lines.append("")
     lines.append("- 生成时间：%s（北京时间）" % ts.now_bj().strftime("%Y-%m-%d %H:%M"))
     lines.append("- 信号判定：与实盘同源（trade_sim.buy_setup / _intraday_track），快照回放间隔 %d 分钟" % args.step)
-    lines.append("- 回测窗口：%s ～ %s（共 %d 个交易日；腾讯历史分时仅覆盖最近5日，样本滚动积累中）" % (dates[0], dates[-1], len(dates)))
+    lines.append("- 回测窗口：%s ～ %s（共 %d 个交易日；缓存滚动保留最近 %d 个交易日）" % (dates[0], dates[-1], len(dates), KEEP_DAYS))
     lines.append("- 股票池：逐日 archive 核心层∪人气层∪涨停池（point-in-time，共 %d 只去重）" % len(codes))
     lines.append("- 成交假设：信号后下一分钟价+0.15%%滑点买入；涨停买不到跳过 %d 笔；T+1 卖出；跌停封死排队" % len(skips))
     lines.append("- 费用：佣金万1免五 + 过户费万0.1 + 印花税万5(卖) + 滑点0.15%/边；每笔按1万元名义本金归一")
@@ -461,10 +472,10 @@ def main():
     lines.append("")
     lines.append("## 口径与局限（必读）")
     lines.append("")
-    lines.append("1. **样本量小**：首跑仅最近5个交易日分时，胜率置信区间宽，只做方向参考，不做参数定论；每日运行本脚本可滚动积累（bt_data/ 缓存）。")
+    lines.append("1. **样本量小**：首跑仅最近5个交易日分时，胜率置信区间宽，只做方向参考，不做参数定论；每日运行本脚本可滚动积累，bt_data/ 缓存只保留最近 %d 个交易日（更早日期循环替换）。" % KEEP_DAYS)
     lines.append("2. **未含资金/热度过滤**：历史主力净入与人气榜名次无法重建，实盘「主力净入≥500万/热榜加分」等过滤未纳入 → 本回测胜率是该买点的上限估计，实盘通常更高或更低取决于过滤有效性。")
     lines.append("3. **06 尾盘突袭**的板块走强用同主线股票池同时刻平均涨幅>0.5%代理；情绪档位为 kp 简化映射（不含新闻/外盘）。")
-    lines.append("4. 日K为前复权，若窗口内除权除息，MA10/ATR 与真实分时价存在口径差（5日窗口内概率低）。")
+    lines.append("4. 日K为前复权，若窗口内除权除息，MA10/ATR 与真实分时价存在口径差（30日窗口内概率低）。")
     lines.append("5. 未平仓笔按窗口末分钟价盯市计入总盈亏，但**不计入胜率**（胜率只统计已平仓）。")
     lines.append("6. 本回测统计单笔收益，不模拟账户级复利/仓位竞争；与模拟盘权益曲线不可直接对比。")
     lines.append("")
