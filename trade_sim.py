@@ -63,10 +63,16 @@ AFTER_START, AFTER_END = 1505, 1530  # 盘后固定价格交易（15:05–15:30�
 POST_CLOSE_START, POST_CLOSE_END = 1500, 1530  # 收盘后候选机会提示窗口（15:00–15:30，只提示不下单）
 CLOSE_AUC_START, CLOSE_AUC_END = 1457, 1500    # 收盘集合竞价 14:57–15:00：只申报、15:00 按撮合成交价（收盘价）结算
 SNAP_MAX_AGE = 20           # 快照超过 20 分钟视为过期
-TOPN_THEME = 3              # 板块可买池前 3
-LAYER_ORDER = {"核心": 0, "人气": 1, "涨幅": 2, "资金": 3}
+TOPN_THEME = 3              # 每主线按「买点质量排名」最多 3 只开仓（非涨幅前三）
+LAYER_ORDER = {"核心": 0, "人气": 1, "涨幅": 2, "资金": 3}  # 题材内角色分层（仅弱加分/展示，全天不作准入门槛）
 CHASE_RATIO = 0.5           # 追涨额度上限 = 当日涨停幅度 × 0.5（主板约 5%、创业板约 10%）
 SETUP_BONUS = 4             # 命中游资六式买点的基础加分（每多命中一式 +2）
+USE_HOT_GATE = os.environ.get("HOT_GATE", "0") == "1"    # 旧热度硬门槛开关（默认关：热榜只加分不否决）
+TAIL_EVIDENCE = os.environ.get("TAIL_EVIDENCE", "1") != "0"  # 尾盘末段量价证据判定（A/B 开关）
+PROMPT_ONLY_SETUPS = ("尾盘异动",)   # 尾盘证据不足的形态：只做提示、不自动开仓
+TAIL_MIN_CHG30 = 1.0        # 尾盘突袭：14:30 后涨幅 ≥1%
+TAIL_MIN_SHARE30 = 12.0     # 尾盘突袭：末 30 分钟成交额占当日 ≥12%
+TAIL_VWAP_UP = 0.0          # 尾盘突袭：分时均价线末段须上移
 HOT_SCAN_FROM, HOT_SCAN_END = 932, 1457   # 热榜票买点扫描窗口（开盘 2 分钟后至收盘集合竞价前）
 HOT_SCAN_GAP = 0            # 热榜票买点扫描最小间隔（秒）：机会/买点提示不限时间，每轮都扫
 HOT_SCAN_N = 100            # 热榜取前 N（1h 榜 + 日榜各前 N，去重后约 100–170 只）
@@ -1559,8 +1565,8 @@ def _pre_minute_ok(c, q, main, hint_mode, post_close, max_board, today, hm):
         return False                                   # 跌破均价不接
     if hm <= 1000 and (q.get("open") or 0) > 0 and px < q["open"]:
         return False                                   # 9:45–10:00 开仓仍要求不破 9:25 竞价开盘价，避免高开低走
-    if c.get("layer_order", 1) > 1:
-        return False                                   # 关注度底线：只做核心层或人气层
+    if USE_HOT_GATE and c.get("layer_order", 1) > 1:
+        return False                                   # 可选旧热度硬门槛（默认关：四层全天同权，仅弱加分）
     if (q.get("amount") or 0) < 5000 or (not hint_mode and (main or 0) < 5e6):
         return False                                   # 流动性+主力净入门槛（观察期不校验主力净入）
     hi = q.get("high") or px
@@ -1805,6 +1811,7 @@ def minute_buy_setup(st, code, c, q, hm, today, sector_up=False):
     hi = lo = mins[0][1]
     book = {}
     setups = []
+    tail_base = None                                        # 14:30 基准 (价, 均价, 累计成交额)，用于末段证据
     for (mhm, px, cv, ca) in mins:
         if mhm > hm:
             break
@@ -1815,6 +1822,15 @@ def minute_buy_setup(st, code, c, q, hm, today, sector_up=False):
               "vwap": vwap, "vol_ratio": round(vr, 2), "amount": round(ca / 1e4, 1),
               "chg": (px / prev - 1) * 100}
         ps = _intraday_track(book, code, qq, today, mhm)
+        if mhm >= 1430 and tail_base is None:
+            tail_base = (px, vwap, ca)
+        elif tail_base and mhm > 1430:
+            bpx, bvwap, bca = tail_base
+            ps["tail"] = {
+                "chg30": round((px / bpx - 1) * 100, 2) if bpx > 0 else 0.0,
+                "share30": round((ca - bca) / ca * 100, 1) if ca > 0 else 0.0,
+                "vwap_up": round((vwap - bvwap) / bvwap * 100, 3) if bvwap > 0 else 0.0,
+            }
         setups = buy_setup(c, qq, mhm, ps, sector_up)
     _intraday_track(st, code, q, today, hm)                 # 同步持久簿（用实时快照 q，与过滤口径一致）
     return setups
@@ -1993,8 +2009,42 @@ def chg_cap(code, q, breakout=False):
     return min(max(base, bk), hard - 0.4)
 
 
+def quality_rank_score(c, q):
+    """板块内「买点质量排名」口径（全天统一，替代旧涨幅排名）：
+    角色定位 + 资金承接 + 均价线上方位置安全 + 低回撤 + 温和放量 + 热榜轻加分；
+    涨幅只作额度内的弱加分，不再「谁涨得多谁排前面」。"""
+    px, vwap = q.get("price") or 0, q.get("vwap") or 0
+    hi = q.get("high") or px
+    s = {"核心": 3.0, "人气": 2.0, "涨幅": 1.0, "资金": 1.0}.get(c.get("layer"), 0.0)
+    main = (c.get("main") or 0) / 1e8
+    s += min(max(main, -1.0), 2.0) * 2.0
+    if vwap > 0 and px > 0:
+        s += 2.0 if px >= vwap else -3.0
+        dist = (px - vwap) / vwap * 100
+        s += 2.0 if 0 <= dist <= 4.0 else (-2.0 if dist > 7.0 else 0.0)
+    dd = (hi - px) / hi * 100 if hi > 0 else 99
+    s += 2.0 if dd <= 0.5 else (1.0 if dd <= 1.5 else 0.0)
+    vr = q.get("vol_ratio") or 0
+    s += 2.0 if vr >= 2.0 else 1.0 if vr >= 1.2 else 0.0
+    hr = c.get("hot") or 0
+    s += 1.0 if 1 <= hr <= 30 else 0.5 if 1 <= hr <= 100 else 0.0
+    return round(s, 2)
+
+
+ROLE_WORDS = ("中军", "卡位", "启动", "边际")
+
+
+def role_of(orig):
+    """从快照四层 chip 的 orig 标签提取题材内角色（兼容旧连板标签）。"""
+    o = str(orig or "")
+    for w in ROLE_WORDS:
+        if w in o:
+            return w
+    return ""
+
+
 def candidates(snap, quotes, funds):
-    """从今日热点方向前 3 主线提取候选，并计算板块内「可买池」涨幅排名。"""
+    """从今日热点方向前 4 主线提取候选，并按「买点质量」计算板块内排名（全天统一）。"""
     themes = (snap.get("th") or [])[:4]
     hot = snap.get("h100") or {}                  # 同花顺热榜前100名次 {代码: 名次}
     out = {}
@@ -2029,8 +2079,9 @@ def candidates(snap, quotes, funds):
                     "rank": ti + 1, "main": main, "q": q,
                     "boards": parse_boards(str(r[4] or r[2] or "")),
                     "layer_order": 9, "theme": name,
-                    "theme_rank": 99, "theme_rank_std": 99, "theme_buyable": 0,
+                    "theme_rank": 99, "theme_rank_std": 99,                     "theme_buyable": 0,
                     "hot": int(hot.get(code) or 0),       # 0=不在热榜前100
+                    "role": role_of(r[4] if len(r) > 4 else ""),
                 })
                 if name not in rec["themes"]:
                     rec["themes"].append(name)
@@ -2038,10 +2089,13 @@ def candidates(snap, quotes, funds):
                 if lo < rec["layer_order"]:
                     rec["layer_order"] = lo
                     rec["layer"] = layer
+                _role = role_of(r[4] if len(r) > 4 else "")
+                if _role and not rec["role"]:
+                    rec["role"] = _role
                 rec["strength"] = max(rec["strength"], strength)
                 if main <= 0 and r[5]:
                     rec["main"] = r[5]
-        # 可买池：涨幅在额度内且非涨停的标的，按涨幅排序
+        # 可买池：涨幅在额度内且非涨停的标的，按「买点质量」排序（全天统一，不再按涨幅排序）
         #  · theme_rank_std：常规额度（涨停幅度 ×0.5），给非突破型买点用
         #  · theme_rank：放宽额度（含突破型 主板 7%/20cm 12%），给突破型买点用
         buyable_std, buyable_bk = [], []
@@ -2050,12 +2104,13 @@ def candidates(snap, quotes, funds):
             chg = q.get("chg") or 0
             if chg <= 0:
                 continue
+            qs = quality_rank_score(rec, q)
             if chg <= chg_cap(code, q, False) + 0.05:
-                buyable_std.append((chg, code))
+                buyable_std.append((qs, code))
             if chg <= chg_cap(code, q, True) + 0.05:
-                buyable_bk.append((chg, code))
-        buyable_std.sort(reverse=True)
-        buyable_bk.sort(reverse=True)
+                buyable_bk.append((qs, code))
+        buyable_std.sort(key=lambda x: (-x[0], x[1]))
+        buyable_bk.sort(key=lambda x: (-x[0], x[1]))
         theme_buyable[name] = len(buyable_std)
         for rk, (_, code) in enumerate(buyable_std, 1):
             rows[code]["theme_rank_std"] = rk
@@ -2139,13 +2194,21 @@ def buy_setup(c, q, hm, ps, sector_up=False):
     # 突破前高（或突破后稳在前高上方）
     rising = (not ps.get("px")) or px > ps["px"]
     out = []
-    # 06 尾盘突袭：横盘一天 → 尾盘板块走强 → 放量冲出横盘区间
-    # 关注度底线：必须是主线核心层（双榜前30/涨停基因）或人气层（热榜相关）票（layer_order≤1），
-    # 剔除纯涨幅/资金榜的冷门票；成交额≥5000 万，避免小票尾盘偷袭、次日无人接力
-    if hm >= 1430 and base_rng <= 4.5 and dd <= 0.6 and q["chg"] >= 1.0 and upper and sector_up \
-            and (vr >= 1.5 or fresh) and (not ps.get("hi") or fresh) \
-            and c.get("layer_order", 1) <= 1 and (q.get("amount") or 0) >= 5000:
-        out.append("尾盘突袭")
+    # 06 尾盘突袭：全天四层同权（不锁核心/人气层），用「末段盘面证据」区分抢筹与偷袭
+    #  · 强证据（末30分超额放量 + 均价线上移 + 末段贡献足够涨幅）→ 尾盘突袭（可进自动开仓）
+    #  · 仅形态成立但缺末段证据 → 尾盘异动（只提示不开仓，避免尾盘拉高出货）
+    if hm >= 1430 and base_rng <= 6.0 and dd <= 1.0 and q["chg"] >= 1.0 and upper and sector_up \
+            and (vr >= 1.5 or fresh) and (not ps.get("hi") or fresh):
+        if TAIL_EVIDENCE:
+            tl = ps.get("tail") or {}
+            c30, s30 = tl.get("chg30"), tl.get("share30")
+            strong = (c30 is not None and s30 is not None
+                      and c30 >= TAIL_MIN_CHG30 and s30 >= TAIL_MIN_SHARE30
+                      and (tl.get("vwap_up") or 0) > TAIL_VWAP_UP
+                      and c30 >= q["chg"] * 0.30)
+        else:
+            strong = (q.get("amount") or 0) >= 5000         # A/B 关证据时回退旧流动性形态口径
+        out.append("尾盘突袭" if strong else "尾盘异动")
     # 01 竞价抢筹：高开 → 首次回落不破开盘价 → 放量再突破前高
     if ochg >= 1.0 and lo >= op * 0.998 and px >= op * 1.005 and dd <= 0.8 and upper \
             and (fresh or (vr >= 1.8 and px >= hi * 0.997)):
@@ -2254,6 +2317,7 @@ def scan_hot_setups(st, snap, dt, today, hm, theme_chg, skip_codes=()):
                      "price": round(px, 2), "chg": round(chg, 2), "setup": "/".join(setups),
                      "setups": setups, "n_setup": len(setups), "boards": boards, "q": q,
                      "zb": _zb, "zb_late": _zbl,
+                     "prompt_late": any(s in PROMPT_ONLY_SETUPS for s in setups),
                      "tail": minute_tail_stats(code, today, hm) if "尾盘突袭" in setups else None})
     hits.sort(key=lambda x: (-x["n_setup"], -x["chg"]))
     st["hot_scan"] = {"d": today, "ts": dt.timestamp(), "t": dt.strftime("%H:%M:%S"),
@@ -2371,28 +2435,37 @@ def rec_key(sc, c):
 
 
 def entry_score(c):
-    """开仓综合打分：主线强度 + 资金 + 趋势位置 + 分时承接 + 游资买点形态，扣分回撤/远离均线。"""
+    """全天统一的开仓综合打分：板块状态 + 角色定位(弱) + 资金承接 + 买点质量 + 位置安全 + 板块协同。
+    层标签与热榜名次只做轻加分，不再决定准入；排序核心是「买点质量 × 位置安全 × 板块协同」。"""
     q, main = c["q"], c["main"]
     s = 0.0
-    s += min(c["strength"], 100) * 0.12
+    s += min(c["strength"], 100) * 0.12                    # 板块状态（环境系数）
     s += 10 if c["rank"] == 1 else 6 if c["rank"] == 2 else 3
-    s += 10 if c["layer"] == "核心" else 5 if c["layer"] == "人气" else 3   # 核心层（涨停基因/双榜前30）> 人气层（热榜相关）
-    hr = c.get("hot") or 0                         # 同花顺热榜名次（0=前100外）
-    s += 6 if 1 <= hr <= 30 else 3 if 31 <= hr <= 100 else 0   # 热榜前30人气核心+6、前100+3；榜外不加分（不硬剔除）
-    s += min(max(main / 1e8, -3), 3) * 6          # 主力净入每亿 +6 分
-    s += min(max(q["chg"], -5), 12) * 0.8          # 强势但不追高
-    s += 6 if q["price"] >= q["vwap"] else -12     # 站上均价
+    s += {"核心": 4.0, "人气": 2.0, "涨幅": 1.0, "资金": 1.0}.get(c.get("layer"), 0.0)  # 角色弱加分
+    hr = c.get("hot") or 0                                 # 热榜只加分不否决（前30 +2 / 前100 +1）
+    s += 2 if 1 <= hr <= 30 else 1 if 31 <= hr <= 100 else 0
+    s += min(max(main / 1e8, -3), 3) * 6                   # 主力净入每亿 +6 分
+    s += min(max(q["chg"], -5), 12) * 0.6                  # 强势但不追高（降权，避免追高偏倚）
+    vwap, px = q.get("vwap") or 0, q.get("price") or 0
+    s += 6 if vwap and px >= vwap else -12                 # 站上均价
+    pos_dist = (px - vwap) / vwap * 100 if vwap and px else 0
+    s += 3 if 0 <= pos_dist <= 4 else (-4 if pos_dist > 7 else 0)  # 位置安全：不过分偏离分时均价
     dd = (q["high"] - q["price"]) / q["high"] * 100 if q["high"] else 0
-    s -= min(dd, 6) * 2                             # 日内回撤扣分
-    s += 4 if q["amount"] >= 20000 else 0           # 成交额≥2亿
-    s += 6 if c["theme_rank"] == 1 else 3 if c["theme_rank"] == 2 else 0
-    s += 4 if c["boards"] == 1 else 0               # 首板加分
+    s -= min(dd, 6) * 2                                    # 日内回撤扣分
+    s += 4 if q["amount"] >= 20000 else 0                  # 成交额≥2亿（流动性）
+    s += 10 if c["theme_rank"] == 1 else 6 if c["theme_rank"] == 2 else 2 if c["theme_rank"] == 3 else 0  # 板块内买点质量排名（主排序轴）
+    s += 3 if len(c.get("themes") or []) >= 2 else 0       # 多主线协同
+    s += 3 if c.get("strength", 0) >= 70 else 0            # 强主线协同
+    s += 4 if c.get("boards") == 1 else 0                  # 首板加分
     s -= 6 if c["boards"] >= 3 else 0
     # 9:25 集合竞价开盘：温和高开（0.5%~3%）最强，低开/高开过多减分
     oc = q.get("open_chg") or 0
     s += 3 if 0.5 <= oc <= 3 else 1 if 0 <= oc < 0.5 else -4 if oc < -1 else 0
     vr = q.get("vol_ratio") or 0
     s += 3 if vr >= 3 else 2 if vr >= 2 else 1 if vr >= 1.2 else 0
+    tl = c.get("tail") or {}
+    if tl and (tl.get("chg30") or 0) >= TAIL_MIN_CHG30 and (tl.get("share30") or 0) >= TAIL_MIN_SHARE30:
+        s += 3                                             # 末段放量抢筹证据（全天生效，尾盘尤重）
     su = c.get("setups") or []
     s += (SETUP_BONUS + 2 * (len(su) - 1)) if su else 0
     return round(s, 1)
@@ -2407,12 +2480,16 @@ def pick_reason(c):
     if isinstance(rk, int) and rk <= 3:
         parts.append("板块第%d" % rk)
     if c.get("layer"):
-        parts.append(c["layer"] + "层")
+        _role = c.get("role")
+        parts.append(c["layer"] + ("·" + _role if _role else "") + "层")
     if main >= 0.1:
         parts.append("主力+%.1f亿" % main)
     hr = int(c.get("hot") or 0)
     if 1 <= hr <= 100:
         parts.append("热榜%d" % hr)
+    tl = c.get("tail") or {}
+    if tl and (tl.get("chg30") or 0) >= TAIL_MIN_CHG30:
+        parts.append("末30分%+.1f%%/占%.0f%%" % (tl["chg30"], tl.get("share30") or 0))
     vr = q.get("vol_ratio") or 0
     if vr >= 2:
         parts.append("量比%.1f" % vr)
@@ -2424,7 +2501,7 @@ def pick_reason(c):
 def build_rec(st, snap, quotes, dt, today, hm, cands, theme_up, max_board,
               hint_mode=False, post_close=False):
     """按统一纯市场可买标准筛出推荐候选 rec 与板块前三之外/offrank 游资买点票。"""
-    snap_hot = snap.get("h100") or {}              # 同花顺热榜前100（旧快照无该字段时不启用该门槛）
+    snap_hot = snap.get("h100") or {}              # 同花顺热榜前100（仅供可选旧门槛与弱加分）
     rec, offrank = [], []
     if USE_MINUTE_SETUP and cands:
         # 先并发预取通过前置过滤候选的当日分钟线 + 均量（均量按天缓存），再逐只回放判定
@@ -2452,16 +2529,16 @@ def build_rec(st, snap, quotes, dt, today, hm, cands, theme_up, max_board,
         if not is_bk and chg > cap + 0.05:
             continue                                   # 常规涨幅额度 ≤ 涨停幅度×0.5（主板约5%、20cm约10%）
         rank_ok = c.get("theme_rank") if is_bk else c.get("theme_rank_std", c.get("theme_rank", 99))
-        if snap_hot and not snap_hot.get(code):
-            # 人气榜前100之外（榜外）：不硬剔除、也不加人气分，但须满足补偿条件才做——
-            # 主线核心层（涨停基因/双榜前30，非纯涨幅/资金跟风）+ 成交额≥1亿 + 主力净入≥3000万（观察期不抓资金流，跳过该项）
-            # + 游资买点≥2式共振；否则视为无人接力的冷门票跳过（防 500/1000 名后的票混进推荐）
+        if USE_HOT_GATE and snap_hot and not snap_hot.get(code):
+            # 可选旧热度门槛（默认关）：全天四层同权，热榜只加分、不作否决
             if not (c.get("layer") == "核心" and (q.get("amount") or 0) >= 10000
                     and (hint_mode or main >= 3e7) and len(setups) >= 2):
                 continue
         c["setups"] = setups
-        if rank_ok > TOPN_THEME:
-            # 只做板块可买池前 3 开仓；游资买点票不受「前三」限制：记录里照样提示（不开仓）
+        # 尾盘证据不足 / 曾炸板尾盘突袭：只进提示池，不自动开仓
+        prompt_only = any(s in PROMPT_ONLY_SETUPS for s in setups) or (c.get("zb") and "尾盘突袭" in setups)
+        if prompt_only or rank_ok > TOPN_THEME:
+            # 只做板块买点质量前 3 开仓；其余游资买点票照样提示（不开仓）
             offrank.append((c, c["theme"], setups))
             continue
         rec.append((entry_score(c), c, c["theme"]))
@@ -2513,7 +2590,8 @@ def display_pool(st, snap, quotes, dt, today, hm, rec, cands=None):
                     cur = where.get(code)
                     if cur is None or lo < cur["lo"]:
                         where[code] = {"theme": tname, "strength": strength, "rank": ti + 1,
-                                       "layer": layer, "lo": lo}
+                                       "layer": layer, "lo": lo,
+                                       "role": role_of(r[4] if len(r) > 4 else "")}
     pool, seen = [], set()
 
     def _add(c, th):
@@ -2535,6 +2613,8 @@ def display_pool(st, snap, quotes, dt, today, hm, rec, cands=None):
             c["rank"] = w["rank"]
             c["layer"] = w["layer"]
             c["layer_order"] = w["lo"]
+            if w.get("role"):
+                c["role"] = w["role"]
             if w["theme"] not in (c.get("themes") or []):
                 c["themes"] = list(c.get("themes") or []) + [w["theme"]]
         if not c.get("setups"):
@@ -3814,16 +3894,15 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
             if not is_bk and chg > cap + 0.05:
                 continue                                   # 常规涨幅额度 ≤ 涨停幅度×0.5（主板约5%、20cm约10%）
             rank_ok = c.get("theme_rank") if is_bk else c.get("theme_rank_std", c.get("theme_rank", 99))
-            if snap_hot and not snap_hot.get(code):
-                # 人气榜前100之外（榜外）：不硬剔除、也不加人气分，但须满足补偿条件才做——
-                # 主线核心层（涨停基因/双榜前30，非纯涨幅/资金跟风）+ 成交额≥1亿 + 主力净入≥3000万（观察期不抓资金流，跳过该项）
-                # + 游资买点≥2式共振；否则视为无人接力的冷门票跳过（防 500/1000 名后的票混进推荐）
+            if USE_HOT_GATE and snap_hot and not snap_hot.get(code):
+                # 可选旧热度门槛（默认关）：全天四层同权，热榜只加分、不作否决
                 if not (c.get("layer") == "核心" and (q.get("amount") or 0) >= 10000
                         and (hint_mode or main >= 3e7) and len(setups) >= 2):
                     continue
             c["setups"] = setups
-            if rank_ok > TOPN_THEME:
-                # 只做板块可买池前 3 开仓；游资买点票不受「前三」限制：记录里照样提示（不开仓）
+            prompt_only = any(s in PROMPT_ONLY_SETUPS for s in setups) or (c.get("zb") and "尾盘突袭" in setups)
+            if prompt_only or rank_ok > TOPN_THEME:
+                # 尾盘证据不足 / 曾炸板尾盘 / 板块买点质量前 3 之外：只进提示池，不自动开仓
                 offrank.append((c, c["theme"], setups))
                 continue
             rec.append((entry_score(c), c, c["theme"]))
@@ -3839,7 +3918,8 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
 
         for h in hot_hits:
             _zn = ("（当日曾炸板，仅提示不自动买）" if h.get("zb_late") else
-                   ("（当日曾炸板，自动仓位减半）" if h.get("zb") else ""))
+                   ("（尾盘证据不足，仅提示不自动买）" if h.get("prompt_late") else
+                    ("（当日曾炸板，自动仓位减半）" if h.get("zb") else "")))
             op_candidates.append((h["code"], h["name"], h["theme"], h["q"], h["setups"],
                                   "热榜买点", "热榜买点：%s(%s) %s·%s榜第%d %.2f(%+.2f%%) [%s]%s" % (
                                       h["name"], h["code"], h["theme"] or "--", h["list"], h["rank"],
@@ -3969,8 +4049,8 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
             for h in sorted(hot_hits, key=lambda x: (-x["n_setup"], -x["chg"])):
                 if len(st["positions"]) >= MAX_POSITIONS + HOT_SLOT_EXTRA or room < 10000:
                     break
-                if h.get("zb_late"):
-                    continue                               # 当日曾炸板：尾盘突袭只提示不自动买
+                if h.get("zb_late") or h.get("prompt_late"):
+                    continue                               # 当日曾炸板 / 尾盘证据不足：只提示不自动买
                 code = h["code"]
                 if code in today_picks or code in hold_codes:
                     continue
@@ -4009,8 +4089,8 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
             if (len(st["positions"]) >= MAX_POSITIONS + HOT_SLOT_EXTRA
                     or n_main_held + main_open >= MAX_POSITIONS or room < 10000):
                 break
-            if c.get("zb_late"):
-                continue                                   # 当日曾炸板：尾盘突袭只提示不自动买
+            if c.get("zb_late") or any(s in PROMPT_ONLY_SETUPS for s in (c.get("setups") or [])):
+                continue                                   # 当日曾炸板 / 尾盘证据不足：只提示不自动买
             c_themes = list(c.get("themes") or [theme])
             if held_themes & set(c_themes):
                 continue                                   # 同主线只做一只，且与持仓有任一重叠主线也不叠加（防关联板块集中）

@@ -510,6 +510,13 @@ def replay_signals_peers(code, date, day, bars, pool_day, px_map, step):
     st = {}
     hi = lo = mins[0][1]
     n = len(mins)
+    # 14:30 基准（全量分钟定位，避免 step 跳采漏掉基准点）：与 trade_sim.minute_buy_setup 同源
+    tail_base = None
+    for (mhm, mpx, mcv, mca) in mins:
+        if mhm >= 1430:
+            tail_base = (mpx, mca / (mcv * 100) if mcv > 0 else 0, mca)
+            break
+    ts_layer = {0: "核心", 1: "人气", 2: "涨幅", 3: "资金"}.get(layer, "涨幅")
     for i in range(0, n, step):
         hm, px, cv, ca = mins[i]
         if hm < 930 or hm > 1500:
@@ -521,9 +528,16 @@ def replay_signals_peers(code, date, day, bars, pool_day, px_map, step):
         q = {"price": px, "open": op, "high": hi, "low": lo, "prev": prev,
              "vwap": vwap, "vol_ratio": round(vr, 2), "amount": round(ca / 1e4, 1), "chg": chg}
         ps = ts._intraday_track(st, code, q, date, hm)
+        if hm > 1430 and tail_base:
+            bpx, bvwap, bca = tail_base
+            ps["tail"] = {
+                "chg30": round((px / bpx - 1) * 100, 2) if bpx > 0 else 0.0,
+                "share30": round((ca - bca) / ca * 100, 1) if ca > 0 else 0.0,
+                "vwap_up": round((vwap - bvwap) / bvwap * 100, 3) if bvwap > 0 else 0.0,
+            }
         sector_up = hm >= 1430 and px_map.get(hm, 0) > 0.5
-        setups = ts.buy_setup({"layer_order": layer}, q, hm, ps, sector_up)
-        if not setups or not in_window(hm):
+        setups = ts.buy_setup({"layer_order": layer, "layer": ts_layer}, q, hm, ps, sector_up)
+        if not setups or not in_window(hm) or any(s in ts.PROMPT_ONLY_SETUPS for s in setups):
             continue
         is_bk = any(s in ts.BREAKOUT_SETUPS for s in setups)
         cap = (7.0 if is_bk else 5.0) if not code.startswith("30") else (12.0 if is_bk else 10.0)

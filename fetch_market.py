@@ -1902,29 +1902,61 @@ def main(out_path="market_latest.json"):
                 return (1, 0, pop, 0, fv, s.get("chg") or 0)
             return (0, 0, 0, 0, fv, s.get("chg") or 0)
 
-        # ① 横线上（核心层）：全部涨停（连板/首板/概念榜精确成分）+ 双榜前30人气票
+        # 角色分层（全天统一，四层按「题材内角色」而非热度/涨幅排名）：
+        # ① 核心层 top_view：涨停(连板/首板) ∪ 双榜前30 ∪ 板块中军(概念成分主力净入靠前、非涨停、有定价权)
+        # ② 卡位层 mid_view：样本其余票，按「卡位助攻」质量排序（资金承接 + 涨幅温和 + 热榜名次）
+        # ③ 启动层 chg_rank：概念成分中低位启动（涨幅在可买额度内、资金为正、不过分追高）
+        # ④ 边际层 fund_rank：概念成分中资金效率（主力净入 / 涨幅）靠前的边际资金票
         core = sorted([s for s in cand.values() if s["is_limit"] or s["code"] in union_top30_codes],
                       key=core_key, reverse=True)
         core_codes = {s["code"] for s in core}
-        # ② 横线下：样本其余票 = 1h热榜100 相关、非涨停、未进双榜前30 的人气观察池，按热榜名次排序
-        rest = sorted([s for s in cand.values() if s["code"] not in core_codes],
-                      key=lambda s: (hot_rank.get(s["code"], 999), -(s.get("chg") or 0)))
         top, mid = [], []
         for s in core:
             orig = s["orig"] or ("%d连板" % s["boards"] if (s["is_limit"] and s["boards"] >= 2) else "")
             push(top, s["code"], s["name"], s["chg"], orig, main_of(s["code"], s["is_limit"]))
+
+        # 板块中军：非涨停、主力净入靠前且涨幅健康，补足核心层里「真正可买、有资金定价权」的一批
+        mid_money = []
+        for r in (em_members_by_key.get(key) or []):
+            c0 = str(r.get("code") or "")
+            if not re.match(r"^(?:60|00|30)\d{4}$", c0) or c0 in core_codes:
+                continue
+            if c0 in zt_all or is_limit_chg(c0, r.get("chg")):
+                continue
+            nm0 = r.get("name") or stock_info(c0)["name"]
+            if is_st_name(nm0):
+                continue
+            mv0 = r.get("main")
+            if mv0 is None:
+                mv0 = main_of(c0, False)
+            ch0 = float(r.get("chg") or 0)
+            if mv0 is None or mv0 <= 0 or ch0 < 0.5 or ch0 >= (19.0 if c0.startswith("30") else 9.5):
+                continue
+            mid_money.append((mv0, c0, nm0, ch0))
+        mid_money.sort(reverse=True)
+        for mv0, c0, nm0, ch0 in mid_money[:3]:
+            push(top, c0, nm0, ch0, "中军", mv0)
+            core_codes.add(c0)
+
+        # 卡位/助攻：样本其余票按资金承接与涨幅健康度排序（不再单纯按热榜名次）
+        def rest_key(s):
+            c0 = s["code"]
+            mv = main_of(c0, False)
+            v = mv if mv is not None else -1e18
+            return (-v, -min(float(s.get("chg") or 0), 7.0), hot_rank.get(c0, 999))
+
+        rest = sorted([s for s in cand.values() if s["code"] not in core_codes], key=rest_key)
         for s in rest:
-            orig = s["orig"] or ("%d连板" % s["boards"] if (s["is_limit"] and s["boards"] >= 2) else "")
+            orig = s["orig"] or ("%d连板" % s["boards"] if (s["is_limit"] and s["boards"] >= 2) else "卡位")
             push(mid, s["code"], s["name"], s["chg"], orig, main_of(s["code"], s["is_limit"]))
         t["top_view"] = [ch for _, ch in top]
         t["mid_view"] = [ch for _, ch in mid]
 
-        # ③ 最下面「跟风观察」：概念全成分中非涨停票的涨幅 top6 / 主力净入 top6，
-        #    单独一条线放卡片底部，仅作盘中可能晋级的跟风观察，不进入统计样本与评分
+        # 底部观察池（不计入统计样本与评分）：概念全成分中非涨停、未进上面各层的票
         pool = []
 
         def push_pool(code, name, chg, main):
-            # 跟风观察只要主板与创业板，排除科创板(688/689)与北交所(8/4/920)
+            # 只要主板与创业板，排除科创板(688/689)与北交所(8/4/920)
             if not code or not re.match(r"^(?:60|00|30)\d{4}$", str(code)) or code in seen:
                 return
             info = stock_info(code)
@@ -1947,11 +1979,30 @@ def main(out_path="market_latest.json"):
                 if fd["code"] in zt_all or is_limit_chg(fd["code"], fd["chg"]):
                     continue
                 push_pool(fd["code"], fd["name"], fd["chg"], fd["main"])
-        chg_pick = sorted([x for x in pool if x[1]["chg"] > 0],
-                          key=lambda x: -x[1]["chg"])[:6]
+        # 低位启动：涨幅处于可买额度内（主板≤5%、20cm≤10%）、资金为正，按「资金承接+涨幅适中」排
+        chg_pool = []
+        for x in pool:
+            c0, cp, mv0 = x[0], x[1], x[2]
+            ch = float(cp["chg"] or 0)
+            if 0.8 <= ch <= (10.0 if c0.startswith("30") else 5.0) and mv0 is not None and mv0 > 0:
+                qs = mv0 / 1e8 * 2.0 - abs(ch - 2.5) * 0.25
+                chg_pool.append((qs, x))
+        chg_pool.sort(key=lambda t: -t[0])
+        chg_pick = [x for _, x in chg_pool[:6]]
+        for x in chg_pick:
+            x[1]["orig"] = "启动"
         cc = {x[0] for x in chg_pick}
-        fund_pick = sorted([x for x in pool if x[0] not in cc and x[2] is not None and x[2] > 0],
-                           key=lambda x: -x[2])[:6]
+        # 边际资金：单位涨幅对应的主力净入（净入效率），剔除已进启动层的票
+        fund_pool = []
+        for x in pool:
+            c0, cp, mv0 = x[0], x[1], x[2]
+            if c0 in cc or mv0 is None or mv0 <= 0:
+                continue
+            fund_pool.append((mv0 / max(float(cp["chg"] or 0), 1.0), x))
+        fund_pool.sort(key=lambda t: -t[0])
+        fund_pick = [x for _, x in fund_pool[:6]]
+        for x in fund_pick:
+            x[1]["orig"] = "边际"
         t["chg_rank"] = [x[1] for x in chg_pick]
         t["fund_rank"] = [x[1] for x in fund_pick]
 
