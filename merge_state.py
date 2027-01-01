@@ -4,7 +4,8 @@
 背景：工作流每轮会 `git reset --hard origin/main` 再把本轮快照覆盖回去，
 期间若线上 trade_state 被手工回填/修复（如恢复历史盘中提示记录），
 直接覆盖会把线上独有的 alerts/rec_picks 冲掉。本脚本做无损合并：
-  - alerts：两边按 (t,k,s) 去重取并集（保留历史，顺序去重，取最近 80 条）
+  - alerts：两边按 (t,k,s) 去重取并集（保留历史，顺序去重，取最近 80 条）；
+    本轮标记 alert_cleared_day=今日（非交易日已清理当日提示）时，当日旧提示不再从线上合回来
   - rec_picks：按日期合并，同日按 code/name 去重（本轮字段覆盖线上，线上独有条目保留）
   - rec_codebook：合并（本轮优先）
   - 其余字段：本轮快照为准
@@ -26,19 +27,21 @@ def alert_day(t, now):
     return "%04d%02d%02d" % (y, mm, dd)
 
 
-def dedupe_alerts(a, b):
+def dedupe_alerts(a, b, drop_day=None):
+    now = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8)))
     out, seen = [], set()
     for lst in (a or [], b or []):
         for x in lst:
             if not isinstance(x, dict):
                 continue
+            if drop_day and alert_day(x.get("t") or "", now) == drop_day:
+                continue                # 本轮已判定非交易日并清理当日提示：不从线上旧状态合回来
             k = (x.get("t"), x.get("k"), x.get("s"))
             if k in seen:
                 continue
             seen.add(k)
             out.append(x)
     out = out[-160:]
-    now = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8)))
     days = set(alert_day(x.get("t"), now) for x in out)
     keep = set(sorted(days)[-2:])   # 与 trade_sim.ALERT_KEEP_DAYS 一致：仅保留最近 2 天
     return [x for x in out if alert_day(x.get("t"), now) in keep]
@@ -88,8 +91,11 @@ def main():
         remote = {}
     if not isinstance(rnd, dict):
         rnd = {}
+    now = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8)))
+    today = now.strftime("%Y%m%d")
+    drop_day = today if rnd.get("alert_cleared_day") == today else None
     merged = dict(rnd)
-    merged["alerts"] = dedupe_alerts(remote.get("alerts"), rnd.get("alerts"))
+    merged["alerts"] = dedupe_alerts(remote.get("alerts"), rnd.get("alerts"), drop_day=drop_day)
     merged["rec_picks"] = merge_recs(remote.get("rec_picks"), rnd.get("rec_picks"))
     book = dict(remote.get("rec_codebook") or {})
     book.update(rnd.get("rec_codebook") or {})
@@ -104,6 +110,9 @@ def main():
     chg_cool = dict(remote.get("chg_cool") or {})
     chg_cool.update(rnd.get("chg_cool") or {})
     merged["chg_cool"] = chg_cool
+    if drop_day:                    # 非交易日清理：当日签名/冷却也一并丢弃，防止次日沿用
+        for kk in ("alert_sig", "alert_ts", "chg_cool"):
+            merged[kk] = {k: v for k, v in merged[kk].items() if not str(k).startswith(drop_day)}
     with open(out_path, "w", encoding="utf-8") as f:
         json.dump(merged, f, ensure_ascii=False, separators=(",", ":"))
 

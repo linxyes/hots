@@ -72,6 +72,7 @@ HOT_SCAN_GAP = 0            # 热榜票买点扫描最小间隔（秒）：机�
 HOT_SCAN_N = 100            # 热榜取前 N（1h 榜 + 日榜各前 N，去重后约 100–170 只）
 SETUP_CHG_STEP = 0.6        # 机会/买点再次提示的涨跌幅明显变化阈值（百分点，0.5%-0.8% 内）
 ALERT_KEEP_DAYS = 2         # 提示记录保留最近 2 天，更早的随当日快照归档到 archive.json
+ALERT_WIN_START, ALERT_WIN_END = 800, 1559  # 模拟交易活动窗口：交易日 08:00–15:59（窗口外整模块不更新、不写状态）
 OP_PROMPT_MAX = 120         # 当日跟踪提示的标的数上限
 HOT_SLOT_EXTRA = 3          # 好的热榜游资买点票可在 3 个常规仓位之外再加 3 个仓位（总持仓上限 = MAX_POSITIONS + 3 = 6）
 HOT_RISK_TIERS = (0.018, 0.022, 0.025)   # 热榜游资买点单笔风险：1式1.8% / 2式2.2% / 3式及以上2.5%（多式共振给更大仓位）
@@ -139,8 +140,57 @@ def save_json(path, obj):
     os.replace(tmp, path)
 
 
+_ALERT_TRADE_DAY = True     # run() 每轮更新；供 push_alert 兜底判断（独立调用/测试默认 True）
+
+
+def in_trade_window(dt, trade_day=None):
+    """模拟交易模块活动窗口：仅交易日（工作日，法定节假日按 trade_day 排除）08:00–15:59。
+    窗口外（非交易日、周末、16:00–次日 08:00 前）整个模块不更新状态、不写文件、不产生提示。"""
+    if trade_day is None:
+        trade_day = _ALERT_TRADE_DAY
+    if not trade_day or dt.weekday() >= 5:
+        return False
+    hm = dt.hour * 100 + dt.minute
+    return ALERT_WIN_START <= hm <= ALERT_WIN_END
+
+
+def drop_today_alerts(st, dt):
+    """非交易日清理当日误留痕的提示（只删 t 为今日 MM-DD 的条目，不动前一交易日记录）。"""
+    pre = dt.strftime("%m-%d ") + ""
+    al = st.get("alerts") or []
+    kept = [a for a in al if not str(a.get("t") or "").startswith(pre)]
+    n = len(al) - len(kept)
+    if n:
+        st["alerts"] = kept
+    pb = st.get("prebase")
+    if isinstance(pb, dict) and str(pb.get("t") or "").startswith(pre):
+        st["prebase"] = None
+    return n
+
+
+def drop_non_trade_state(st, dt, state_path):
+    """非交易日（窗口外）：仅当日存在残留误提示时清理一次并落盘，其余时间不改任何状态。返回是否改动。"""
+    pre = dt.strftime("%m-%d ") + ""
+    al = st.get("alerts") or []
+    pb = st.get("prebase")
+    has_al = any(str(a.get("t") or "").startswith(pre) for a in al)
+    has_pb = isinstance(pb, dict) and str(pb.get("t") or "").startswith(pre)
+    if not has_al and not has_pb:
+        return False
+    drop_today_alerts(st, dt)
+    st["alert_cleared_day"] = day_key(dt)       # 合并线上状态时据此丢弃当日旧提示，避免清理后被 merge 合回来
+    op = st.get("op_prompt")
+    if isinstance(op, dict) and op.get("_d") == day_key(dt):
+        st["op_prompt"] = {}
+    save_json(state_path, st)
+    return True
+
+
 def push_alert(st, dt, kind, text, key, gap=0):
-    """盘中研判/机会提示留痕：同日同 key 同内容不重复写入；gap 为同 key 最短推送间隔（秒）。"""
+    """盘中研判/机会提示留痕：同日同 key 同内容不重复写入；gap 为同 key 最短推送间隔（秒）。
+    提示活动窗口外（非交易日或 08:00–15:59 之外）直接丢弃，不写提示也不占去重签名。"""
+    if not in_trade_window(dt):
+        return
     key = day_key(dt) + ":" + key
     sigs = st.setdefault("alert_sig", {})
     tsv = st.setdefault("alert_ts", {})
@@ -2619,8 +2669,10 @@ def op_prompt_alert(st, dt, today, code, name, theme, q, setups, src="游资买�
 
 
 def flush_op_prompts(st, dt, today, hm, quotes, cands, q_today=None, q_hm=None):
-    """机会/游资买点统一提示出口：不限时间、不限条数；首次或明显变化/失效/卖点时才留痕。
+    """机会/游资买点统一提示出口：首次或明显变化/失效/卖点时才留痕；提示活动窗口外直接跳过。
     q_today/q_hm 为非交易日行情所属交易日/时间，保证收盘行情能通过新鲜度校验。"""
+    if not in_trade_window(dt):
+        return
     if not cands and not st.get("op_prompt"):
         return
     if USE_MINUTE_POS and (q_today is None or q_today == today):
@@ -3404,8 +3456,21 @@ def _freeze_open_snap(st, snap, archive, quotes, dt, today, orders, hm):
 
 
 def run(snap_path="market_latest.json", archive_path="archive.json", state_path=STATE_PATH):
+    global _ALERT_TRADE_DAY
     snap = load_json(snap_path, {})
     archive = load_json(archive_path, {})
+    dt = now_bj()
+    today = day_key(dt)
+    hm = hhmm(dt)
+    trade_day = is_trade_day(snap, archive, dt, hm)   # 周末/法定节假日（快照非今日且归档无今日）→ 非交易日
+    _ALERT_TRADE_DAY = trade_day
+    # 模拟交易模块活动窗口：仅交易日（工作日，节假日按快照/归档识别）08:00–15:59。
+    # 窗口外直接返回、不写任何状态：不更新持仓/资产/研判/展示卡片，也不产生提示。
+    if not in_trade_window(dt, trade_day):
+        st = load_json(state_path, None) or fresh_state()
+        if not trade_day and drop_non_trade_state(st, dt, state_path):
+            print("[%s] 非交易日：清理当日残留提示并保存" % dt.strftime("%m-%d %H:%M"), flush=True)
+        return st
     # 概念/行业板块实时涨跌幅（用于游资卖点：板块走强个股掉队 / 板块退潮）
     theme_chg = {}
     for row in (snap.get("cp") or []) + (snap.get("in") or []):
@@ -3419,13 +3484,11 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
     for k, v in fresh_state().items():
         st.setdefault(k, v)
     st["ver"] = STATE_VER
+    st.pop("alert_cleared_day", None)   # 交易日恢复合并（清除非交易日清理标记）
     migrate_fees(st)
 
-    dt = now_bj()
-    today = day_key(dt)
-    hm = hhmm(dt)
     after_hours = is_after_hours(hm)
-    trade_day = is_trade_day(snap, archive, dt, hm)   # 周末/法定节假日（快照非今日且归档无今日）→ 只维护不提示不竞价
+    alert_ok = True                     # 已通过活动窗口检查（保留变量供下游提示条件使用）
     post_close = trade_day and POST_CLOSE_START <= hm <= POST_CLOSE_END
     close_auc = trade_day and CLOSE_AUC_START <= hm < CLOSE_AUC_END
     trade_now = trade_day and (is_trading_session(hm) or after_hours)
@@ -4028,8 +4091,8 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
         if len(_qt) == 14 and _qt[:8] == q_today:
             q_hm_chk = max(q_hm, int(_qt[8:10]) * 100 + int(_qt[10:12]))
 
-    # 2.9) 机会/游资买点提示统一留痕（不限时间条数，只在首次/明显变化/失效/游资卖点时追加）
-    if quotes and (trade_now or not rec_active):
+    # 2.9) 机会/游资买点提示统一留痕（不限时间条数，只在首次/明显变化/失效/游资卖点时追加；限提示活动窗口）
+    if alert_ok and quotes and (trade_now or not rec_active):
         flush_op_prompts(st, dt, today, hm, quotes, op_candidates,
                          q_today=q_today if not rec_active else None,
                          q_hm=q_hm_chk if not rec_active else None)
@@ -4050,8 +4113,8 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
             p["mark_pnl"] = round((q["price"] - p["open_price"]) * p["shares"], 2)
             p["mark_pct"] = round((q["price"] / p["open_price"] - 1) * 100, 2)
 
-    # 3.5) 当前研判状态行 + 多维度变动提示（只在变化时追加；非交易日也随最新快照的主线/候选变化留痕）
-    if (trade_day and (915 <= hm < 930 or trade_now)) or (not trade_day and quotes):
+    # 3.5) 当前研判状态行 + 多维度变动提示（只在变化时追加；限提示活动窗口，节假日/窗口外只刷新展示不提示）
+    if alert_ok and (915 <= hm < 930 or trade_now):
         update_watch(st, dt, snap, reg, trend, trend_desc, earning, quotes, today)
     zb_emo_alert(st, dt, today, hm, reg, trade_day)
     if (trade_day and 930 <= hm <= 1500 and snap.get("td") == dt.strftime("%m-%d")
