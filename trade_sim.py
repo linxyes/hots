@@ -1580,8 +1580,9 @@ def _pre_minute_ok(c, q, main, hint_mode, post_close, max_board, today, hm):
 
 
 def minute_tail_stats(code, today, hm):
-    """尾盘量能/拉速（仅记录与文案，不作自动过滤门槛）：share30=最后 30 分钟成交额占当日累计成交额%；
-    chg15/chg30=最后 15/30 分钟涨跌幅%。基于当日分钟线；数据不足返回 None。"""
+    """尾盘量能/拉速（写入 tail 证据，参与尾盘突袭/尾盘异动分档与综合评分）：
+    share30=最后 30 分钟成交额占当日累计成交额%；chg15/chg30=最后 15/30 分钟涨跌幅%。
+    基于当日分钟线；数据不足返回 None。"""
     mins = fetch_today_minutes(code, today)
     if not mins:
         return None
@@ -2429,9 +2430,9 @@ def _book_buy(st, c, sc, dt, today, equity, room, scale, logic, slip, risk=None,
 
 
 def rec_key(sc, c):
-    """候选排序键：命中游资买点优先（多式共振靠前），同一买点数量再按综合评分降序。
-    机会提示 TOP3 与主线板块 TOP3 共用，保证「有买点判断的排前面」。"""
-    return (-len(c.get("setups") or []), -sc)
+    """候选排序键：按全天统一的综合评分（买点质量 × 位置安全 × 板块协同）降序，
+    多式共振只作同分并列时的次级加权。机会 TOP3 / 主线 TOP4 与模拟盘下单顺序同源。"""
+    return (-sc, -len(c.get("setups") or []))
 
 
 def entry_score(c):
@@ -2586,11 +2587,10 @@ def display_pool(st, snap, quotes, dt, today, hm, rec, cands=None):
             for r in arr:
                 code = str(r[6] or "")
                 if len(code) == 6 and code.isdigit():
-                    lo = LAYER_ORDER.get(layer, 4)
                     cur = where.get(code)
-                    if cur is None or lo < cur["lo"]:
+                    if cur is None:
                         where[code] = {"theme": tname, "strength": strength, "rank": ti + 1,
-                                       "layer": layer, "lo": lo,
+                                       "layer": layer, "lo": LAYER_ORDER.get(layer, 4),
                                        "role": role_of(r[4] if len(r) > 4 else "")}
     pool, seen = [], set()
 
@@ -2609,11 +2609,13 @@ def display_pool(st, snap, quotes, dt, today, hm, rec, cands=None):
         if code in zbset:
             c["zb"] = 1
         if w:
-            c["strength"] = w["strength"]
-            c["rank"] = w["rank"]
-            c["layer"] = w["layer"]
-            c["layer_order"] = w["lo"]
-            if w.get("role"):
+            c["strength"] = max(c.get("strength") or 0, w["strength"])
+            c["rank"] = min(c.get("rank") or 9, w["rank"])
+            if not c.get("layer"):
+                c["layer"] = w["layer"]
+            if c.get("layer_order") is None:
+                c["layer_order"] = w["lo"]          # 仅兼容可选 HOT_GATE，不参与默认排序
+            if w.get("role") and not c.get("role"):
                 c["role"] = w["role"]
             if w["theme"] not in (c.get("themes") or []):
                 c["themes"] = list(c.get("themes") or []) + [w["theme"]]
@@ -2639,7 +2641,7 @@ def display_pool(st, snap, quotes, dt, today, hm, rec, cands=None):
                          "theme": x.get("theme") or base.get("theme") or "",
                          "themes": list(base.get("themes") or ([x["theme"]] if x.get("theme") else [])),
                          "strength": base.get("strength") or 60, "rank": base.get("rank") or 9,
-                         "layer": base.get("layer") or "人气", "layer_order": base.get("layer_order") or 2,
+                         "layer": base.get("layer") or "", "layer_order": base.get("layer_order"),
                          "theme_rank": base.get("theme_rank") or 99,
                          "theme_rank_std": base.get("theme_rank_std") or 99,
                          "boards": base.get("boards") or 0, "setups": list(base.get("setups") or [])})
