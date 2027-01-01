@@ -213,19 +213,33 @@ $('cb').innerHTML=plateRows(d.cp);
 $('ib').innerHTML=plateRows(d.in);
 }
 const FSIG=[['大小双流入','in'],['大单主导','in'],['小单承接','warn'],['主力流出','out']];
-var TRADE_STATE=null,TRADE_PICKS=new Set(),TRADE_RECS=new Set(),TRADE_REC_ITEMS=[];
+var TRADE_STATE=null,TRADE_PICKS=new Set(),TRADE_RECS=new Set(),TRADE_REC_ITEMS=[],SNAP_KEY='';
 function todayKey(){return new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date()).replace(/-/g,'');}
 function tradeRefKey(){var k=todayKey(),d=(LIVE&&LIVE.td)||'';var m=/^(\d\d)-(\d\d)$/.exec(d);if(!m)return k;var y=Number(k.slice(0,4)),kk=y+m[1]+m[2];if(kk>k){y-=1;kk=y+m[1]+m[2];}return kk;}
-function tradeDayKey(m){var k=todayKey(),ks=Object.keys(m||{}).filter(function(x){return x<=k}).sort();return (m&&m[k])?k:(ks.length?ks[ks.length-1]:k);}
-function setTradePicks(){var marks=(TRADE_STATE&&TRADE_STATE.marks&&TRADE_STATE.marks[tradeDayKey(TRADE_STATE.marks)])||[];TRADE_PICKS=new Set(marks.map(function(x){return String(x.code)}));var recs=(TRADE_STATE&&TRADE_STATE.rec_picks&&TRADE_STATE.rec_picks[tradeDayKey(TRADE_STATE.rec_picks)])||[];TRADE_REC_ITEMS=recs.filter(function(x){return typeof x==="object"&&x;});TRADE_RECS=new Set(recs.reduce(function(a,x){var c=typeof x==="object"?x.code:x,nm=typeof x==="object"?x.name:"";if(c)a.push(String(c));if(nm)a.push(String(nm));return a;},[]));}
+function tradeDayKey(m){var k=tradeRefKey(),ks=Object.keys(m||{}).filter(function(x){return x<=k}).sort();return (m&&m[k])?k:(ks.length?ks[ks.length-1]:k);}
+function setTradePicks(){var dk=tradeRefKey();var marks=(TRADE_STATE&&TRADE_STATE.marks&&TRADE_STATE.marks[tradeDayKey(TRADE_STATE.marks)])||[];TRADE_PICKS=new Set(marks.filter(function(x){return x&&String(x.date||dk)===dk}).map(function(x){return String(x.code)}));var recs=(TRADE_STATE&&TRADE_STATE.rec_picks&&TRADE_STATE.rec_picks[tradeDayKey(TRADE_STATE.rec_picks)])||[];TRADE_REC_ITEMS=recs.filter(function(x){return typeof x==="object"&&x;});TRADE_RECS=new Set(recs.reduce(function(a,x){var c=typeof x==="object"?x.code:x,nm=typeof x==="object"?x.name:"";if(c)a.push(String(c));if(nm)a.push(String(nm));return a;},[]));}
+function alertDayKey(t){var m=/^(\d\d)-(\d\d) /.exec(t||'');if(!m)return'99999999';var mm=+m[1],dd=+m[2],n=new Date(),y=n.getFullYear();if(mm>n.getMonth()+1||(mm===n.getMonth()+1&&dd>n.getDate()))y-=1;return y+('0'+mm).slice(-2)+('0'+dd).slice(-2);}
+function tradeView(){var st=TRADE_STATE||{},day=tradeRefKey();if(!SNAP_KEY)return st;var arch=(ARC&&ARC[day])||{};
+if(arch.trade)return Object.assign({},st,arch.trade);
+var al=(st.alerts||[]).filter(function(a){return alertDayKey(a.t)<=day;});
+var pos=(st.positions||[]).filter(function(p){return String(p.open_date||'')<=day;});
+var closed=(st.closed||[]).filter(function(c){return String(c.close_date||'')<=day;});
+var ds=(st.daily||[]).filter(function(x){return String(x.date||'')<=day;});
+var drec=ds.length?ds[ds.length-1]:null;
+var mv=pos.reduce(function(a,p){return a+(p.mark_price||p.open_price)*p.shares},0);
+var cash=drec&&drec.equity!=null?(Number(drec.equity)-mv):(pos.length?(st.cash||0):(st.init||100000));
+var one={};one[day]=(st.rec_picks&&st.rec_picks[day])||[];
+var om={};om[day]=(st.marks&&st.marks[day])||[];
+return Object.assign({},st,{alerts:al,positions:pos,closed:closed,daily:ds,cash:cash,top3:{t:'',items:[]},theme_top3:{t:'',items:[]},status:null,prebase:null,review_stats:{},auc_hot:{},mkt_auc:{},note:drec?(drec.note||''):'',regime:drec?(drec.regime+(drec.score!=null?' · 情绪分'+drec.score:'')):'',rec_picks:one,marks:om,alert_sig:{},alert_ts:{},op_prompt:{}});}
 function fmtMoney(v){var n=Number(v)||0;return (n<0?'-':'')+'¥'+Math.abs(n).toLocaleString('zh-CN',{maximumFractionDigits:0});}
 function sgnMoney(v){return (v>=0?'+':'')+fmtMoney(v);}
 function sgnPct(v){return (v>=0?'+':'')+Number(v||0).toFixed(2)+'%';}
 function posCalc(p,total){var mp=p.mark_price||p.open_price,val=mp*p.shares,pnl=p.mark_pnl||0,pct=p.mark_pct||0,dp,dc;if(p.open_date===tradeRefKey()){dp=(mp-Number(p.open_price))*p.shares;dc=(mp/Number(p.open_price)-1)*100;}else{dp=(p.day_pnl!=null)?p.day_pnl:(function(){var chg=p.mark_chg||0;return chg?(mp-mp/(1+chg/100))*p.shares:0})();dc=(p.day_chg!=null)?p.day_chg:(p.mark_chg||0);}return {mp:mp,val:val,pnl:pnl,pct:pct,dp:dp,dc:dc,w:total>0?val/total*100:0,star:TRADE_PICKS.has(String(p.code))?'<span class="tstar">★</span>':''};}
 function fmtTradeTime(s){return s&&s.length>=14?(s.slice(4,6)+'-'+s.slice(6,8)+' '+s.slice(8,10)+':'+s.slice(10,12)+':'+s.slice(12,14)):s&&s.length>=12?(s.slice(4,6)+'-'+s.slice(6,8)+' '+s.slice(8,10)+':'+s.slice(10,12)):'--';}
 function renderTrade(){
-var st=TRADE_STATE;
+var st=tradeView();
 if(!st){$('tsum').textContent='';$('tbox').innerHTML='<div class="treg">模拟交易数据加载中…</div>';return;}
+if(SNAP_KEY)$('tsum').textContent+=' · 历史快照 '+mmdd(SNAP_KEY);
 var pos=st.positions||[],closed=st.closed||[];
 var mv=pos.reduce(function(a,p){return a+(p.mark_price||p.open_price)*p.shares},0);
 var total=(st.cash||0)+mv,pnl=total-(st.init||100000),pct=pnl/(st.init||100000)*100;
@@ -465,8 +479,8 @@ return r.json();
 }).then(function(j){
 if(!j||!Array.isArray(j.ix)||!Array.isArray(j.th))throw new Error('数据格式异常');
 $('msg').hidden=true;
-LIVE=j;
-if(!$('daySel').value){if(j.u!==curU){renderAll(j);}renderReview(ARC,j);}
+LIVE=j;LIVE_NOW=j;
+if(!$('daySel').value){SNAP_KEY='';if(j.u!==curU){renderAll(j);}renderReview(ARC,j);}
 next=Date.now()+MS;
 maybeAutoFetch(j);
 loadArchive();
@@ -476,7 +490,7 @@ if(manual){$('msg').textContent='刷新失败：'+e.message+'，已保留上次�
 busy=false;b.disabled=false;b.textContent='刷新';
 });
 }
-var ARC=null,LIVE=null;
+var ARC=null,LIVE=null,LIVE_NOW=null;
 function mmdd(k){return k&&k.length===8?(k.slice(4,6)+'-'+k.slice(6,8)):''}
 function renderReview(arc,d){
 var p=$('rvPanel');
@@ -507,8 +521,11 @@ sel.innerHTML='<option value="">当前快照</option>'+days.map(function(k){retu
 sel.value=(prev&&ARC[prev])?prev:''}
 function showDay(key){var sel=$('daySel');if(sel)sel.value=key||'';
 var su=curU,sd=curD;
+SNAP_KEY=(key&&ARC[key])?key:'';
+LIVE=SNAP_KEY?arcToSnap(ARC[SNAP_KEY],SNAP_KEY):(LIVE_NOW||LIVE);
+setTradePicks();
 if(!key||!ARC[key]){if(LIVE){renderAll(LIVE);renderReview(ARC,LIVE);}curU=su;curD=sd;next=Date.now()+MS;tick();return}
-var snap=arcToSnap(ARC[key],key);renderAll(snap);renderReview(ARC,snap);$('upd').textContent='收盘快照 '+(ARC[key].u||mmdd(key)+' 15:55');
+var snap=LIVE;renderAll(snap);renderReview(ARC,snap);$('upd').textContent='收盘快照 '+(ARC[key].u||mmdd(key)+' 15:55');
 $('next').textContent='历史快照 · 不自动刷新';curU=su;curD=sd;}
 function loadArchive(){fetch('archive.json?ts='+Date.now(),{cache:'no-store'}).then(function(r){return r.ok?r.json():null}).then(function(a){if(a&&typeof a==='object'){ARC=a;fillDays();if($('daySel').value)showDay($('daySel').value);else renderReview(ARC,LIVE||curD)}}).catch(function(){})}
 $('daySel').addEventListener('change',function(){showDay(this.value)});

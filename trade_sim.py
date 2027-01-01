@@ -3368,6 +3368,21 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
         st["idle_sig"] = sig
     else:
         st.pop("idle_sig", None)
+    # 4.7) 当日交易快照随整站收盘快照归档，供前端选历史交易日时还原交易模块
+    if trade_day and snap.get("td") == dt.strftime("%m-%d") and isinstance(archive, dict) \
+            and isinstance(archive.get(today), dict):
+        _mmdd = dt.strftime("%m-%d")
+        archive[today]["trade"] = {
+            "t": st["last_run"], "cash": st["cash"],
+            "positions": st["positions"], "closed": st["closed"][-30:],
+            "daily": st["daily"][-10:],
+            "alerts": [a for a in st["alerts"] if str(a.get("t") or "").startswith(_mmdd)],
+            "rec_picks": {today: (st.get("rec_picks") or {}).get(today) or []},
+            "marks": {today: (st.get("marks") or {}).get(today) or []},
+            "top3": st.get("top3"), "theme_top3": st.get("theme_top3"),
+            "status": st.get("status"), "note": st.get("note"), "regime": st.get("regime"),
+        }
+        save_json(archive_path, archive)
     save_json(state_path, st)
     hold = sum((p.get("mark_price") or p["open_price"]) * p["shares"] for p in st["positions"])
     print("[%s] 情绪%s(分%d) 涨停%s/跌停%s 新闻%s | 趋势:%s 赚钱效应:%s | 现金%.0f 持仓%d只 市值%.0f 总资产%.0f | %s" % (
