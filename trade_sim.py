@@ -475,7 +475,7 @@ def update_watch(st, dt, snap, reg, trend, trend_desc, earning, quotes, today):
             seg.append("第一 %s→%s" % ((old.get("top_name") or {}).get(o3[0], o3[0]),
                                          cur["top_name"].get(n3[0], n3[0])))
         if seg:
-            _chg_push(st, dt, today, "top3", 1200, "候选", "候选TOP3：" + "；".join(seg))
+            _chg_push(st, dt, today, "top3", 1200, "候选", "候选TOP5：" + "；".join(seg))
 
     # 5) 持仓预警
     pe = []
@@ -2732,7 +2732,7 @@ def display_pool(st, snap, quotes, dt, today, hm, rec, cands=None):
                          "boards": base.get("boards") or 0, "setups": list(base.get("setups") or [])})
             _add(base, base["theme"])
     # 六式买点只加分不设门槛：全部主线可买候选（含未命中买点的原「备选」票）统一入池，
-    # 按同一质量评分参与机会 TOP3 / 板块 3 排 / 热点方向★标注，不强行补 setups
+    # 按同一质量评分参与机会 TOP5 / 板块 5 排 / 热点方向★标注，不强行补 setups
     for c in (cands or []):
         _add(dict(c), c.get("theme") or "", try_setup=False)
     pool.sort(key=lambda x: rec_key(x[0], x[1]))
@@ -2740,22 +2740,24 @@ def display_pool(st, snap, quotes, dt, today, hm, rec, cands=None):
 
 
 def write_display_top(st, snap, rec, dt, cands=None, star_day=None):
-    """机会 TOP1-2-3 + 主线方向 TOP4：统一纯市场可买标准（不受模拟盘持仓/已买影响）。
+    """机会 TOP1-5 + 主线方向 TOP4（每方向 5 排）：统一纯市场可买标准（不受模拟盘持仓/已买影响）。
     rec 已由 display_pool 合并全部守 display_buyable 底线的主线候选；六式买点只作评分加分，
-    不再区分「买点票/备选票」，各方向固定 3 排，不足留占位，不凑涨停/高位票。
+    不再区分「买点票/备选票」，各方向固定 5 排，不足留占位，不凑涨停/高位票。
+    全池机会前 5 票写入 orank（1–5），前端在主线行内用橙色编号标注、普通排名灰色编号。
     展示票同步写入 top_stars（热点方向模块★数据源）。
     时间直接取所用快照的 u（与页面顶部快照时间一致：非交易时段为最新一次刷新，
     交易日 08:00–16:00 内即该窗口最后一份快照），快照缺 u 时才回退当前运行时间。"""
     _t = str(snap.get("u") or "")
     if not re.match(r"^\d\d-\d\d \d\d:\d\d$", _t):
         _t = dt.strftime("%m-%d %H:%M")
+    op_rank = {c["code"]: i + 1 for i, (_sc, c, _th) in enumerate(rec[:5])}
     st["top3"] = {"t": _t, "items": [
         {"code": c["code"], "name": c["name"], "theme": th,
          "price": round(c["q"]["price"], 2), "chg": round(c["q"]["chg"], 2),
          "main": round((c.get("main") or 0) / 1e8, 2),
          "score": round(sc, 1), "setup": "/".join(confirmed_setups(c)),
-         "hot": int(c.get("hot") or 0),
-         "reason": pick_reason(c) + " · 评分%.1f/100" % sc} for sc, c, th in rec[:3]]}
+         "hot": int(c.get("hot") or 0), "orank": op_rank.get(c["code"], 0),
+         "reason": pick_reason(c) + " · 评分%.1f/100" % sc} for sc, c, th in rec[:5]]}
     tgroups = []
     stars = {}
     for it in st["top3"]["items"]:
@@ -2765,11 +2767,11 @@ def write_display_top(st, snap, rec, dt, cands=None, star_day=None):
         rows = [(sc, c) for sc, c, _th in rec if tname in (c.get("themes") or [])]
         rows.sort(key=lambda x: rec_key(x[0], x[1]))
         items = []
-        for sc, c in rows[:3]:
+        for sc, c in rows[:5]:
             it = {"code": c["code"], "name": c["name"],
                   "price": round(c["q"]["price"], 2), "chg": round(c["q"]["chg"], 2),
                   "score": round(sc, 1), "setup": "/".join(confirmed_setups(c)),
-                  "hot": int(c.get("hot") or 0),
+                  "hot": int(c.get("hot") or 0), "orank": op_rank.get(c["code"], 0),
                   "reason": pick_reason(c) + " · 评分%.1f/100" % sc}
             items.append(it)
             stars[it["code"]] = {"code": it["code"], "name": it["name"], "t": _t}
