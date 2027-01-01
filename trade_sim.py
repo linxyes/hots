@@ -645,7 +645,7 @@ def fresh_state():
         "op_prompt": {},
         "intraday": {}, "hot_scan": {},
         "review_stats": {}, "dragon": {},
-        "status": {}, "chg_state": {}, "chg_cool": {},
+        "status": {}, "chg_state": {}, "chg_cool": {}, "anom_day": {},
         "prebase_day": "", "prebase": {},
         "regime": "盘前待开", "last_run": "", "note": "", "ver": STATE_VER,
     }
@@ -1122,8 +1122,17 @@ def atr_stop_pct(code, price):
 # 而命中式数直接决定仓位。这里改为取当日真实分钟线逐分钟回放，判定精度与回测一致；
 # 分时接口失败时自动降级回原快照近似，保证引擎不中断。可用环境变量 MINUTE_SETUP=0 关闭。
 # 游资卖点（持仓离场/观察票卖点提示）同样走分钟回放（MINUTE_SELL=0 可只关卖点；MINUTE_SETUP=0 全关）。
+# 分钟异动提示（持仓/观察票：急跌、破前低、放量滞涨）与分钟级最高点时点：MINUTE_ALERT=0 可关提示。
 USE_MINUTE_SETUP = os.environ.get("MINUTE_SETUP", "1") != "0"
 USE_MINUTE_SELL = USE_MINUTE_SETUP and os.environ.get("MINUTE_SELL", "1") != "0"
+USE_MINUTE_ALERT = USE_MINUTE_SETUP and os.environ.get("MINUTE_ALERT", "1") != "0"
+USE_MINUTE_POS = USE_MINUTE_SELL or USE_MINUTE_ALERT   # 持仓是否需要预取当日分时（卖点回放/异动/高点同步）
+MIN_ANOMALY_DIVE = 1.0        # 1 分钟急跌提示阈值（主板；20cm 按 1.5 倍）
+MIN_ANOMALY_LOW_BUF = 0.998   # 跌破日内前低：较前低再跌 0.2% 确认
+MIN_ANOMALY_STALL_VOL = 2.5   # 放量滞涨：近 3 分钟均量 / 此前 10 分钟均量
+MIN_ANOMALY_STALL_R3 = 0.3    # 放量滞涨：近 3 分钟涨幅上限（%，下限 -0.5%）
+MIN_ANOMALY_GAP = {"dive": 1200, "low": 1800, "stall": 1800}   # 同票同类型最短提示间隔（秒）
+WATCH_ANOMALY_DAILY_MAX = 15  # 观察票异动提示每日上限（持仓不限量，仅按类型冷却）
 _MIN_CACHE = {}      # {code: {"date": YYYYMMDD, "mins": [[hm,px,cumvol手,cumamt元],...]}}（每轮进程内缓存）
 _KVOL_CACHE = {}     # {code: 近5日平均每分钟成交量(手)}
 
@@ -1296,6 +1305,119 @@ def _sell_track_step(book, px):
             book["reb_high"] = px
     if book.get("d_low") and px > book["d_low"] * 1.01:
         book["rebounded"] = 1
+
+
+def minute_day_high(code, today, hm):
+    """当日分钟线截至 hm 的日内最高价及其分钟（精确到分钟）；分时不可用返回 None。
+    用于持仓 high/high_hm 精确化：原快照每轮取样会漏掉帧间极值、把最高时点记偏。"""
+    mins = fetch_today_minutes(code, today)
+    if not mins:
+        return None
+    hi_px = hi_hm = None
+    for m, px, cv, ca in mins:
+        if m > hm:
+            break
+        if px > 0 and (hi_px is None or px > hi_px):
+            hi_px, hi_hm = px, m
+    return (hi_px, hi_hm) if hi_px is not None else None
+
+
+def minute_anomaly_hits(mins, q, hm, code=""):
+    """当日分钟线异动识别（只提示，不参与买卖）：返回 [(类型, ...)]：
+    dive 1 分钟急跌 / low 跌破日内前低 / stall 放量滞涨。分钟不新鲜或不足 8 根返回空。"""
+    out = []
+    if not mins or not is_trading_session(hm) or hm >= 1457 or len(mins) < 8:
+        return out
+    rows = [r for r in mins if r[0] <= hm and r[1] > 0]
+    if len(rows) < 8:
+        return out
+    if _hm_min(hm) - _hm_min(rows[-1][0]) > 2:
+        return out                              # 分钟线滞后（停牌/接口慢）不提示
+    px = rows[-1][1]
+    prev_close = float((q or {}).get("prev") or 0)
+    chg = (px / prev_close - 1) * 100 if prev_close > 0 else 0.0
+    lim_up = round(prev_close * (1.2 if str(code).startswith("30") else 1.1), 2) \
+        if prev_close > 0 else 0.0
+    at_limit_up = bool(lim_up and px >= lim_up * 0.999)   # 封涨停时放量不算“滞涨”
+
+    # 1) 1 分钟急跌（主板 -1.0%，20cm -1.5%）
+    p1 = rows[-2][1]
+    d1 = (px / p1 - 1) * 100 if p1 > 0 else 0.0
+    thr = MIN_ANOMALY_DIVE * (1.5 if str(code).startswith("30") else 1.0)
+    if d1 <= -thr:
+        out.append(("dive", d1, p1, px, chg))
+
+    # 2) 跌破日内前低（前低须形成于至少 2 分钟前，较前低再破 0.2% 确认）
+    prior = rows[:-1]
+    low_i = min(range(len(prior)), key=lambda i: prior[i][1])
+    prior_low = prior[low_i][1]
+    if len(prior) >= 8 and low_i <= len(prior) - 3 and px < prior_low * MIN_ANOMALY_LOW_BUF:
+        out.append(("low", prior_low, px, chg))
+
+    # 3) 放量滞涨：只用已完成分钟；近 3 分钟均量 ≥ 之前 10 分钟均量 2.5 倍、但价格几乎没动，
+    #    且涨幅 ≥2%、贴近日内高点（尾部出货/滞涨特征）
+    end = len(rows) - 1 if rows[-1][0] >= hm else len(rows)
+    if end >= 12 and hm >= 1000:
+        vols = []
+        for i in range(end):
+            dv = rows[i][2] - (rows[i - 1][2] if i else 0)
+            vols.append(max(0.0, dv))
+        recent, base = vols[end - 3:end], vols[max(0, end - 13):end - 3]
+        bmean = sum(base) / len(base) if base else 0.0
+        if bmean > 0:
+            vr = (sum(recent) / 3.0) / bmean
+            r3 = (rows[end - 1][1] / rows[end - 4][1] - 1) * 100
+            day_hi = max(r[1] for r in rows)
+            if (vr >= MIN_ANOMALY_STALL_VOL and -0.5 <= r3 <= MIN_ANOMALY_STALL_R3
+                    and chg >= 2.0 and px >= day_hi * 0.985 and not at_limit_up):
+                out.append(("stall", vr, r3, px, day_hi))
+    return out
+
+
+def _anomaly_day_box(st, today):
+    box = st.get("anom_day")
+    if not isinstance(box, dict) or box.get("d") != today:
+        box = {"d": today, "watch": 0}
+        st["anom_day"] = box
+    return box
+
+
+def minute_anomaly_notify(st, dt, code, name, q, hm, today, kind="持仓", prefix="持仓异动",
+                          watch_cap=False):
+    """把分钟异动写入提示记录（同票同类型按 MIN_ANOMALY_GAP 冷却；观察票每日限量）。返回新增条数。"""
+    if not USE_MINUTE_ALERT:
+        return 0
+    if watch_cap and _anomaly_day_box(st, today).get("watch", 0) >= WATCH_ANOMALY_DAILY_MAX:
+        return 0
+    mins = fetch_today_minutes(code, today)
+    hits = minute_anomaly_hits(mins, q, hm, code)
+    if not hits:
+        return 0
+    nm = "%s(%s)" % (name or code, code)
+    n = 0
+    for h in hits:
+        typ = h[0]
+        if typ == "dive":
+            _, d1, p1, px, chg = h
+            text = "%s %s：1分钟急跌 %.2f%%（%.2f→%.2f，日内%+.2f%%），留意承接" % (
+                prefix, nm, d1, p1, px, chg)
+        elif typ == "low":
+            _, pl, px, chg = h
+            text = "%s %s：跌破日内前低 %.2f（现价%.2f，日内%+.2f%%），注意走弱" % (
+                prefix, nm, pl, px, chg)
+        else:
+            _, vr, r3, px, dhi = h
+            text = "%s %s：近3分钟放量%.1f倍但仅涨%+.2f%%（现价%.2f，距日高%.1f%%），放量滞涨留意" % (
+                prefix, nm, vr, r3, px, (dhi - px) / dhi * 100 if dhi else 0.0)
+        al = st.setdefault("alerts", [])
+        prev_last = al[-1] if al else None
+        push_alert(st, dt, kind, text, "anom:%s:%s" % (code, typ), gap=MIN_ANOMALY_GAP[typ])
+        if al and al[-1] is not prev_last:
+            n += 1
+            break                      # 同票同轮最多 1 条异动，避免急跌+破前低重复刷屏
+    if n and watch_cap:
+        _anomaly_day_box(st, today)["watch"] += n
+    return n
 
 
 def minute_sell_quote(code, q, hm, today):
@@ -2252,8 +2374,8 @@ def flush_op_prompts(st, dt, today, hm, quotes, cands, q_today=None, q_hm=None):
     q_today/q_hm 为非交易日行情所属交易日/时间，保证收盘行情能通过新鲜度校验。"""
     if not cands and not st.get("op_prompt"):
         return
-    if USE_MINUTE_SELL and (q_today is None or q_today == today):
-        # 观察票卖点回放只需分时（不抓均量）：预取候选 + 仍处买点状态、待复查卖点的历史提示票
+    if USE_MINUTE_POS and (q_today is None or q_today == today):
+        # 观察票卖点回放/异动提示只需分时（不抓均量）：预取候选 + 仍处买点状态、待复查卖点的历史提示票
         _mc = [x[0] for x in cands]
         for _code, _pv in (st.get("op_prompt") or {}).items():
             if _code.startswith("_") or _pv.get("state") in ("weak", "sell"):
@@ -2278,6 +2400,17 @@ def flush_op_prompts(st, dt, today, hm, quotes, cands, q_today=None, q_hm=None):
         if not q or not quote_time_ok(q.get("time"), q_today or today, q_hm if q_hm is not None else hm):
             continue
         op_prompt_alert(st, dt, today, code, pv.get("name") or code, pv.get("theme") or "--", q, [], "游资买点")
+    # 观察票分钟异动（仅仍处于有效买点状态的提示票；持仓票由持仓循环单独提示，避免重复）
+    if USE_MINUTE_ALERT and (q_today is None or q_today == today):
+        held = {p.get("code") for p in (st.get("positions") or [])}
+        for code, pv in list((st.get("op_prompt") or {}).items()):
+            if code.startswith("_") or code in held or pv.get("state") != "buy":
+                continue
+            q = quotes.get(code)
+            if not q or not quote_time_ok(q.get("time"), today, hm):
+                continue
+            minute_anomaly_notify(st, dt, code, pv.get("name") or code, q, hm, today,
+                                  kind="观察", prefix="观察异动", watch_cap=True)
 
 
 def entry_reason(c, reg):
@@ -3164,8 +3297,8 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
     if trade_day and 925 <= hm <= 945 and st["positions"]:
         _auction_confirm_sells(st, quotes, dt, today)
     if trade_now and st["positions"]:
-        if USE_MINUTE_SELL:
-            # 先并发预取持仓当日分时（卖点回放用，均量不需要），避免逐只串行
+        if USE_MINUTE_POS:
+            # 先并发预取持仓当日分时（卖点回放/分钟异动/最高点同步共用，均量不需要），避免逐只串行
             prefetch_minutes([p["code"] for p in st["positions"]], today, st, need_vol=False)
         themes_now = [t[0] for t in (snap.get("th") or [])[:5]]
         ma_map = {}
@@ -3187,7 +3320,20 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
             px_now = float(q["price"] or 0)
             if px_now > float(p.get("high") or 0):
                 p["high"], p["high_hm"], p["high_d"] = px_now, hm, today
+            if USE_MINUTE_POS:
+                _mh = minute_day_high(p["code"], today, hm)
+                if _mh:
+                    _hp, _mhm = _mh
+                    _old = float(p.get("high") or 0)
+                    _oldhm = p.get("high_hm")
+                    # 分钟线补帧间高点；同一最高价时把时点校正为分钟级首次触及时刻（高位停滞起算更准）
+                    if _hp > _old or (_hp == _old and p.get("high_d") == today
+                                      and _oldhm and _mhm < int(_oldhm)):
+                        p["high"], p["high_hm"], p["high_d"] = _hp, _mhm, today
             if p["hold_days"] < 1:
+                if USE_MINUTE_ALERT:
+                    minute_anomaly_notify(st, dt, p["code"], p.get("name") or p["code"], q, hm, today,
+                                          kind="持仓", prefix="持仓异动")
                 continue  # T+1：当日买入不可卖（最高价已在上方更新）
             limit_dn = q["limit_down"] or q["prev"] * (0.8 if p["code"].startswith("30") else 0.9)
             if q["price"] <= limit_dn * 1.001 and not p.get("armed"):
@@ -3195,6 +3341,10 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
             acts = manage_position(st, p, q, ctx)
             if any(a in ("硬止损", "结构止损", "低开止损", "止损离场", "主线退潮止损") for a in acts):
                 st.setdefault("cool", {})[p["code"]] = today
+            if USE_MINUTE_ALERT and not acts and any(
+                    x.get("code") == p["code"] for x in st["positions"]):
+                minute_anomaly_notify(st, dt, p["code"], p.get("name") or p["code"], q, hm, today,
+                                      kind="持仓", prefix="持仓异动")
 
     # 2) 开仓判断：情绪/趋势/赚钱效应只做「降杠杆系数」，不再禁止开仓；可满仓可空仓
     taken = []
