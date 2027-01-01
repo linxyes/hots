@@ -2657,8 +2657,13 @@ def display_pool(st, snap, quotes, dt, today, hm, rec, cands=None):
 def write_display_top(st, snap, rec, dt, cands=None):
     """机会提示 TOP3 + 主线方向 TOP4：统一纯市场可买标准（不受模拟盘持仓/已买影响）。
     每个热点方向固定 3 排推荐位：买点票优先，不足按同方向可买候选质量分补齐并标「备选」，
-    仍守 display_buyable 底线（不涨停、不超涨幅额度、站均价、回撤≤3%、成交额≥5000万）。"""
-    st["top3"] = {"t": dt.strftime("%m-%d %H:%M"), "items": [
+    仍守 display_buyable 底线（不涨停、不超涨幅额度、站均价、回撤≤3%、成交额≥5000万）。
+    时间直接取所用快照的 u（与页面顶部快照时间一致：非交易时段为最新一次刷新，
+    交易日 08:00–16:00 内即该窗口最后一份快照），快照缺 u 时才回退当前运行时间。"""
+    _t = str(snap.get("u") or "")
+    if not re.match(r"^\d\d-\d\d \d\d:\d\d$", _t):
+        _t = dt.strftime("%m-%d %H:%M")
+    st["top3"] = {"t": _t, "items": [
         {"code": c["code"], "name": c["name"], "theme": th,
          "price": round(c["q"]["price"], 2), "chg": round(c["q"]["chg"], 2),
          "main": round((c.get("main") or 0) / 1e8, 2),
@@ -2697,7 +2702,7 @@ def write_display_top(st, snap, rec, dt, cands=None):
                        "reason": ("备选 · " if c.get("alt") else "") + pick_reason(c) + " · 评分%.1f" % sc}
                       for sc, c in rows[:3]],
         })
-    st["theme_top3"] = {"t": dt.strftime("%m-%d %H:%M"), "items": tgroups}
+    st["theme_top3"] = {"t": _t, "items": tgroups}
 
 
 def watch_sell_signal(q):
