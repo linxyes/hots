@@ -76,6 +76,13 @@ SETUP_MAX_COUNT = 3         # 共振计分上限（第 4 式起不再加分，�
 # A股盘中证据强度排序：放量突破/竞价抢筹(右侧确认) > 尾盘强证据 > 回踩承接/蓄势(需次日验证)
 SETUP_WEIGHT = {"竞价抢筹": 24, "二次突破": 24, "尾盘突袭": 22,
                 "均线承接": 20, "弱转强": 20, "横盘蓄势": 20}
+# A股证据族：同一动作的重复标签（放量突破=竞价抢筹/二次突破；回踩承接=均线承接/弱转强/横盘蓄势；
+# 尾盘=尾盘突袭）共振只给少量加分；跨族共振（如 弱转强+二次突破）才是独立证据，给足共振分。
+SETUP_FAMILY = {"竞价抢筹": "突破", "二次突破": "突破", "尾盘突袭": "尾盘",
+                "尾盘异动": "尾盘", "均线承接": "承接", "弱转强": "承接", "横盘蓄势": "承接"}
+SETUP_SAME_FAMILY_BONUS = 4    # 同族共振加分
+CNF_TIER_NO_SETUP = 0.85       # 确认度系数：未命中六式确认买点（降权参与排行，不占前排）
+CNF_TIER_PROMPT = 0.92         # 确认度系数：仅尾盘异动提示档（证据不足，小幅降权）
 USE_HOT_GATE = os.environ.get("HOT_GATE", "0") == "1"    # 旧热度硬门槛开关（默认关：热榜只加分不否决）
 TAIL_EVIDENCE = os.environ.get("TAIL_EVIDENCE", "1") != "0"  # 尾盘末段量价证据判定（A/B 开关）
 PROMPT_ONLY_SETUPS = ("尾盘异动",)   # 尾盘证据不足的形态：只做提示，不加分、不计共振、不自动开仓
@@ -2044,7 +2051,7 @@ def quality_rank_score(c, q):
     vr = q.get("vol_ratio") or 0
     s += 2.0 if vr >= 2.0 else 1.0 if vr >= 1.2 else 0.0
     hr = c.get("hot") or 0
-    s += 1.0 if 1 <= hr <= 30 else 0.5 if 1 <= hr <= 100 else 0.0
+    s += 1.5 if 1 <= hr <= 10 else 1.0 if 11 <= hr <= 30 else 0.5 if 31 <= hr <= 100 else 0.0
     return round(s, 2)
 
 
@@ -2482,31 +2489,47 @@ def score_breakdown(c):
     env += 4 if c.get("rank") == 1 else 2 if c.get("rank") == 2 else 1 if c.get("rank") else 0
     env += 2 if (c.get("strength") or 0) >= 70 else 0
     tb = int(c.get("theme_board") or 0)
-    env += 4 if tb >= 5 else 3 if tb >= 3 else 2 if tb == 2 else 1 if tb == 1 else -2
+    # ≥6板处于题材加速后期/分歧前夜，高度已打开但性价比下降，加分从 +4 回调 +3
+    env += 4 if tb == 5 else 3 if tb >= 3 else 2 if tb == 2 else 1 if tb == 1 else -2
 
-    # ② 题材地位/热度 ≤8：角色(≤3) + 板块内质量排名(≤3) + 热榜(≤1.5)
+    # ② 题材地位/热度 ≤8：角色(≤3) + 板块内质量排名(≤3) + 热榜(≤2)
     role = c.get("role") or c.get("layer") or ""
     status = {"核心": 3.0, "卡位": 2.0, "启动": 1.5, "潜伏": 1.0,
               "人气": 2.0, "涨幅": 1.0, "资金": 1.0}.get(role, 0.0)
     tr = c.get("theme_rank") or 99
     status += 3.0 if tr == 1 else 1.5 if tr == 2 else 0.5 if tr == 3 else 0.0
     hr = c.get("hot") or 0
-    status += 1.5 if 1 <= hr <= 30 else 0.5 if 31 <= hr <= 100 else 0.0
+    # 热榜细分：前 10 是资金/情绪焦点（A股最强关注度），11–30 次之，31–100 仅弱加分
+    status += 2.0 if 1 <= hr <= 10 else 1.5 if 11 <= hr <= 30 else 0.5 if 31 <= hr <= 100 else 0.0
 
     # ③ 资金与量能 ≤16：净入占比(≤6) + 净入规模(≤4) + 量比(≤5) + 流动性底线(+1)
     funds = 6.0 if main_ratio >= 6 else 4.0 if main_ratio >= 3 else 2.0 if main_ratio >= 1 else (
         1.0 if main_ratio >= 0 else -4.0 if main_ratio < -2 else 0.0)
     funds += 4.0 if main_y >= 3 else 3.0 if main_y >= 1.5 else 2.0 if main_y >= 0.5 else 1.0 if main_y > 0 else 0.0
-    # 量比 >4 需分歧判断：贴日高的极端放量是攻击，高位放量回落是分歧/出货
+    # 量比口径修正：
+    #  · 开盘 9:45 前量比按开盘分钟折算会天然虚高（常见 5–10），不按 >4 降档，放量即给足 5 分；
+    #  · 承接族（均线承接/弱转强/横盘蓄势）回踩缩量是健康形态，量比 <0.8 不扣分；
+    #  · >4 的高位放量：贴日高（≤1% 回撤）是攻击 +3，已回落则视为分歧/出货 -1（不再给 0 分混过去）。
+    su_all = list(c.get("setups") or [])
+    _qm = str(q.get("time") or "")
+    _early = len(_qm) == 14 and _qm[8:12] < "0945"
+    _takeover = any(SETUP_FAMILY.get(s) == "承接" for s in su_all)
     if vr > 4:
-        funds += 2.0 if dd <= 1.0 else 0.0
+        funds += 5.0 if _early else (3.0 if dd <= 1.0 else -1.0)
     elif 1.2 <= vr <= 4:
         funds += 5.0
     elif vr >= 0.8:
         funds += 1.0
-    else:
-        funds += -3.0 if vr else 0.0
-    funds += 1.0 if amt >= 20000 else 0.0
+    elif vr > 0:
+        funds += 0.0 if _takeover else -3.0
+    # 流动性与筹码结构（≤1，负项风控）：成交额 ≥2 亿 或 换手 3–15% 为活跃健康换手 +1；
+    # A股筹码视角：换手 >30% 过度换手/筹码松动 −2，换手 <1% 无资金关注 −1
+    turn = q.get("turnover") or 0
+    funds += 1.0 if (amt >= 20000 or 3.0 <= turn <= 15.0) else 0.0
+    if turn > 30.0:
+        funds -= 2.0
+    elif 0 < turn < 1.0:
+        funds -= 1.0
 
     # ④ 位置与形态 ≤14：均价底线(≤0.5) + 均价乖离(≤1，阈值按板种缩放) + 回撤(≤3)
     #   + 涨幅倒U按「占涨停空间比例」(≤4，主板/创业板自适应) + 竞价开盘(≤3)
@@ -2525,19 +2548,42 @@ def score_breakdown(c):
     ratio = chg / hard * 100 if hard else 0.0
     pos += 4.0 if 20 <= ratio < 50 else 2.0 if 50 <= ratio < 75 else 1.0 if 0 <= ratio < 20 else (
         -2.0 if ratio >= 75 else 0.0)
-    # 竞价开盘：温和高开最强，3-5% 为竞价抢筹战法常见区给次优档，>7% 过分离才扣
-    pos += 3.0 if 0.5 <= oc <= 3 else 2.0 if 3 < oc <= 5 else 1.0 if 0 <= oc < 0.5 else (
-        -5.0 if oc < -1 else -3.0 if oc > 7 else 0.0)
+    # 竞价开盘：温和高开最强，3-5% 为竞价抢筹战法常见区给次优档，>7% 过分离才扣；
+    # 买点联动：弱转强天生低开（核按钮后翻红走强是强确认），低开不再按 −5 重罚；
+    # 竞价抢筹本就是高开抢筹，>7% 的高开不再扣 −3（过分离的追高风险交给均价乖离项）。
+    if oc < -1 and "弱转强" in su_all:
+        pos += -1.0
+    elif oc > 7 and "竞价抢筹" in su_all:
+        pos += 0.0
+    else:
+        pos += 3.0 if 0.5 <= oc <= 3 else 2.0 if 3 < oc <= 5 else 1.0 if 0 <= oc < 0.5 else (
+            -5.0 if oc < -1 else -3.0 if oc > 7 else 0.0)
 
-    # ⑤ 六式确认买点 ≤40：单式 20~24，共振每多一式 +8（最多3式）；尾盘异动/站均价不给优势分
+    # ⑤ 六式确认买点 ≤40：单式 20~24，共振加分按「证据族」区分——
+    #   同族（竞价抢筹/二次突破同属放量突破，只是同一动作的重复标签）+4；
+    #   跨族（如弱转强 + 二次突破：回踩承接 + 放量突破两套独立证据）+8；最多计 3 式。
+    #   尾盘异动/站均价不给优势分，也不计共振。
     su = confirmed_setups(c)
-    n = min(len(su), SETUP_MAX_COUNT)
-    setup = (max(SETUP_WEIGHT.get(x, SETUP_BONUS) for x in su) + SETUP_STACK_BONUS * (n - 1)) if su else 0.0
+    setup = 0.0
+    if su:
+        ranked = sorted(su, key=lambda s: -SETUP_WEIGHT.get(s, SETUP_BONUS))[:SETUP_MAX_COUNT]
+        setup = SETUP_WEIGHT.get(ranked[0], SETUP_BONUS)
+        seen_fam = {SETUP_FAMILY.get(ranked[0])}
+        for x in ranked[1:]:
+            fam = SETUP_FAMILY.get(x)
+            if fam in seen_fam:
+                setup += SETUP_SAME_FAMILY_BONUS
+            else:
+                setup += SETUP_STACK_BONUS
+                seen_fam.add(fam)
+        setup = min(setup, 40.0)
 
-    # ⑥ 协同与板位 ≤4：多主线 +2、首板 +2、≥3板 -8
+    # ⑥ 协同与板位 ≤4：多主线 +2、首板 +2、≥3板 -8；当日曾炸板 -2（分歧大、次日低开概率高）
     syn = 2.0 if len(c.get("themes") or []) >= 2 else 0.0
     boards = c.get("boards") or 0
     syn += 2.0 if boards == 1 else (-8.0 if boards >= 3 else 0.0)
+    if c.get("zb"):
+        syn -= 2.0
 
     return {"env": round(env, 2), "status": round(status, 2), "funds": round(funds, 2),
             "pos": round(pos, 2), "setup": round(setup, 2), "syn": round(syn, 2)}
@@ -2547,9 +2593,19 @@ def entry_score(c):
     """全天统一的百分制开仓综合打分（满分 100）：
     ①板块环境18 + ②题材地位/热度8 + ③资金与量能16 + ④位置与形态14
     + ⑤六式确认买点40 + ⑥协同与板位4；负项为风控扣分，最终截断至 [0,100]。
-    核心是「六式确认买点 × 资金密度 × 位置安全」，站均价/尾盘异动只是底线或提示、不给优势分。"""
+    核心是「六式确认买点 × 资金密度 × 位置安全」，站均价/尾盘异动只是底线或提示、不给优势分。
+    确认度系数（A股实战：没有买点确认的票不配与确认票同台）：
+      有确认买点 ×1.0；仅尾盘异动提示档 ×0.92；无任何买点 ×0.85（降权参与排行、不占前排）。"""
     d = score_breakdown(c)
-    return round(min(SCORE_CAP, max(0.0, sum(d.values()))), 1)
+    raw = sum(d.values())
+    su = confirmed_setups(c)
+    if su:
+        k = 1.0
+    elif any(s in PROMPT_ONLY_SETUPS for s in (c.get("setups") or [])):
+        k = CNF_TIER_PROMPT
+    else:
+        k = CNF_TIER_NO_SETUP
+    return round(min(SCORE_CAP, max(0.0, raw * k)), 1)
 
 
 def pick_reason(c):
