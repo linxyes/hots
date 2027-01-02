@@ -54,7 +54,8 @@ def fmt_amt(v):
 
 
 # ---------------- 1. 指数 ----------------
-def fetch_indices():
+def _fetch_indices_sina():
+    """新浪主源：指数 + 外盘（GitHub Actions 海外 runner 常被 403，失败由 fetch_indices 切腾讯）。"""
     codes = ["s_sh000001", "s_sz399006", "sh000001",
              "gb_ixic", "znb_KOSPI", "int_hangseng",
              "hf_CHA50CFD", "hf_OIL", "hf_GC", "hf_SI", "hf_CAD"]
@@ -114,6 +115,67 @@ def fetch_indices():
     if len(f) > 31:
         trade_date = f[30]
     return out, trade_date, raw
+
+
+def _tx_hf(code):
+    """腾讯外盘期货：字段与新浪 hf_ 同构（0=价, 7=昨收），返回 (price, pct) 或 None。"""
+    try:
+        r = get("https://qt.gtimg.cn/q=" + code, headers={"User-Agent": UA}, timeout=10)
+        r.encoding = "gbk"
+        body = r.text.split('="', 1)[1].rsplit('"', 1)[0]
+        f = body.split(",")
+        price, prev = float(f[0]), float(f[7])
+        if prev <= 0 or price <= 0:
+            return None
+        return price, (price / prev - 1) * 100
+    except Exception:
+        return None
+
+
+def _fetch_indices_tencent():
+    """腾讯备源（新浪在 GitHub 海外 runner 被 403 时兜底）：
+    A 股指数 / 纳指 / 恒指 / 外盘期货；KOSPI 腾讯无源直接跳过，不因单一品种缺失影响整轮快照。"""
+    out = []
+
+    def add(key, name, sub, value, pct, unit="", digits=2):
+        out.append({"key": key, "group": "global", "name": name, "sub": sub, "value": value,
+                    "pct": round(pct, 2), "unit": unit, "digits": digits, "note": ""})
+
+    q = fetch_tencent(["sh000001", "sz399006", "usIXIC", "hkHSI"])
+    if "usIXIC" in q:
+        add("ndx", "纳斯达克", "美股 · 综合指数", round(q["usIXIC"]["price"], 2), q["usIXIC"]["chg"])
+    if "hkHSI" in q:
+        add("hsi", "恒生指数", "港股 · 主板", round(q["hkHSI"]["price"], 2), q["hkHSI"]["chg"])
+    for key, code, name, sub, unit, dg in [
+            ("a50", "hf_CHA50CFD", "富时中国A50期指", "新加坡 · 夜盘", "", 2),
+            ("brent", "hf_OIL", "布伦特原油", "ICE · 美元/桶", "$", 2),
+            ("gold", "hf_GC", "COMEX黄金", "美元/盎司", "$", 2),
+            ("silver", "hf_SI", "COMEX白银", "美元/盎司", "$", 3),
+            ("copper", "hf_CAD", "伦铜", "LME · 美元/吨", "$", 1)]:
+        r = _tx_hf(code)
+        if r:
+            add(key, name, sub, round(r[0], dg), r[1], unit, dg)
+    if "sh000001" in q:
+        add("sh", "上证指数", "A股 · 沪市", q["sh000001"]["price"], q["sh000001"]["chg"])
+    if "sz399006" in q:
+        add("cyb", "创业板指", "A股 · 成长", q["sz399006"]["price"], q["sz399006"]["chg"])
+    trade_date = ""
+    t = (q.get("sh000001") or {}).get("time") or ""
+    if len(t) >= 8 and t[:8].isdigit():
+        trade_date = "%s-%s-%s" % (t[:4], t[4:6], t[6:8])
+    return out, trade_date, {}
+
+
+def fetch_indices():
+    """指数与全球资产：新浪失败/403 → 腾讯备源；两源都挂由 main 兜底（不阻塞整轮快照）。"""
+    try:
+        out, trade_date, raw = _fetch_indices_sina()
+        if out:
+            return out, trade_date, raw
+        print("indices 新浪返回空，切腾讯备源", flush=True)
+    except Exception as e:
+        print("indices 新浪失败，切腾讯备源: %s" % e, flush=True)
+    return _fetch_indices_tencent()
 
 
 # ---------------- 3. 同花顺热榜 ----------------
@@ -629,11 +691,15 @@ def compact_market(d):
 
 def main(out_path="market_latest.json"):
     t0 = time.time()
-    indices, trade_date, _raw = fetch_indices()
+    try:
+        indices, trade_date, _raw = fetch_indices()
+    except Exception as e:  # 指数全挂也不允许拖垮整轮快照
+        print("indices 全部失败，指数留空继续: %s" % e, flush=True)
+        indices, trade_date = [], ""
     ths = fetch_ths()
     if not ths["h1"] or not ths["concept"]:
-        print("同花顺核心榜单为空，保留旧快照", flush=True)
-        sys.exit(1)
+        # 同花顺挂了不再 exit(1) 让整轮丢快照：字段级降级，其余数据源（开盘啦/东财/腾讯）照常产出
+        print("同花顺核心榜单为空，字段级降级（热榜/板块留空）", flush=True)
     em = fetch_em()
     print("indices/ths/em %.1fs" % (time.time() - t0), trade_date)
 
@@ -662,11 +728,24 @@ def main(out_path="market_latest.json"):
     zbc_map = {c: (r.get("zbc") or 0) for c, r in em_zt.items()}
     lbc_map = {c: (r.get("lbc") or 1) for c, r in em_zt.items()}
     zt_pool = kpl_zt_pool(rmap, zbc_map, lbc_map)
+    _kpl_zt_n = len(zt_pool)
     if not zt_pool and em_zt:
         zt_pool = [{"c": c, "n": r.get("n") or "", "lbc": r.get("lbc") or 1,
                     "fbt": r.get("fbt"), "zbc": r.get("zbc") or 0,
                     "hybk": r.get("hybk") or "", "amount": r.get("amount"),
                     "zljlr": None, "fund": r.get("fund")} for c, r in em_zt.items()]
+    # 口径交叉校验：开盘啦涨停池 vs 东财涨停池家数（东财含 ST/退市整理口径略有差异，偏差过大说明某源异常）
+    try:
+        if _kpl_zt_n and em_zt:
+            _zd = abs(_kpl_zt_n - len(em_zt))
+            if _zd >= ZT_DIFF_ALERT:
+                import alert as _alert
+                _alert.push("hots 涨停家数偏差 %d" % _zd,
+                            "开盘啦 %d 家 vs 东财 %d 家（%s）。核对涨停池源是否异常。" % (
+                                _kpl_zt_n, len(em_zt), zt_ds or "今日"),
+                            key="zt-mismatch", cooldown=6 * 3600)
+    except Exception:
+        pass
     _rc = {}
     for x in zt_pool or []:
         hb = x.get("hybk") or ""
@@ -2100,6 +2179,11 @@ def main(out_path="market_latest.json"):
         sync_archive(data, arc_path)
     except Exception as e:
         print("archive skip: %s" % e, flush=True)
+    try:
+        if attach_lhb(arc_path):
+            print("lhb attached", flush=True)
+    except Exception as e:
+        print("lhb skip: %s" % e, flush=True)
     print("saved", out_path, "%.1fs" % (time.time() - t0), "bytes", len(json.dumps(data, ensure_ascii=False)))
     return data
 
@@ -2199,6 +2283,8 @@ EM_UT = '7eea3edcaed734bea9cbfc24409ed989'
 EM_ZT_URL = 'https://push2ex.eastmoney.com/'
 EM_HDR = {'User-Agent': UA, 'Referer': 'https://quote.eastmoney.com/'}
 ARCHIVE_MAX = 30
+# 开盘啦 vs 东财 涨停池家数偏差告警阈值（家）
+ZT_DIFF_ALERT = int(os.environ.get("ZT_DIFF_ALERT") or 5)
 
 
 def kpl_plate_rmap(date=None):
@@ -2749,6 +2835,9 @@ def sync_archive(data, archive_path):
     # 保留按日归档的模拟交易提示记录（trade_sim.prune_alerts 写入），避免定稿覆盖时丢失
     if isinstance(old, dict) and old.get('alerts'):
         entry['alerts'] = old['alerts']
+    # 保留盘后挂上的龙虎榜（attach_lhb 写入）
+    if isinstance(old, dict) and old.get('lhb'):
+        entry['lhb'] = old['lhb']
     entry['kpl'] = kpl
     entry['kpl_src'] = 'kpl' if kpl else ''
     entry['zt_codes'] = zt_codes
@@ -2796,6 +2885,104 @@ def sync_archive(data, archive_path):
         pass
     with open(archive_path, 'w', encoding='utf-8') as f:
         f.write(text)
+    return True
+
+
+# ---------------- 盘后龙虎榜（挂 archive[day]["lhb"]，不另开 schedule） ----------------
+# 非交易时段 */15 快照每轮都会跑 main：19:00 起自动触发，19–21 点覆盖刷新抹平补录延迟，21 点冻结。
+LHB_URL = "https://applhb.longhuvip.com/w1/api/index.php"
+EM_DATA_URL = "https://datacenter-web.eastmoney.com/api/data/v1/get"
+LHB_START_H = 19
+LHB_FREEZE_H = 21
+
+
+def fetch_lhb_kpl():
+    """开盘啦龙虎榜：1 次请求全市场（约 77 只，已按股去重）。
+    返回 (date 'YYYY-MM-DD', {code: [name, net_wan, circ_yi, board_state]})；BuyIn 口径=净买额（元）。"""
+    try:
+        j = post(LHB_URL, headers=KPL_HDR, timeout=10, data={
+            'c': 'LongHuBang', 'a': 'GetStockList', 'st': '500',
+            'apiv': 'w35', 'PhoneOSNew': '1'}).json()
+    except Exception as e:
+        print("lhb kpl fail: %s" % e, flush=True)
+        return "", {}
+    if str(j.get('errcode')) != '0':
+        return "", {}
+    day = str(j.get('Time') or '')
+    st = j.get('Status') if isinstance(j.get('Status'), dict) else {}
+    rows = {}
+    for it in j.get('list') or []:
+        code = str(it.get('ID') or '')
+        if not re.match(r'^\d{6}$', code):
+            continue
+        rows[code] = [str(it.get('Name') or ''),
+                      int(round(float(it.get('BuyIn') or 0) / 1e4)),      # 净买额（万元）
+                      round(float(it.get('CircPrice') or 0) / 1e8, 1),    # 流通市值（亿）
+                      str(st.get(code) or '')]
+    return day, rows
+
+
+def fetch_lhb_inst(day):
+    """东财「机构买卖每日统计」：开盘啦龙虎榜没有机构字段，用东财补 {code: 机构净买(万元)}。"""
+    try:
+        j = get(EM_DATA_URL, headers={"User-Agent": UA, "Referer": "https://data.eastmoney.com/"},
+                params={"reportName": "RPT_ORGANIZATION_TRADE_DETAILS",
+                        "columns": "SECURITY_CODE,NET_BUY_AMT",
+                        "filter": "(TRADE_DATE='%s')" % day,
+                        "pageNumber": 1, "pageSize": 500, "source": "WEB", "client": "WEB"},
+                timeout=12).json()
+        out = {}
+        for r in ((j.get('result') or {}).get('data') or []):
+            c = str(r.get('SECURITY_CODE') or '')
+            if re.match(r'^\d{6}$', c):
+                out[c] = int(round(float(r.get('NET_BUY_AMT') or 0) / 1e4))
+        return out
+    except Exception as e:
+        print("lhb inst fail: %s" % e, flush=True)
+        return {}
+
+
+def attach_lhb(arc_path):
+    """盘后把当日龙虎榜挂到 archive[day]['lhb']（只写 archive，不动 market_latest）：
+      lhb = {d: 'YYYY-MM-DD', n, inst_n, rows: {code: [name, 净买万元, 流通市值亿, 连板状态, 机构净买万元|null]}}
+    19:00 前不跑（榜未出齐）；19–21 点每轮覆盖刷新；21 点后已有数据即冻结。
+    """
+    now = datetime.now(BJ_TZ)
+    if now.hour < LHB_START_H:
+        return False
+    try:
+        arc = json.load(open(arc_path, encoding='utf-8'))
+    except Exception:
+        return False
+    if not isinstance(arc, dict) or not arc:
+        return False
+    keys = sorted(k for k in arc if len(k) == 8 and k.isdigit())
+    if not keys:
+        return False
+    key = keys[-1]
+    entry = arc[key]
+    if not isinstance(entry, dict) or not entry.get('zt_codes'):
+        return False  # 当日归档未定稿
+    if now.hour >= LHB_FREEZE_H and (entry.get('lhb') or {}).get('rows'):
+        return False
+    day, rows = fetch_lhb_kpl()
+    if not rows:
+        return False
+    if day and day.replace('-', '') != key:
+        print("lhb skip: 榜单日 %s != 归档日 %s" % (day, key), flush=True)
+        return False
+    inst = fetch_lhb_inst(day) if day else {}
+    lhb = {'d': day, 'n': len(rows), 'inst_n': len(inst),
+           'rows': {c: v + [inst.get(c)] for c, v in rows.items()}}
+    if json.dumps(entry.get('lhb'), sort_keys=True, ensure_ascii=False) == \
+            json.dumps(lhb, sort_keys=True, ensure_ascii=False):
+        return False
+    entry['lhb'] = lhb
+    arc[key] = entry
+    tmp = arc_path + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as f:
+        json.dump(arc, f, ensure_ascii=False, separators=(',', ':'))
+    os.replace(tmp, arc_path)
     return True
 
 

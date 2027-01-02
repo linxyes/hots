@@ -11,6 +11,9 @@ import sys
 import threading
 import time
 
+import json
+import os
+
 import requests
 
 import fetch_market as fm
@@ -20,8 +23,41 @@ CRITICAL_TIMEOUT = 18.0
 FAIL_THRESHOLD = 2
 CRITICAL = ("10jqka.com.cn",)
 
+# 熔断状态跨轮持久化：抓取是「一轮一进程」，进程内计数随退出归零、等于假熔断。
+# 只对开盘啦（longhuvip）持久化：一轮里它会被打十几次，连挂两轮就该让它歇 5 分钟；
+# 冷却结束半开试探一次，成功即复位并清掉 trips，失败则冷却翻倍（5→10→20→30 分钟封顶）。
+PERSIST = ("longhuvip.com",)
+STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kpl_state.json")
+BASE_COOLDOWN = 300
+MAX_COOLDOWN = 1800
+
 _lock = threading.Lock()
 _fail = {}
+
+
+def _load_state():
+    try:
+        d = json.load(open(STATE_FILE, encoding="utf-8"))
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+_state = _load_state()
+
+
+def _save_state():
+    try:
+        tmp = STATE_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(_state, f, ensure_ascii=False, separators=(",", ":"))
+        os.replace(tmp, STATE_FILE)
+    except Exception:
+        pass
+
+
+def _persist(host):
+    return any(host == p or host.endswith("." + p) for p in PERSIST)
 
 
 def _host_key(url):
@@ -43,17 +79,35 @@ def _is_open(host):
     if _is_critical(host):
         return False
     with _lock:
+        if _persist(host):
+            until = float((_state.get(host) or {}).get("until") or 0)
+            if until and time.time() < until:
+                return True
+            if until and _fail.get(host, 0) >= FAIL_THRESHOLD:
+                # 冷却结束：半开，放行一次试探（成功则 _mark_ok 复位，失败则 trips+1 冷却翻倍）
+                _fail[host] = FAIL_THRESHOLD - 1
         return _fail.get(host, 0) >= FAIL_THRESHOLD
 
 
 def _mark_ok(host):
     with _lock:
         _fail[host] = 0
+        if host in _state:
+            _state.pop(host, None)
+            _save_state()
 
 
 def _mark_bad(host):
     with _lock:
-        _fail[host] = _fail.get(host, 0) + 1
+        n = _fail.get(host, 0) + 1
+        _fail[host] = n
+        if _persist(host) and n >= FAIL_THRESHOLD:
+            rec = _state.get(host) or {}
+            trips = int(rec.get("trips") or 0) + 1
+            cd = min(MAX_COOLDOWN, BASE_COOLDOWN * (2 ** (trips - 1)))
+            _state[host] = {"until": time.time() + cd, "trips": trips}
+            _save_state()
+            print("[circuit] %s 熔断 %ds（连续第 %d 次）" % (host, cd, trips), flush=True)
 
 
 def _cap(host, timeout):

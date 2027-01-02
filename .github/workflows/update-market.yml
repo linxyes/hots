@@ -38,6 +38,10 @@ jobs:
       - name: 安装依赖
         run: pip install requests
       - name: 抓取并推送快照
+        env:
+          # 两把钥匙都可留空：空则告警静默跳过，不影响抓取
+          SERVERCHAN_KEY: ${{ secrets.SERVERCHAN_KEY }}
+          ALERT_WEBHOOK: ${{ secrets.ALERT_WEBHOOK }}
         run: |
           ts() { TZ=Asia/Shanghai date '+%F %T'; }
 
@@ -116,6 +120,8 @@ jobs:
             cp archive.json /tmp/snap_archive.json
             if [ -f concept_cache.json ]; then cp concept_cache.json /tmp/snap_concept_cache.json; fi
             if [ -f all_codes.json ]; then cp all_codes.json /tmp/snap_all_codes.json; fi
+            if [ -f kpl_state.json ]; then cp kpl_state.json /tmp/snap_kpl_state.json; fi
+            if [ -f alert_state.json ]; then cp alert_state.json /tmp/snap_alert_state.json; fi
             if [ -f trade_state.json ]; then cp trade_state.json /tmp/snap_trade_state.json; fi
 
             for i in 1 2 3; do
@@ -129,6 +135,8 @@ jobs:
               cp /tmp/snap_archive.json archive.json
               if [ -f /tmp/snap_concept_cache.json ]; then cp /tmp/snap_concept_cache.json concept_cache.json; fi
               if [ -f /tmp/snap_all_codes.json ]; then cp /tmp/snap_all_codes.json all_codes.json; fi
+              if [ -f /tmp/snap_kpl_state.json ]; then cp /tmp/snap_kpl_state.json kpl_state.json; fi
+              if [ -f /tmp/snap_alert_state.json ]; then cp /tmp/snap_alert_state.json alert_state.json; fi
               # 线上最新 trade_state 先备份：与本轮快照合并 alerts/rec_picks（防历史提示记录/手工回填被覆盖）
               rm -f /tmp/remote_trade_state.json
               if [ -f trade_state.json ]; then cp trade_state.json /tmp/remote_trade_state.json; fi
@@ -140,6 +148,8 @@ jobs:
               if [ -f trade_state.json ]; then git add trade_state.json; fi
               if [ -f concept_cache.json ]; then git add concept_cache.json; fi
               if [ -f all_codes.json ]; then git add all_codes.json; fi
+              if [ -f kpl_state.json ]; then git add kpl_state.json; fi
+              if [ -f alert_state.json ]; then git add alert_state.json; fi
               if git diff --staged --quiet; then
                 echo "[$(ts)] 数据无变化，跳过提交"
                 return 0
@@ -233,3 +243,17 @@ jobs:
             # 非交易时段：单次抓取后退出，失败则以非零退出
             if do_round; then exit 0; else exit 1; fi
           fi
+
+      - name: 失败告警
+        if: failure()
+        env:
+          SERVERCHAN_KEY: ${{ secrets.SERVERCHAN_KEY }}
+          ALERT_WEBHOOK: ${{ secrets.ALERT_WEBHOOK }}
+        run: |
+          TS=$(TZ=Asia/Shanghai date '+%F %T')
+          LOG=$(tail -25 /tmp/fetch.log 2>/dev/null | tail -12)
+          MSG="时间：${TS}
+          运行：${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+          ---
+          ${LOG}"
+          python3 alert.py "hots 抓取流水线失败" "$MSG" || true
