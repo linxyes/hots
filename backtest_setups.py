@@ -541,7 +541,7 @@ def replay_signals_peers(code, date, day, bars, pool_day, px_map, step):
             continue
         is_bk = any(s in ts.BREAKOUT_SETUPS for s in setups)
         cap = (7.0 if is_bk else 5.0) if not code.startswith("30") else (12.0 if is_bk else 10.0)
-        if chg < 0.8 or chg > cap or px >= lu * 0.996 or q["amount"] < 5000:
+        if chg < 0.8 or chg > cap or px >= lu * 0.996 or q["amount"] < ts.amt_floor(hm):
             continue
         ma = ma10_on(bars, date, px)
         if ma is not None and px <= ma:

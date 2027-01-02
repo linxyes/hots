@@ -140,6 +140,16 @@ DIP_LOW_POS = 0.40           # 60 日价格区间位置 ≤40%
 DIP_MIN_DD = 25.0            # 距 60 日高点回撤 ≥25%
 DIP_MAX_N = 10               # 只对前 10 只拉 60 日 K
 
+# ---- v11 开仓规则放宽（早盘成交额分段 / 3板半仓不做4板+ / 同主线2只带错位护栏）----
+AMT_FLOOR_EARLY, AMT_FLOOR_MID, AMT_FLOOR = 2000.0, 3500.0, 5000.0  # 万元：9:38–9:45 / 9:45–10:00 / 10:00 后
+MAX_BOARD = 3                  # 最高做 3 板：4 板+进入加速一致段与监管敏感区，不做
+BOARD3_RISK_SCALE = 0.5        # 3 板单笔风险与单票上限减半（炸板回撤 -8%~-15%，用仓位换容错）
+BOARD3_MIN_SPACE = 3           # 3 板放行要求所属主线最高板 ≥3（否则 3 板即天花板，只提示）
+MAX_SAME_THEME = 2             # 同一主线最多同时持 2 只（前排 + 低位错位，非同买点重复下注）
+SAME_THEME_POS_GAP = 0.20      # 第 2 只须 60 日区间位置比同主线持仓低 ≥20pp 或连板数更低
+SAME_THEME_MAX_PCT = 0.40      # 同主线合计市值 ≤ 总权益 40%（防题材退潮双杀）
+SAME_THEME_HALF_R = 1.0        # 同主线第 2 只（补涨属性）+1R 卖半，余仓按移动止盈跟踪
+
 NEWS_POS = ("利好", "增持", "回购", "降准", "降息", "稳市", "支持", "获批", "超预期",
             "回暖", "净流入", "政策", "反弹", "提振", "签约", "中标")
 NEWS_NEG = ("利空", "减持", "监管", "处罚", "风险", "下滑", "不及预期", "制裁",
@@ -368,7 +378,7 @@ def update_watch(st, dt, snap, reg, trend, trend_desc, earning, quotes, today):
             "stop_gap": round((pr / stop - 1) * 100, 2) if stop else None,
             "dd": round((high - pr) / high * 100, 2) if high else 0,
             "peak": round((high / cost - 1) * 100, 2) if cost else 0,
-            "half_at": round(profit_params(sp_p)["half_at"] * 100, 2),
+            "half_at": round(profit_params(sp_p, p.get("half_r"))["half_at"] * 100, 2),
             "below_vwap": bool(vwap and pr < vwap * 0.998),
         }
     top3 = (st.get("top3") or {}).get("items") or []
@@ -551,6 +561,76 @@ def _held_themes(positions):
     for p in positions:
         out.update(p.get("themes") or [p.get("theme")])
     return out
+
+
+def amt_floor(hm):
+    """成交额底线按开盘分钟分段（万元）：9:38–9:45 用 2000、9:45–10:00 用 3500、其余 5000。
+    量比已按 elapsed_min 折算时间，成交额门槛的真实作用是流动性/冲击成本，故分段而非全局放宽。"""
+    if 938 <= hm < 945:
+        return AMT_FLOOR_EARLY
+    if 945 <= hm < 1000:
+        return AMT_FLOOR_MID
+    return AMT_FLOOR
+
+
+def _entry_themes(e):
+    """持仓/申报/本轮已买记录涉及的主线集合。"""
+    ths = set(e.get("themes") or [])
+    if e.get("theme"):
+        ths.add(e["theme"])
+    return ths
+
+
+def _theme_hold_count(entries, theme):
+    """统计已持有（含在途与本轮新开）中覆盖该主线的只数。"""
+    return sum(1 for e in entries if theme in _entry_themes(e))
+
+
+def _pos60(code, px):
+    """最近 60 个交易日价格区间位置 [0,1]（日K不足返回 None）。"""
+    bars = _fetch_bars(_sym(str(code)))[-60:]
+    if not bars or not px or px <= 0:
+        return None
+    lo = min(b["l"] for b in bars)
+    hi = max(b["h"] for b in bars)
+    return (px - lo) / (hi - lo) if hi > lo else 1.0
+
+
+def _theme_offset_ok(c, held_entries):
+    """同主线第 2 只错位护栏：连板数更低，或 60 日位置比同主线已持低 ≥20pp。
+    同主线同日六式信号天然同买点，错位只能来自板位/位置，不能用买点族区分。"""
+    ths = _entry_themes(c)
+    peers = [e for e in held_entries if ths & _entry_themes(e)]
+    if not peers:
+        return True
+    cb = int(c.get("boards") or 0)
+    if any(cb < int(e.get("boards") or 0) for e in peers):
+        return True
+    pos = _pos60(c["code"], c["q"]["price"])
+    if pos is None:
+        return False
+    for e in peers:
+        ep = _pos60(e.get("code"), e.get("open_price") or e.get("bid_price"))
+        if ep is not None and pos <= ep - SAME_THEME_POS_GAP:
+            return True
+    return False
+
+
+def _board3_scale(boards):
+    """3 板半仓系数；其余板位不缩放。"""
+    return BOARD3_RISK_SCALE if int(boards or 0) >= 3 else 1.0
+
+
+def _theme_gate(c, held_entries):
+    """v11 同主线准入护栏：同主线 ≤MAX_SAME_THEME 只；第 2 只须位置/连板错位。
+    返回 (是否放行, 卖半 R 倍数)；第 2 只补涨仓 +1R 卖半，首只维持 +1.5R。"""
+    ths = _entry_themes(c)
+    n = max([_theme_hold_count(held_entries, th) for th in ths] or [0])
+    if n >= MAX_SAME_THEME:
+        return False, TAKE_HALF_R
+    if n >= 1 and not _theme_offset_ok(c, held_entries):
+        return False, TAKE_HALF_R
+    return True, (SAME_THEME_HALF_R if n >= 1 else TAKE_HALF_R)
 
 
 def _sym(code):
@@ -794,11 +874,12 @@ def is_after_hours(hm=None):
     return AFTER_START <= hm <= AFTER_END
 
 
-def profit_params(stop_pct):
+def profit_params(stop_pct, half_r=TAKE_HALF_R):
     """以初始止损距离 R 为基准的止盈/移动止损参数（不再固定 +4% 减半）：
-    +1R 保本、+1.5R 卖一半并启动移动止盈（自最高价回吐 ≤0.75R）。"""
+    +1R 保本、+1.5R 卖一半并启动移动止盈（自最高价回吐 ≤0.75R）；
+    同主线第 2 只补涨仓 half_r=1.0，+1R 提前卖半（补涨段持续性弱于前排）。"""
     sp = float(stop_pct or 0.05)
-    return {"breakeven_at": BREAKEVEN_R * sp, "half_at": TAKE_HALF_R * sp,
+    return {"breakeven_at": BREAKEVEN_R * sp, "half_at": float(half_r or TAKE_HALF_R) * sp,
             "trail_on": BREAKEVEN_R * sp}
 
 
@@ -1609,15 +1690,17 @@ def _pre_minute_ok(c, q, main, hint_mode, post_close, max_board, today, hm):
         return False                                   # 9:38–10:00 开仓仍要求不破 9:25 竞价开盘价，避免高开低走
     if USE_HOT_GATE and c.get("layer_order", 1) > 1:
         return False                                   # 可选旧热度硬门槛（默认关：四层全天同权，仅弱加分）
-    if (q.get("amount") or 0) < 5000 or (not hint_mode and (main or 0) < 5e6):
-        return False                                   # 流动性+主力净入门槛（观察期不校验主力净入）
+    if (q.get("amount") or 0) < amt_floor(hm) or (not hint_mode and (main or 0) < 5e6):
+        return False                                   # 分段流动性+主力净入门槛（观察期不校验主力净入）
     hi = q.get("high") or px
     if (hi - px) / hi * 100 > 3.0:
         return False                                   # 日内回撤 >3% 不追
-    if c.get("boards", 0) >= 3:
-        return False                                   # 不做 3 板及以上
-    if c.get("boards", 0) == 2 and max_board <= 3:
-        return False                                   # 最高板不高时不做 2 板
+    if c.get("boards", 0) > MAX_BOARD:
+        return False                                   # 不做 4 板及以上（加速一致段+监管敏感区）
+    if c.get("boards", 0) == 2 and max_board <= 2:
+        return False                                   # 主线最高板 ≤2 时不做 2 板（无梯队空间）
+    if c.get("boards", 0) == 3 and max_board < BOARD3_MIN_SPACE:
+        return False                                   # 3 板须主线最高板 ≥3，否则天花板只提示
     return True
 
 
@@ -2337,11 +2420,15 @@ def scan_hot_setups(st, snap, dt, today, hm, theme_chg, skip_codes=()):
             return None                            # 涨幅额度：常规按 5%/10%，突破型买点放宽到 7%/12%；不追涨停/接近涨停
         if px < vwap * 0.995 or (hi - px) / hi * 100 > 3.0:
             return None                            # 跌破均价不接；日内回撤 >3% 不追
-        if (q.get("amount") or 0) < 5000:
-            return None                            # 成交额 ≥5000 万（跟主线同一流动性底线）
+        if (q.get("amount") or 0) < amt_floor(hm):
+            return None                            # 分段成交额底线（与主线一致）
         boards = ladder.get(code, 0)
-        if boards >= 3 or (boards == 2 and max_board <= 3):
-            return None                            # 不做 3 板及以上；最高板不高时不做 2 板（与主线一致，防高位接力）
+        if boards > MAX_BOARD:
+            return None                            # 不做 4 板及以上（与主线一致）
+        if boards == 2 and max_board <= 2:
+            return None                            # 主线最高板 ≤2 时不做 2 板
+        if boards == 3 and max_board < BOARD3_MIN_SPACE:
+            return None                            # 3 板须主线最高板 ≥3，否则天花板只提示
         return q, px, prev, chg, std_cap, bk_cap, boards, rank[code]
 
     if USE_MINUTE_SETUP and codes:
@@ -2442,13 +2529,20 @@ def hot_reason(h, reg):
             + ("；" + tail_note(h["tail"]) if h.get("tail") else ""))
 
 
-def _book_buy(st, c, sc, dt, today, equity, room, scale, logic, slip, risk=None, max_pct=None):
-    """按单笔风险预算模拟买入并记账（10 日线下方/预算不足/现金不足返回 (None, 0, 0)）。
+def _book_buy(st, c, sc, dt, today, equity, room, scale, logic, slip, risk=None, max_pct=None,
+              held_entries=None, theme_cap=None):
+    """按单笔风险预算模拟买入并记账（10 日线下方/预算不足/现金不足/同主线超限返回 (None, 0, 0)）。
     risk 缺省用 RISK_PER_TRADE，热榜游资买点按多式共振档位传入更高单笔风险；
-    max_pct 缺省 50%，热榜通道传 HOT_MAX_POS_PCT(40%)；止损距离用 ATR(14) 动态值（失败回退固定 5%/7.5%）。"""
+    max_pct 缺省 50%，热榜通道传 HOT_MAX_POS_PCT(40%)；止损距离用 ATR(14) 动态值（失败回退固定 5%/7.5%）。
+    v11：3 板按 BOARD3_RISK_SCALE 半仓（风险与单票上限各减半）；给定 held_entries/theme_cap 时
+    核对同主线合计市值 ≤ theme_cap×equity；half_r 为卖半 R 倍数（同主线第 2 只补涨仓 =1.0）。"""
     code, q = c["code"], c["q"]
     if stock_above_ma10(code, q["price"]) is False:
         return None, 0.0, 0.0                        # 个股在 10 日线下方不入场
+    b3 = _board3_scale(c.get("boards"))
+    if b3 < 1.0:
+        risk = (RISK_PER_TRADE if risk is None else risk) * b3
+        max_pct = (MAX_POS_PCT if max_pct is None else max_pct) * b3
     sp = stop_pct_for(code, q["price"])
     budget = order_budget(equity, code, min(room, st["cash"] * 0.995), scale,
                           stop_pct=sp, risk=risk, max_pct=max_pct)
@@ -2460,6 +2554,12 @@ def _book_buy(st, c, sc, dt, today, equity, room, scale, logic, slip, risk=None,
     f = fee_buy(amount)
     if amount + f > st["cash"]:
         return None, 0.0, 0.0
+    if theme_cap is not None and held_entries:
+        ths = _entry_themes(c)
+        same_val = sum(float(e.get("amount") or e.get("budget") or 0) for e in held_entries
+                       if ths & _entry_themes(e))
+        if same_val + amount + f > equity * theme_cap:
+            return None, 0.0, 0.0                    # 同主线合计仓位上限，防题材退潮双杀
     st["cash"] = round(st["cash"] - amount - f, 2)
     p = {
         "code": code, "name": c["name"], "theme": c.get("theme") or (c.get("themes") or [""])[0],
@@ -2474,6 +2574,7 @@ def _book_buy(st, c, sc, dt, today, equity, room, scale, logic, slip, risk=None,
         "open_regime": c.get("open_regime") or c.get("regime") or "",
         "open_strength": c.get("open_strength") or c.get("strength") or 0,
         "zb": 1 if c.get("zb") else 0,          # 当日曾炸板（仓位已按 ZB_POS_SCALE 减半）
+        "half_r": c.get("half_r") or TAKE_HALF_R,  # 卖半 R 倍数：同主线第 2 只补涨仓 +1R 卖半
     }
     st["positions"].append(p)
     return p, amount, f
@@ -2706,8 +2807,8 @@ def build_rec(st, snap, quotes, dt, today, hm, cands, theme_up, max_board,
     return rec, offrank
 
 
-def display_buyable(code, q, boards=0):
-    """机会展示的统一可买底线：涨停/接近涨停、超涨幅额度、破均价、高回撤、低成交额、3板+ 一律不进卡片。"""
+def display_buyable(code, q, boards=0, hm=None):
+    """机会展示的统一可买底线：涨停/接近涨停、超涨幅额度、破均价、高回撤、低成交额、4板+ 一律不进卡片。"""
     if not q or (q.get("volume") or 0) <= 0:
         return False
     prev, px = q.get("prev") or 0, q.get("price") or 0
@@ -2720,11 +2821,11 @@ def display_buyable(code, q, boards=0):
         return False
     if chg < 0.8 or chg > chg_cap(code, q, True) + 0.05:
         return False
-    if px < (q.get("vwap") or 0) * 0.995 or (q.get("amount") or 0) < 5000:
+    if px < (q.get("vwap") or 0) * 0.995 or (q.get("amount") or 0) < amt_floor(hm if hm is not None else 1500):
         return False
     if hi > 0 and (hi - px) / hi * 100 > 3.0:
         return False
-    return boards < 3
+    return boards <= MAX_BOARD
 
 
 def display_pool(st, snap, quotes, dt, today, hm, rec, cands=None):
@@ -2761,7 +2862,7 @@ def display_pool(st, snap, quotes, dt, today, hm, rec, cands=None):
             return
         q = quotes[code]
         boards = ladder.get(code, 0)
-        if not display_buyable(code, q, boards):
+        if not display_buyable(code, q, boards, hm):
             return
         w = where.get(code) or {}
         c["q"] = q
@@ -3103,7 +3204,7 @@ def manage_position(st, p, q, ctx):
     high = float(p.get("high") or cost)
     ret = price / cost - 1
     peak = high / cost - 1
-    pp = profit_params(sp)
+    pp = profit_params(sp, p.get("half_r"))
     # 当日分时结构跟踪：优先用当日分钟线逐分钟重建（精确到分钟，与回测同口径）；
     # 分时不可用/关闭时沿用旧的跨轮快照近似（当日首轮只建跟踪不触发，避免单点快照误判）
     _ms = minute_sell_state(p, q, hm, today)
@@ -3246,7 +3347,8 @@ def manage_position(st, p, q, ctx):
     if int(p.get("tp_stage") or 0) == 0 and price >= cost * (1 + pp["half_at"]):
         sh = round100(p["shares"] * 0.5)
         if 100 <= sh < p["shares"]:
-            act = _exit(sh, sell_px, "涨到 +%.1f%%（1.5R）先卖一半落袋，余仓按移动止盈跟踪" % (ret * 100),
+            act = _exit(sh, sell_px, "涨到 +%.1f%%（%.1fR）先卖一半落袋，余仓按移动止盈跟踪" % (
+                ret * 100, pp["half_at"] / sp if sp else TAKE_HALF_R),
                         act="止盈减半", half=True)
             if not close_auc:
                 p["tp_stage"] = 1
@@ -3347,6 +3449,7 @@ def _settle_close_orders(st, quotes, dt, today, hm):
                 "themes": list(o.get("themes") or [o.get("theme")]),
                 "src": o.get("src") or "main",
                 "open_regime": o.get("regime") or "", "open_strength": o.get("strength") or 0,
+                "half_r": o.get("half_r") or TAKE_HALF_R,
             }
             st["positions"].append(rec)
             marks = st.setdefault("marks", {}).setdefault(today, [])
@@ -4546,6 +4649,7 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
         slot = MAX_POSITIONS + HOT_SLOT_EXTRA - len(st["positions"])   # 总剩余仓位数（常规 3 + 热榜 3）
         n_main_held = sum(1 for x in st["positions"] if (x.get("src") or "main") != "hot")
         held_themes = _held_themes(st["positions"])
+        held_entries = list(st["positions"])          # v11 同主线计数/错位/合计仓位共用账本
         cool = st.get("cool") or {}
 
         # 低位补涨龙（同题材成分内版）：只提示，不进候选、不下单
@@ -4684,6 +4788,7 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
                             if o.get("date") == today and o.get("side") == "buy" and o.get("status") == "pending"]
             for o in pending_buys:
                 held_themes.update(o.get("themes") or [o.get("theme")])
+            held_entries = list(st["positions"]) + list(pending_buys)
             room = max(0.0, room - sum(float(o.get("budget") or 0) for o in pending_buys))
             qn = []
             main_pending = sum(1 for o in pending_buys if (o.get("src") or "main") != "hot")
@@ -4697,8 +4802,10 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
                                "zb_auc_" + c["code"])
                     continue
                 c_themes = list(c.get("themes") or [theme])
-                if held_themes & set(c_themes):
-                    continue                               # 同主线只做一只，且与持仓有任一重叠主线也不叠加
+                ok_gate, half_r = _theme_gate(c, held_entries)
+                if not ok_gate:
+                    continue                               # v11 同主线 ≤2 只 + 第 2 只位置/连板错位
+                c = dict(c, half_r=half_r)
                 code = c["code"]
                 if any(o.get("code") == code for o in pending_buys):
                     continue
@@ -4707,9 +4814,15 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
                     continue                               # 个股在 10 日线下方不入场
                 q = c["q"]
                 sp = stop_pct_for(code, q["price"])        # ATR(14) 动态止损距离（失败回退固定值）
-                budget = order_budget(equity, code, min(room, st["cash"] * 0.995), scale, stop_pct=sp)
+                b3 = _board3_scale(c["boards"])
+                budget = order_budget(equity, code, min(room, st["cash"] * 0.995), scale,
+                                      stop_pct=sp, risk=RISK_PER_TRADE * b3, max_pct=MAX_POS_PCT * b3)
                 if budget < 10000:
                     continue
+                same_val = sum(float(e.get("amount") or e.get("budget") or 0) for e in held_entries
+                               if _entry_themes(c) & _entry_themes(e))
+                if same_val + budget > equity * SAME_THEME_MAX_PCT:
+                    continue                               # 同主线合计仓位上限 ≤40%
                 lu = q.get("limit_up") or q["prev"] * (1.2 if code.startswith("30") else 1.1)
                 o = {"date": today, "side": "buy", "code": code, "name": c["name"], "theme": theme,
                      "themes": c_themes, "score": round(sc, 1), "boards": c["boards"],
@@ -4717,9 +4830,11 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
                      "logic": entry_reason(c, reg), "budget": round(budget, 2),
                      "stop_pct": sp, "bid_price": round(lu, 2),
                      "src": "main", "regime": reg["name"], "strength": c.get("strength") or 0,
+                     "half_r": half_r,
                      "at": dt.strftime("%H:%M:%S"), "status": "pending"}
                 st.setdefault("close_orders", []).append(o)
                 pending_buys.append(o)
+                held_entries.append(o)
                 main_pending += 1
                 qn.append("%s（涨停价%.2f）" % (c["name"], lu))
                 held_themes.update(c_themes)
@@ -4751,24 +4866,28 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
                 if code in cool and tdays_between(cool[code], today, archive) <= STOP_COOLDOWN_DAYS:
                     continue
                 ths = list(dict.fromkeys(h.get("themes") or ([h["theme"]] if h.get("theme") else [])))
-                if ths and held_themes & set(ths):
-                    continue
                 c = {"code": code, "name": h["name"], "theme": (ths[0] if ths else "热榜"),
                      "themes": ths, "q": h["q"], "boards": int(h.get("boards") or 0),
                      "setups": list(h["setups"]),
                      "main": 0, "strength": 0, "rank": 99, "layer": "热榜", "theme_rank": 99,
                      "layer_order": 1, "src": "hot",
                      "zb": 1 if h.get("zb") else 0}        # 热榜票来自人气榜前100，视同人气层（关注度达标）
+                ok_gate, half_r = _theme_gate(c, held_entries)
+                if not ok_gate:
+                    continue                               # v11 同主线 ≤2 只 + 第 2 只位置/连板错位
+                c["half_r"] = half_r
                 rec, amount, f = _book_buy(st, c, entry_score(c), dt, today, equity, room,
                                            zb_pos_scale(scale, h.get("zb")),
                                            hot_reason(h, reg), 0 if after_hours else SLIP,
-                                           risk=hot_risk(h), max_pct=HOT_MAX_POS_PCT)
+                                           risk=hot_risk(h), max_pct=HOT_MAX_POS_PCT,
+                                           held_entries=held_entries, theme_cap=SAME_THEME_MAX_PCT)
                 if not rec:
                     continue
                 rec["themes"] = ths or [rec["theme"]]
                 rec["open_regime"] = reg["name"]
                 rec["open_strength"] = 0
                 taken.append(rec)
+                held_entries.append(rec)
                 today_picks.append(code)
                 hot_open.append(rec["name"])
                 if ths:
@@ -4786,11 +4905,14 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
             if c.get("zb_late") or any(s in PROMPT_ONLY_SETUPS for s in (c.get("setups") or [])):
                 continue                                   # 当日曾炸板 / 尾盘证据不足：只提示不自动买
             c_themes = list(c.get("themes") or [theme])
-            if held_themes & set(c_themes):
-                continue                                   # 同主线只做一只，且与持仓有任一重叠主线也不叠加（防关联板块集中）
+            ok_gate, half_r = _theme_gate(c, held_entries)
+            if not ok_gate:
+                continue                                   # v11 同主线 ≤2 只 + 第 2 只位置/连板错位
+            c = dict(c, half_r=half_r)
             rec, amount, f = _book_buy(st, c, sc, dt, today, equity, room,
                                        zb_pos_scale(scale, c.get("zb")),
-                                       entry_reason(c, reg), 0 if after_hours else SLIP)
+                                       entry_reason(c, reg), 0 if after_hours else SLIP,
+                                       held_entries=held_entries, theme_cap=SAME_THEME_MAX_PCT)
             if not rec:
                 continue
             if not rec.get("theme"):
@@ -4799,6 +4921,7 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
             rec["open_regime"] = reg["name"]
             rec["open_strength"] = c.get("strength") or 0
             taken.append(rec)
+            held_entries.append(rec)
             main_open += 1
             today_picks.append(rec["code"])
             held_themes.update(c_themes)
