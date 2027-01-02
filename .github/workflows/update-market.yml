@@ -106,7 +106,7 @@ jobs:
               fi
 
               # 模拟交易引擎：盘中按主线/资金/情绪执行买卖闭环，失败不阻断快照更新
-              # 9:35 全量轮起已按 ENTRY_START=935 正常开仓，9:44–9:45 加密轮同样正常执行买卖闭环
+              # 9:35 首轮全量置 OPEN_OBSERVE=1 只提示；9:38 轻量轮起按 ENTRY_START=938 正常开仓，9:44–9:45 加密轮同样执行买卖闭环
               timeout --kill-after=10 180 python3 -u trade_sim.py market_latest.json archive.json trade_state.json 2>&1 | tee -a /tmp/fetch.log
             fi
 
@@ -178,9 +178,12 @@ jobs:
                 #   9:25–9:30（开盘价定格，超时 120s） 9:32–9:34（开盘满 2 分钟，超时 120s）
                 # 每帧只跑一次（/tmp/full_*_done 标记），失败不重试、不推 debug 分支，后续仍按 quick 轮跑。
                 # 覆盖 9:20:00–9:24:59 竞价机会提示/隔夜止损判断、9:25–9:30 按开盘价结算、
-                # 9:30–9:35 开盘观察提示（只提示不下单）；09:35 起恢复全量抓取+引擎：
-                # 9:35、9:38、9:41、9:44 正常 180 秒全量；9:35 首轮抓取限时 120s（9:37 前出数据），
-                # 按 ENTRY_START=935 在该轮引擎内即可开第一仓，无需等 9:38 全量跑完；9:44–9:45 间隔压到 60 秒加密确认。
+                # 9:30–9:38 开盘观察提示（只提示不下单）；09:35 起恢复全量抓取+引擎：
+                # 9:35 首轮全量抓取限时 120s（OPEN_OBSERVE=1 只提示不开仓，9:37 前备齐数据）；
+                # 9:38 第二轮插一次轻量引擎轮（用 9:35 快照+引擎实时行情）按 ENTRY_START=938 即下第一仓：
+                # 保留「跑两轮再开仓」的确认限制，只是第二轮省掉全量抓取，既避开开盘 8 分钟噪声，
+                # 也不必等 9:38 全量跑完拖到 9:41 早盘高点；
+                # 9:41、9:44 恢复 180 秒全量，9:44–9:45 间隔压到 60 秒加密确认。
                 # 9:16 起进入是为了保证 9:20 前没有在途的全量抓取把竞价窗口挤掉。
                 FFRAME=""; FTMO=120
                 if [ "$HM" -ge 921 ] && [ "$HM" -le 923 ] && [ ! -f /tmp/full_auc_done ]; then
@@ -218,10 +221,17 @@ jobs:
                 continue
               fi
               if [ "$HM" -ge 935 ] && [ "$HM" -le 937 ] && [ ! -f /tmp/full_935_done ]; then
-                # 开盘首轮全量：抓取限时 120s，保证 9:37 前完成并按 ENTRY_START=935 在引擎内开第一仓
+                # 开盘首轮全量：抓取限时 120s，9:37 前备齐主线/热榜/资金/行情；
+                # OPEN_OBSERVE=1 显式锁定只提示不开仓，保证「首轮备数据、次轮开仓」两轮确认（承接原 9:44 观察轮限制）
                 touch /tmp/full_935_done
-                echo "[$(ts)] 开盘首轮全量 935：抓取超时 120s"
-                if SKIP_DEBUG=1 do_round 0 120; then LAST_OK=1; else LAST_OK=0; fi
+                echo "[$(ts)] 开盘首轮全量 935（观察轮）：抓取超时 120s"
+                if OPEN_OBSERVE=1 SKIP_DEBUG=1 do_round 0 120; then LAST_OK=1; else LAST_OK=0; fi
+              elif [ "$HM" -ge 938 ] && [ "$HM" -le 940 ] && [ ! -f /tmp/quick_938_done ]; then
+                # 9:38 轻量引擎轮：用 9:35 全量快照 + 引擎实时行情，按 ENTRY_START=938 于 9:38 左右开第一仓
+                # 不等 9:38 全量跑完（约 9:41 早盘高点），也不提前到 9:35 吃开盘噪声
+                touch /tmp/quick_938_done
+                echo "[$(ts)] 首仓轻量引擎轮 938"
+                if do_round 1; then LAST_OK=1; else LAST_OK=0; fi
               else
                 if do_round 0; then LAST_OK=1; else LAST_OK=0; fi
               fi
@@ -230,7 +240,7 @@ jobs:
               if [ "$LAST_OK" = "1" ]; then
                 QH0=$((10#$(TZ=Asia/Shanghai date -d "@$T0" +%H%M)))
                 if [ "$QH0" -ge 944 ] && [ "$QH0" -le 945 ]; then
-                  # 9:44–9:45 观察轮全量后间隔缩到 60 秒（ENTRY_START=935，9:35 首轮起已可开仓，此处加密确认）
+                  # 9:44–9:45 加密轮全量后间隔缩到 60 秒（ENTRY_START=938，9:38 首仓轮已开仓，此处加密确认）
                   S=$(( 60 - ( $(date +%s) - T0 ) ))
                 else
                   S=$(( 180 - ( $(date +%s) - T0 ) ))

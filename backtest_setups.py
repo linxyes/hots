@@ -44,7 +44,7 @@ KEEP_DAYS = 60  # 分时缓存只保留最近 N 个交易日（≈3 个月；与
 OFFLINE = False
 UA = {"User-Agent": "Mozilla/5.0", "Referer": "https://gu.qq.com/"}
 SLIP = ts.SLIP
-ENTRY_WINDOWS = ((935, 1130), (1300, 1457))   # 与 trade_sim.ENTRY_START=935 同源
+ENTRY_WINDOWS = ((938, 1130), (1300, 1457))   # 与 trade_sim.ENTRY_START=938 同源
 Z = 1.96  # Wilson 95%
 
 
