@@ -3679,6 +3679,122 @@ def weak_step(st, wp, quotes, dt, today, hm):
     return changed
 
 
+WEAK_TRACK_KEEP = 10          # weak_track 明细只留最近 N 个交易日（防 state 膨胀）；
+                              # 验收用的累计统计在 st["weak_cum"]（只增不裁），明细可裁不影响
+
+
+def weak_tally(st, today):
+    """把当日弱转强记录计入累计验收统计 st["weak_cum"]（每日只计一次）。"""
+    done = st.setdefault("weak_tally", {})
+    if today in done:
+        return False
+    cum = st.setdefault("weak_cum", {})
+    tr = (st.get("weak_track") or {}).get(today) or {}
+    n = 0
+    for rec in tr.values():
+        stt = rec.get("state")
+        if stt not in ("cand", "t1", "expired", "invalid"):
+            continue
+        n += 1
+        cum["cand"] = cum.get("cand", 0) + 1
+        if rec.get("zt"):
+            cum["t0_zt"] = cum.get("t0_zt", 0) + 1
+        if stt == "t1":
+            cum["t1"] = cum.get("t1", 0) + 1
+            if rec.get("zt"):
+                cum["t1_zt"] = cum.get("t1_zt", 0) + 1
+            if rec.get("day_chg") is not None:
+                cum["chg_n"] = cum.get("chg_n", 0) + 1
+                cum["chg_sum"] = round(cum.get("chg_sum", 0.0) + float(rec["day_chg"]), 2)
+    done[today] = 1 if n else 0
+    if n:
+        days = sorted(set(cum.get("days") or []) | {today})
+        cum["days"] = days[-70:]
+    return True
+
+
+def weak_post_update(st, quotes, dt, today, hm):
+    """竞价弱转强 · 盘中/收盘回填（只记录，不提示）：这条线用分时回测做不了
+    （腾讯历史分时没有 9:20–9:25 竞价，回测从 9:30 才回放），所以验收靠前向记录：
+      · 封板：当日内是否打到涨停（state=cand/t1/expired/invalid 的记录全天跟踪）
+      · 收盘：14:50 后记 close_px / day_chg
+      · 14:50 起把当日计入 st["weak_cum"]，并把 weak_track 明细裁到最近 WEAK_TRACK_KEEP 天"""
+    tr = (st.get("weak_track") or {}).get(today) or {}
+    changed = False
+    for code, rec in tr.items():
+        if rec.get("state") not in ("cand", "t1", "invalid", "expired"):
+            continue
+        q = quotes.get(code)
+        if not q or (q.get("price") or 0) <= 0 or not quote_time_ok(q.get("time"), today, hm):
+            continue
+        px = q["price"]
+        lu = q.get("limit_up") or q["prev"] * (1.2 if code.startswith("30") else 1.1)
+        if not rec.get("zt") and px >= lu * 0.999:
+            rec["zt"] = 1
+            rec["zt_t"] = dt.strftime("%H:%M")
+            changed = True
+        if hm >= 1450 and rec.get("close_px") is None:
+            rec["close_px"] = px
+            rec["day_chg"] = round((px / q["prev"] - 1) * 100, 2) if q.get("prev") else None
+            changed = True
+    if hm >= 1450:
+        if weak_tally(st, today):
+            st["weak_summary"] = weak_summary(st)
+            changed = True
+        days = sorted(st.get("weak_track") or {})
+        if len(days) > WEAK_TRACK_KEEP:
+            for k in days[:-WEAK_TRACK_KEEP]:
+                st["weak_track"].pop(k, None)
+    return changed
+
+
+def weak_next_auc(st, quotes, dt, today, hm):
+    """竞价弱转强 · 次日竞价溢价回填：昨日 t1 记录在今日 9:25–9:35 记 next_auc（%，
+    相对昨日收盘）。要求行情时间 ≥9:25（竞价定格价），记一次即锁并计入 weak_cum。"""
+    days = sorted(k for k in (st.get("weak_track") or {}) if k < today)
+    if not days:
+        return False
+    cum = st.setdefault("weak_cum", {})
+    changed = False
+    for code, rec in (st["weak_track"].get(days[-1]) or {}).items():
+        if rec.get("state") != "t1" or rec.get("next_auc") is not None:
+            continue
+        q = quotes.get(code)
+        if not q or (q.get("price") or 0) <= 0 or (q.get("prev") or 0) <= 0:
+            continue
+        ts = str(q.get("time") or "")
+        if len(ts) != 14 or ts[:8] != today or ts[8:12] < "0925":
+            continue
+        rec["next_auc"] = round((q["price"] / q["prev"] - 1) * 100, 2)
+        cum["nauc_n"] = cum.get("nauc_n", 0) + 1
+        cum["nauc_sum"] = round(cum.get("nauc_sum", 0.0) + rec["next_auc"], 2)
+        changed = True
+    if changed:
+        st["weak_summary"] = weak_summary(st)
+    return changed
+
+
+def weak_summary(st):
+    """竞价弱转强 · 前向验收口径（对照 v3 验收线，读累计 weak_cum）：
+      T0 档 = 竞价候选（cand/t1/expired/invalid）当日内封板率
+      T1 档 = 承接确认后 t1 的封板率 / 当日收盘涨幅均值 / 次日竞价溢价均值
+    样本 <60 交易日只做展示，不用于开仓定档。"""
+    cum = st.get("weak_cum") or {}
+    if not cum.get("cand"):
+        return {}
+    n1 = cum.get("t1", 0)
+    return {
+        "days": len(cum.get("days") or []),
+        "cand": cum.get("cand", 0),
+        "t0_zt_rate": round(100.0 * cum.get("t0_zt", 0) / cum["cand"], 1),
+        "t1": n1,
+        "t1_zt_rate": round(100.0 * cum.get("t1_zt", 0) / n1, 1) if n1 else None,
+        "t1_day_chg": round(cum["chg_sum"] / cum["chg_n"], 2) if cum.get("chg_n") else None,
+        "n_nauc": cum.get("nauc_n", 0),
+        "t1_next_auc": round(cum["nauc_sum"] / cum["nauc_n"], 2) if cum.get("nauc_n") else None,
+    }
+
+
 # ---------------- 低位补涨龙（同题材成分内版，只提示） ----------------
 _BARS60 = {}
 
@@ -4179,7 +4295,19 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
         weak_codes = list(weak_wp) if weak_wp else []
     else:
         weak_codes = []
-    codes = list(dict.fromkeys([c for c in hold_codes + close_codes + cand_hint + zt_prev + au_hint + weak_codes
+    # 竞价弱转强跟踪码（只给前向统计用）：当日已入池(cand/t1/…)的全天跟封板与收盘；
+    # 昨日 t1 在 9:25–9:35 补一次竞价溢价。量很小（每日个位数~十几只）。
+    weak_tr_codes = []
+    for _r in ((st.get("weak_track") or {}).get(today) or {}).values():
+        if _r.get("state") in ("cand", "t1", "invalid", "expired"):
+            weak_tr_codes.append(_r.get("code") or "")
+    if 920 <= hm <= 935:
+        _wd = sorted((k for k in (st.get("weak_track") or {}) if k < today), reverse=True)
+        if _wd:
+            weak_tr_codes += [c for c, r in (st["weak_track"].get(_wd[0]) or {}).items()
+                              if r.get("state") == "t1" and r.get("next_auc") is None]
+    codes = list(dict.fromkeys([c for c in hold_codes + close_codes + cand_hint + zt_prev + au_hint
+                                + weak_codes + weak_tr_codes
                                 if c and re.match(r"^(60|00|30)\d{4}$", c)]))
     # 全市场竞价宽度（主板+创业板约 4600 只，700 只/批 ≈ 7 次请求，并入开盘啦取的涨停/隔日热点强势候选）：
     # 三次：9:21–9:23 竞价中段首个成功轮（竞价前）、9:25–9:30 开盘价定格（竞价）、9:32–9:34 开盘满 2 分钟（开盘，行情时间≥9:31:30）；
@@ -4395,6 +4523,16 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
                 au_changed = True
         except Exception as e:
             print("weak_step skip: %s" % e, flush=True)
+    # 1.7) 竞价弱转强 前向统计（不能回测，只能实盘记）：9:42 后跟踪封板/收盘，14:50 出汇总；
+    #      次日 9:25–9:35 给昨日 t1 记竞价溢价
+    if trade_day and (hm >= 942 or 920 <= hm <= 935):
+        try:
+            if weak_post_update(st, quotes, dt, today, hm):
+                au_changed = True
+            if 920 <= hm <= 935 and weak_next_auc(st, quotes, dt, today, hm):
+                au_changed = True
+        except Exception as e:
+            print("weak_post skip: %s" % e, flush=True)
 
     can_enter = trade_now and (entry_window or hint_mode) and (not hard or hint_mode)
     max_board = max([int(t[4] or 0) for t in (snap.get("th") or [])[:4]] or [0])
