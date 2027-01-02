@@ -106,7 +106,7 @@ jobs:
               fi
 
               # 模拟交易引擎：盘中按主线/资金/情绪执行买卖闭环，失败不阻断快照更新
-              # 9:44–9:45 第一次全量只更新快照+观察提示（OPEN_OBSERVE=1 禁止开仓），60 秒后第二轮全量跑完再按规则开仓
+              # 9:44–9:45 观察轮只更新快照+提示（OPEN_OBSERVE=1 禁止本轮开仓）；9:38 全量轮起已按 ENTRY_START=938 正常开仓
               if [ "$TH" -ge 944 ] && [ "$TH" -le 945 ] && [ ! -f /tmp/open_observe_done ]; then
                 touch /tmp/open_observe_done
                 OPEN_OBSERVE=1 timeout --kill-after=10 180 python3 -u trade_sim.py market_latest.json archive.json trade_state.json 2>&1 | tee -a /tmp/fetch.log
@@ -184,7 +184,7 @@ jobs:
                 # 每帧只跑一次（/tmp/full_*_done 标记），失败不重试、不推 debug 分支，后续仍按 quick 轮跑。
                 # 覆盖 9:20:00–9:24:59 竞价机会提示/隔夜止损判断、9:25–9:30 按开盘价结算、
                 # 9:30–9:45 开盘观察提示（只提示不下单）；09:35 起恢复全量抓取+引擎：
-                # 9:35、9:38、9:41、9:44 正常 180 秒全量；9:44 轮 OPEN_OBSERVE 只提示不下单，9:45 轮（60 秒后）起按规则自动开仓。
+                # 9:35、9:38、9:41、9:44 正常 180 秒全量；9:38 轮（跑完约 9:41）起按 ENTRY_START=938 自动开仓；9:44 轮 OPEN_OBSERVE 只提示不下单。
                 # 9:16 起进入是为了保证 9:20 前没有在途的全量抓取把竞价窗口挤掉。
                 FFRAME=""; FTMO=120
                 if [ "$HM" -ge 921 ] && [ "$HM" -le 923 ] && [ ! -f /tmp/full_auc_done ]; then
@@ -227,7 +227,7 @@ jobs:
               if [ "$LAST_OK" = "1" ]; then
                 QH0=$((10#$(TZ=Asia/Shanghai date -d "@$T0" +%H%M)))
                 if [ "$QH0" -ge 944 ] && [ "$QH0" -le 945 ]; then
-                  # 9:44–9:45 观察轮全量后间隔缩到 60 秒，下一轮全量才开第一仓（ENTRY_START=945，开盘 15 分钟只观察）
+                  # 9:44–9:45 观察轮全量后间隔缩到 60 秒（ENTRY_START=938，9:38 全量轮起已可开仓，9:44 轮只做确认提示）
                   S=$(( 60 - ( $(date +%s) - T0 ) ))
                 else
                   S=$(( 180 - ( $(date +%s) - T0 ) ))

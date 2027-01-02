@@ -12,7 +12,7 @@
        · 情绪/趋势/赚钱效应只做「降杠杆系数」不禁止开仓（仅账户极端回撤熔断）
        · 涨幅额度 ≤ 涨停幅度 1/2、连板过滤、板块可买池前 3、同主线只做一只（含重叠主线不叠加）
        · 止盈/止损统一按 R（初始止损距离）计算：+1R 止损上移保本、+1.5R 卖一半并启动移动止盈、-1R 硬止损
-       · 9:45 后才允许开第一仓；14:57–15:00 收盘集合竞价只申报、15:00 按收盘价撮合成交；15:00–15:30 只推荐不开仓
+       · 9:38 后才允许开第一仓（9:35/9:38 全量轮跑完约 9:41，覆盖 9:45 前封板的真强票）；14:57–15:00 收盘集合竞价只申报、15:00 按收盘价撮合成交；15:00–15:30 只推荐不开仓
   5. 持久化 trade_state.json（自动备份 .bak）供前端展示
 """
 import json
@@ -57,8 +57,8 @@ STOP_COOLDOWN_DAYS = 3      # 止损后 3 个交易日冷却
 MAX_DAILY_STOPS = 2         # 当日止损 2 次后降杠杆
 DD_HALF = 0.05              # 账户回撤 5% 降杠杆
 DD_HALT = 0.12              # 账户回撤 12% 熔断
-OPEN_HINT_FROM = 930                 # 9:30–9:45 开盘观察期：只做机会提示、不自动开仓
-ENTRY_START, ENTRY_END = 945, 1500   # 9:45 后才允许开第一仓（开盘 15 分钟噪声期只观察）；含 14:57–15:00 收盘集合竞价
+OPEN_HINT_FROM = 930                 # 9:30–9:38 开盘观察期：只做机会提示、不自动开仓
+ENTRY_START, ENTRY_END = 938, 1500   # 9:38 起允许开第一仓（开盘 8 分钟噪声期只观察，9:38 前封板的真强票可介入）；含 14:57–15:00 收盘集合竞价
 AFTER_START, AFTER_END = 1505, 1530  # 盘后固定价格交易（15:05–15:30，按收盘价成交）
 POST_CLOSE_START, POST_CLOSE_END = 1500, 1530  # 收盘后候选机会提示窗口（15:00–15:30，只提示不下单）
 CLOSE_AUC_START, CLOSE_AUC_END = 1457, 1500    # 收盘集合竞价 14:57–15:00：只申报、15:00 按撮合成交价（收盘价）结算
@@ -784,7 +784,7 @@ def round100(n):
 
 
 def in_entry_window(hm):
-    """开仓窗口：09:45–11:30、13:00–15:00（含 14:57–15:00 收盘集合竞价，只申报、15:00 按收盘价结算）。"""
+    """开仓窗口：09:38–11:30、13:00–15:00（含 14:57–15:00 收盘集合竞价，只申报、15:00 按收盘价结算）。"""
     return (ENTRY_START <= hm <= 1130) or (1300 <= hm <= ENTRY_END)
 
 
@@ -1606,7 +1606,7 @@ def _pre_minute_ok(c, q, main, hint_mode, post_close, max_board, today, hm):
     if px < (q.get("vwap") or 0) * 0.995:
         return False                                   # 跌破均价不接
     if hm <= 1000 and (q.get("open") or 0) > 0 and px < q["open"]:
-        return False                                   # 9:45–10:00 开仓仍要求不破 9:25 竞价开盘价，避免高开低走
+        return False                                   # 9:38–10:00 开仓仍要求不破 9:25 竞价开盘价，避免高开低走
     if USE_HOT_GATE and c.get("layer_order", 1) > 1:
         return False                                   # 可选旧热度硬门槛（默认关：四层全天同权，仅弱加分）
     if (q.get("amount") or 0) < 5000 or (not hint_mode and (main or 0) < 5e6):
@@ -4645,7 +4645,7 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
                 op_candidates.append((c["code"], c["name"], c.get("theme") or th or "--",
                                       c["q"], setups, "游资买点", _ft, bool(c.get("zb"))))
         if hint_mode:
-            # 9:30–9:45 开盘观察期：只做机会提示，不自动下单（9:45 起由正常开仓规则决定）
+            # 9:30–9:38 开盘观察期：只做机会提示，不自动下单（9:38 起由正常开仓规则决定）
             if rec:
                 names = "、".join("%s(%s·%s %+.2f%%)" % (
                     c["name"], theme, "/".join(c.get("setups") or []), c["q"]["chg"])
@@ -4815,7 +4815,7 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
             if hot_open:
                 st["note"] += "；游资买点 %d 只：%s" % (len(hot_open), "、".join(hot_open))
         elif hint_mode:
-            pass                                # 9:30–9:45 开盘观察提示已写入 note，不覆盖
+            pass                                # 9:30–9:38 开盘观察提示已写入 note，不覆盖
         elif post_close:
             pass                                # 收盘后/盘后提示已写入 note，不覆盖
         elif close_auc:

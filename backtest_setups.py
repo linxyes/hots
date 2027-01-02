@@ -44,7 +44,7 @@ KEEP_DAYS = 60  # 分时缓存只保留最近 N 个交易日（≈3 个月；与
 OFFLINE = False
 UA = {"User-Agent": "Mozilla/5.0", "Referer": "https://gu.qq.com/"}
 SLIP = ts.SLIP
-ENTRY_WINDOWS = ((945, 1130), (1300, 1457))
+ENTRY_WINDOWS = ((938, 1130), (1300, 1457))   # 与 trade_sim.ENTRY_START=938 同源
 Z = 1.96  # Wilson 95%
 
 
@@ -269,10 +269,10 @@ def simulate_exit(trade, days, bars, dates):
             if hm < 930:
                 continue
             peak = max(peak, px)
-            # 止损线上移：保本 +1R / 棘轮 +1.5R（只上移不下移）
-            if peak >= buy * (1 + R):
+            # 止损线上移：保本 +BREAKEVEN_R×R / 棘轮 +RATCHET_R×R（只上移不下移；与实盘 effective_stop 同源）
+            if peak >= buy * (1 + ts.BREAKEVEN_R * R):
                 stop = max(stop, buy * (1 + ts.BE_COST))
-            if peak >= buy * (1 + ts.TAKE_HALF_R):
+            if peak >= buy * (1 + ts.RATCHET_R * R):
                 stop = max(stop, peak - ts.RATCHET_GIVEBACK_R * R * buy)
                 if not half_done:
                     half = shares / 2
