@@ -2,9 +2,15 @@ name: 更新盘面雷达快照
 
 on:
   schedule:
-    # 全天每 15 分钟；GitHub 定时触发有延迟/漏触，交易时段主要靠自持长循环保底
-    - cron: '*/15 * * * *'
-    - cron: '*/5 0-7 * * 1-5'
+    # 分档降频（v12）：交易时段/龙虎榜窗口保 15 分钟；盘后空窗 30 分钟；夜间 60 分钟
+    # 交易时段主要靠自持长循环 3 分钟一轮，cron 负责排队接管与保底
+    - cron: '*/15 8-16 * * 1-5'          # 交易日盘中：3 分钟自持循环 + 15 分钟 cron 保底/排队
+    - cron: '*/5 11-12 * * 1-5'          # 12:00 交接窗口：5 分钟排队接管，确保午休换班不断档
+    - cron: '0,30 16-18 * * 1-5'         # 收盘归档后空窗：30 分钟（16:00-16:45 由上一条保 15 分钟）
+    - cron: '*/15 19-21 * * 1-5'         # 盘后龙虎榜窗口：15 分钟（19-21 点覆盖，21 点后冻结）
+    - cron: '0 21-23 * * *'              # 夜间 21-23：60 分钟
+    - cron: '0 0-7 * * *'                # 凌晨 0-7：60 分钟
+    - cron: '0 8-16 * * 0,6'             # 周末 8-16：60 分钟
   workflow_dispatch:
     inputs:
       mode:
@@ -52,8 +58,12 @@ jobs:
             DOW=$(TZ=Asia/Shanghai date +%u)
             if [ "$DOW" -le 5 ] && [ "$HM" -ge 800 ] && [ "$HM" -le 1600 ]; then
               GAP=180
-            else
+            elif [ "$DOW" -le 5 ] && [ "$HM" -ge 1900 ] && [ "$HM" -le 2100 ]; then
               GAP=900
+            elif [ "$DOW" -le 5 ] && [ "$HM" -ge 1601 ] && [ "$HM" -le 1859 ]; then
+              GAP=1800
+            else
+              GAP=3600
             fi
             if [ "$AGE" -lt "$GAP" ]; then
               echo "[$(ts)] 巡检跳过：快照年龄 ${AGE}s < ${GAP}s"
@@ -88,7 +98,7 @@ jobs:
 
           do_round() {
             QUICK="${1:-0}"
-            FETCH_TIMEOUT="${2:-300}"
+            FETCH_TIMEOUT="${2:-150}"
             TH=$((10#$(TZ=Asia/Shanghai date +%H%M)))
             if [ "$QUICK" = "1" ]; then
               # 集合竞价窗口：跳过全量抓取（耗时 30-90s 会错过 9:24 涨停价申报），只跑交易引擎
@@ -107,7 +117,8 @@ jobs:
 
               # 模拟交易引擎：盘中按主线/资金/情绪执行买卖闭环，失败不阻断快照更新
               # 9:35 首轮全量置 OPEN_OBSERVE=1 只提示；9:38 轻量轮起按 ENTRY_START=938 正常开仓，9:44–9:45 加密轮同样执行买卖闭环
-              timeout --kill-after=10 180 python3 -u trade_sim.py market_latest.json archive.json trade_state.json 2>&1 | tee -a /tmp/fetch.log
+              # 超时由 180s 收紧到 90s：实测单轮提交滞后 p90≈50s，避免慢轮吞掉下一轮 3 分钟节奏
+              timeout --kill-after=10 90 python3 -u trade_sim.py market_latest.json archive.json trade_state.json 2>&1 | tee -a /tmp/fetch.log
             fi
 
             # 先把抓取产物备份出来，再 reset 到远端最新提交后覆盖回去
@@ -162,12 +173,17 @@ jobs:
           }
 
           # 交易日 08:00-16:00（北京，8 小时）自持循环，约每 3 分钟一轮，最长 5 小时（防止撞 6 小时作业上限）
+          # 两段接力：上午段在 12:00 午休交接（而非 ~13:00 开盘瞬间），由 */5 11-12 排队 run 接管到 16:00
           HM0=$((10#$(TZ=Asia/Shanghai date +%H%M)))
           DOW0=$(TZ=Asia/Shanghai date +%u)
           if [ "$DOW0" -le 5 ] && [ "$HM0" -ge 800 ] && [ "$HM0" -le 1600 ]; then
             END=$(( $(date +%s) + 18000 ))
             CLOSE=$(date -u -d "today 08:00:00" +%s)
             [ "$CLOSE" -lt "$END" ] && END="$CLOSE"
+            if [ "$HM0" -ge 800 ] && [ "$HM0" -le 1130 ]; then
+              MID=$(date -u -d "today 04:00:00" +%s)
+              [ "$MID" -lt "$END" ] && END="$MID"
+            fi
             while [ "$(date +%s)" -lt "$END" ]; do
               T0=$(date +%s)
               HM=$((10#$(TZ=Asia/Shanghai date +%H%M)))
