@@ -2,7 +2,8 @@ name: 更新盘面雷达快照
 
 on:
   schedule:
-    # v13：22:00–06:00 每 30 分钟，其余时段全天每 15 分钟（交易时段主要靠自持长循环 3 分钟一轮）
+    # v14：全周 22:00–06:00 每 30 分钟、其余 15 分钟（含周末与盘后，热榜持续变化）；
+    # 收盘归档与盘后龙虎榜均随每轮 run_fetch.py 执行，无需单独 cron；交易日 8-16 另有 3 分钟自持循环
     - cron: '*/15 6-21 * * *'            # 06:00–21:45 每 15 分钟
     - cron: '0,30 22-23 * * *'           # 22:00–23:30 每 30 分钟
     - cron: '0,30 0-5 * * *'             # 00:00–05:30 每 30 分钟
@@ -46,23 +47,21 @@ jobs:
         run: |
           ts() { TZ=Asia/Shanghai date '+%F %T'; }
 
-          # 外部巡检 mode=schedule_check：按档位间隔门槛判断，避免 2 分钟巡检过密
+          # 外部巡检 mode=schedule_check：每 2 分钟触发，仅在交易日 08:00-16:00 生效，
+          # 用 180s 快照年龄门槛兜住自持循环换班/异常，交易时段之外直接跳过（由 15/30 分钟 cron 负责）
           if [ "${{ github.event.inputs.mode }}" = "schedule_check" ]; then
               AGE=$(python3 -c "import datetime,json,time;u=json.load(open('market_latest.json')).get('u','');bj=datetime.timezone(datetime.timedelta(hours=8));now=datetime.datetime.now(bj);t=datetime.datetime(now.year,int(u[0:2]),int(u[3:5]),int(u[6:8]),int(u[9:11]),tzinfo=bj);t=t.replace(year=now.year-1) if (now-t).total_seconds()>86400*180 else t;print(max(0,int(time.time()-t.timestamp())))" || echo 99999)
             HM=$(TZ=Asia/Shanghai date +%H%M)
             DOW=$(TZ=Asia/Shanghai date +%u)
-            if [ "$DOW" -le 5 ] && [ "$HM" -ge 800 ] && [ "$HM" -le 1600 ]; then
-              GAP=180
-            elif [ "$HM" -ge 2200 ] || [ "$HM" -lt 600 ]; then
-              GAP=1800
-            else
-              GAP=900
-            fi
-            if [ "$AGE" -lt "$GAP" ]; then
-              echo "[$(ts)] 巡检跳过：快照年龄 ${AGE}s < ${GAP}s"
+            if [ "$DOW" -gt 5 ] || [ "$HM" -lt 800 ] || [ "$HM" -gt 1600 ]; then
+              echo "[$(ts)] 巡检仅在交易日 08:00-16:00 生效，当前跳过"
               exit 0
             fi
-            echo "[$(ts)] 巡检触发：快照年龄 ${AGE}s >= ${GAP}s"
+            if [ "$AGE" -lt 180 ]; then
+              echo "[$(ts)] 巡检跳过：快照年龄 ${AGE}s < 180s"
+              exit 0
+            fi
+            echo "[$(ts)] 巡检触发：快照年龄 ${AGE}s >= 180s"
           fi
 
           set +e
