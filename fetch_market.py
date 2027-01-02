@@ -2282,7 +2282,7 @@ def kpl_capacity():
 EM_UT = '7eea3edcaed734bea9cbfc24409ed989'
 EM_ZT_URL = 'https://push2ex.eastmoney.com/'
 EM_HDR = {'User-Agent': UA, 'Referer': 'https://quote.eastmoney.com/'}
-ARCHIVE_MAX = 30
+ARCHIVE_MAX = 60   # 归档保留 60 个交易日（≈3 个月）：与 bt_data 缓存同步，支撑回测样本
 # 开盘啦 vs 东财 涨停池家数偏差告警阈值（家）
 ZT_DIFF_ALERT = int(os.environ.get("ZT_DIFF_ALERT") or 5)
 

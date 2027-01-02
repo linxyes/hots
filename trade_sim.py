@@ -75,11 +75,12 @@ SETUP_STACK_BONUS = 8       # 每多命中一式共振的加分（最多计 3 �
 SETUP_MAX_COUNT = 3         # 共振计分上限（第 4 式起不再加分，仅作提示文本）
 # A股盘中证据强度排序：放量突破/竞价抢筹(右侧确认) > 尾盘强证据 > 回踩承接/蓄势(需次日验证)
 SETUP_WEIGHT = {"竞价抢筹": 24, "二次突破": 24, "尾盘突袭": 22,
-                "均线承接": 20, "弱转强": 20, "横盘蓄势": 20}
+                "竞价弱转强": 22, "均线承接": 20, "弱转强": 20, "横盘蓄势": 20}
 # A股证据族：同一动作的重复标签（放量突破=竞价抢筹/二次突破；回踩承接=均线承接/弱转强/横盘蓄势；
 # 尾盘=尾盘突袭）共振只给少量加分；跨族共振（如 弱转强+二次突破）才是独立证据，给足共振分。
 SETUP_FAMILY = {"竞价抢筹": "突破", "二次突破": "突破", "尾盘突袭": "尾盘",
-                "尾盘异动": "尾盘", "均线承接": "承接", "弱转强": "承接", "横盘蓄势": "承接"}
+                "尾盘异动": "尾盘", "竞价弱转强": "超预期",
+                "均线承接": "承接", "弱转强": "承接", "横盘蓄势": "承接"}
 SETUP_SAME_FAMILY_BONUS = 4    # 同族共振加分
 CNF_TIER_NO_SETUP = 0.85       # 确认度系数：未命中六式确认买点（降权参与排行，不占前排）
 CNF_TIER_PROMPT = 0.92         # 确认度系数：仅尾盘异动提示档（证据不足，小幅降权）
@@ -118,6 +119,26 @@ AUCTION_MIN_CHG = 2.0                   # 龙头竞价涨幅下限 %
 AUCTION_BOARDS_MAX = 3                  # 竞价打板不做 4 板及以上
 ALL_CODES_CACHE = "all_codes.json"       # 全市场代码表缓存（腾讯排行接口分页，一日一次）
 MKT_OPEN_END = 930                       # 9:25–9:30 撮合等待段（全市场开盘价快照取数窗口上界）
+
+# ---- 竞价弱转强 v3（隔日超预期；默认只提示不下单，阈值参数化待 ≥60 日回测校准）----
+WEAK_AUC_FROM, WEAK_AUC_TO = 920, 925       # 9:20–9:25 不可撤单期：判「超预期竞价」
+WEAK_CONFIRM_FROM, WEAK_CONFIRM_TO = 930, 942  # 9:30–9:42 开盘承接确认（9:42 截止，避开 9:44 观察轮）
+WEAK_E0 = {"炸板": -2.0, "断板": -3.5, "跌停": -4.0}   # 各弱档的「预期低开」基准 %
+WEAK_MIN_EXCESS = 2.5        # 超预期 := g − e0 ≥ 2.5pp（弱票不低开即超预期）
+WEAK_MIN_G, WEAK_MAX_G = -1.0, 7.0   # 竞价涨幅允许区间（>7% 一致性太强不追）
+WEAK_AUC_AMT = 500.0         # 竞价额门槛（万元）
+WEAK_T1_PULLBACK = 1.5       # 开盘后自高点回撤上限 %
+WEAK_T1_CHASE = 5.0          # 追高上限：现价 ≤ 竞价价×(1+5%)
+WEAK_T1_AMT = 1500.0         # 开盘后累计成交额门槛（万元）
+# 注：本线目前只提示不下单（样本 <60 交易日）；开仓接线需回测达标后再加
+
+# ---- 低位补涨龙（同题材成分内版，只提示）----
+DIP_THEME_DAYS = 3           # 主线连续 ≥3 日才找补涨
+DIP_MIN_CHG = 3.0            # 当日涨幅 ≥3%（非涨停）
+DIP_MIN_AMT = 10000.0        # 成交额 ≥1 亿（万元）
+DIP_LOW_POS = 0.40           # 60 日价格区间位置 ≤40%
+DIP_MIN_DD = 25.0            # 距 60 日高点回撤 ≥25%
+DIP_MAX_N = 10               # 只对前 10 只拉 60 日 K
 
 NEWS_POS = ("利好", "增持", "回购", "降准", "降息", "稳市", "支持", "获批", "超预期",
             "回暖", "净流入", "政策", "反弹", "提振", "签约", "中标")
@@ -3503,6 +3524,260 @@ def order_budget(equity, code, room=None, scale=1.0, stop_pct=None, risk=None, m
 
 # ---------------- 开盘集合竞价（9:15–9:25）打板 ----------------
 
+# ---------------- 竞价弱转强（隔日超预期，v3） ----------------
+def weak_pool(archive, prev_key):
+    """昨日弱档池（供次日竞价「超预期」比较，约 50–120 只）：
+      A 炸板弱：昨日封板后炸开（东财炸板池，按昨日日期取）
+      B 断板弱：前日连板（lbc≥2）→ 昨日断板（不在昨日涨停池）
+      D 跌停弱：昨日跌停（东财跌停池）
+    返回 {code: {"kind": "炸板"|"断板"|"跌停", "e0": float, "name": str}}。
+    C 类「高开低走」需全市场昨日日K，成本高，暂不做。"""
+    out = {}
+    prev = archive.get(prev_key) or {}
+    if not prev:
+        return out
+    zt_prev = set(str(c) for c in (prev.get("zt_codes") or []))
+    try:
+        _tc, zbs = fm.em_pool("getTopicZBPool", "fbt:asc", prev_key)
+    except Exception:
+        zbs = []
+    for c in zbs or []:
+        c = str(c)
+        if re.match(r"^(60|00|30)\d{4}$", c):
+            out[c] = {"kind": "炸板", "e0": WEAK_E0["炸板"], "name": ""}
+    # 断板：归档前一日连板名单 − 昨日涨停池（昨天重新涨停的不叫断板）
+    days = sorted(k for k in archive if len(k) == 8 and k.isdigit())
+    if prev_key in days:
+        i = days.index(prev_key)
+        if i > 0:
+            for row in ((archive.get(days[i - 1]) or {}).get("hn") or []):
+                if len(row) > 2 and re.match(r"^\d{6}$", str(row[1])) and int(row[2] or 0) >= 2:
+                    c = str(row[1])
+                    if c not in zt_prev and c not in out:
+                        out[c] = {"kind": "断板", "e0": WEAK_E0["断板"], "name": str(row[0] or "")}
+    try:
+        _tc, dts = fm.em_pool("getTopicDTPool", "fund:asc", prev_key)
+    except Exception:
+        dts = []
+    for c in dts or []:
+        c = str(c)
+        if re.match(r"^(60|00|30)\d{4}$", c) and c not in out:
+            out[c] = {"kind": "跌停", "e0": WEAK_E0["跌停"], "name": ""}
+    return out
+
+
+def weak_step(st, wp, quotes, dt, today, hm):
+    """竞价弱转强 v3（只提示不下单；样本 <60 交易日，阈值参数化待回测校准）：
+      9:20–9:25 竞价超预期（g − e0 ≥ 2.5pp、−1%≤g≤7%、竞价额达标）→ state=cand
+      9:25–9:30 竞价定格：记 auc_px；较首次观测回落 >0.5pp 判「假强」→ invalid
+      9:30–9:42 承接确认：不破开盘价、站上 VWAP、自高点回撤 ≤1.5%、累计成交额 ≥1500 万、追高 ≤+5% → t1
+      >9:42 未确认 → expired（当日不再评）
+    状态：st["weak_track"][today][code] = {name, kind, e0, g, excess, amt, state, t, auc_px, ...}"""
+    changed = False
+    tr = st.setdefault("weak_track", {}).setdefault(today, {})
+    if not wp or not (WEAK_AUC_FROM <= hm <= WEAK_CONFIRM_TO + 8):
+        return False
+    if WEAK_AUC_FROM <= hm < WEAK_AUC_TO:
+        for code, meta in wp.items():
+            q = quotes.get(code)
+            if not q or q["price"] <= 0 or (q.get("volume") or 0) <= 0:
+                continue
+            if not quote_time_ok(q.get("time"), today, hm):
+                continue
+            g = round((q["price"] / q["prev"] - 1) * 100, 2)
+            rec = tr.get(code)
+            if rec is None:
+                rec = {"code": code, "name": q.get("name") or meta.get("name") or code,
+                       "kind": meta["kind"], "e0": meta["e0"], "state": "watch",
+                       "g_first": g, "t": ""}
+                tr[code] = rec
+            rec["g"] = g
+            rec["excess"] = round(g - meta["e0"], 2)
+            rec["amt"] = round(q.get("amount") or 0, 0)
+            if rec["state"] != "watch":
+                continue
+            lu = q.get("limit_up") or q["prev"] * (1.2 if code.startswith("30") else 1.1)
+            if q["price"] >= lu * 0.999:          # 竞价一字/涨停价：排不到，不入样本
+                rec["state"] = "skip_limit"
+                continue
+            if rec["excess"] < WEAK_MIN_EXCESS or not (WEAK_MIN_G <= g <= WEAK_MAX_G):
+                continue
+            if (q.get("amount") or 0) < WEAK_AUC_AMT:
+                continue
+            rec["state"] = "cand"
+            rec["t"] = dt.strftime("%H:%M:%S")
+            changed = True
+            push_alert(st, dt, "竞价弱转强",
+                       "%s 竞价弱转强候选：%s（%s·%s弱，预期%+.1f%%）竞价%+.2f%%，超预期 %+.1fpp，竞价额%.0f万；"
+                       "9:30 后看承接（不破开盘价 + 站上均价）才确认" % (
+                           rec["t"], rec["name"], code, meta["kind"], meta["e0"], g, rec["excess"], rec["amt"]),
+                       "weak_cand_" + code)
+    elif 925 <= hm < WEAK_CONFIRM_FROM:
+        for code, rec in tr.items():
+            if rec.get("state") != "cand":
+                continue
+            q = quotes.get(code)
+            if q and q["price"] > 0 and quote_time_ok(q.get("time"), today, hm):
+                rec["auc_px"] = q["price"]
+                rec["auc_chg"] = round((q["price"] / q["prev"] - 1) * 100, 2)
+                # 9:20 不可撤单期还在往下走 → 虚挂撤单，判「假强」
+                if rec.get("g_first") is not None and rec["auc_chg"] < rec["g_first"] - 0.5:
+                    rec["state"] = "invalid"
+                    rec["t_invalid"] = dt.strftime("%H:%M:%S")
+                    changed = True
+                    push_alert(st, dt, "竞价弱转强",
+                               "%s 竞价回落失效：%s 9:20 竞价%+.2f%% → 9:25 %+.2f%%，不可撤单期回落 >0.5pp，判假强" % (
+                                   rec["t_invalid"], rec["name"], rec["g_first"], rec["auc_chg"]),
+                               "weak_invalid_" + code)
+    elif WEAK_CONFIRM_FROM <= hm <= WEAK_CONFIRM_TO:
+        for code, rec in tr.items():
+            if rec.get("state") != "cand":
+                continue
+            q = quotes.get(code)
+            if not q or q["price"] <= 0 or not quote_time_ok(q.get("time"), today, hm):
+                continue
+            op = q.get("open") or rec.get("auc_px") or 0
+            px = q["price"]
+            if op <= 0:
+                continue
+            if px < op * 0.995:                    # 破开盘价：承接失败
+                rec["state"] = "invalid"
+                rec["t_invalid"] = dt.strftime("%H:%M:%S")
+                changed = True
+                push_alert(st, dt, "竞价弱转强",
+                           "%s 竞价弱转强失效：%s 跌破开盘价 %.2f（现 %.2f），承接失败，当日不再评" % (
+                               rec["t_invalid"], rec["name"], op, px), "weak_invalid_" + code)
+                continue
+            if hm < 932:                           # 开盘满 2 分钟才确认（首笔噪声）
+                continue
+            vwap = q.get("vwap") or 0
+            hi = q.get("high") or px
+            pull = (hi - px) / hi * 100 if hi > 0 else 0
+            lu = q.get("limit_up") or q["prev"] * (1.2 if code.startswith("30") else 1.1)
+            auc_px = rec.get("auc_px") or op
+            ok = (px >= op * 0.995 and (vwap <= 0 or px >= vwap) and pull <= WEAK_T1_PULLBACK
+                  and (q.get("amount") or 0) >= WEAK_T1_AMT
+                  and px <= auc_px * (1 + WEAK_T1_CHASE / 100.0)
+                  and px < lu * 0.999)
+            if not ok:
+                continue
+            rec["state"] = "t1"
+            rec["t"] = dt.strftime("%H:%M:%S")
+            rec["t1_px"] = px
+            changed = True
+            push_alert(st, dt, "竞价弱转强",
+                       "%s 竞价弱转强 · 承接确认：%s（%s弱）开盘%+.2f%% 现价%.2f（%+.2f%%）站上均价、回撤%.1f%%、"
+                       "成交%.0f万；【只提示】样本不足 60 日，暂不自动开仓" % (
+                           rec["t"], rec["name"], rec["kind"], (op / q["prev"] - 1) * 100 if q.get("prev") else 0,
+                           px, (px / q["prev"] - 1) * 100 if q.get("prev") else 0, pull, q.get("amount") or 0),
+                       "weak_t1_" + code)
+    elif hm > WEAK_CONFIRM_TO:
+        for code, rec in tr.items():
+            if rec.get("state") == "cand":
+                rec["state"] = "expired"
+                changed = True
+    return changed
+
+
+# ---------------- 低位补涨龙（同题材成分内版，只提示） ----------------
+_BARS60 = {}
+
+
+def _bars60(sym):
+    """近 60 个交易日日K（前复权，独立缓存，不复用 _fetch_bars 的 20 根短缓存）。"""
+    key = (sym, day_key())
+    if key in _BARS60:
+        return _BARS60[key]
+    bars = []
+    try:
+        r = requests.get("https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get"
+                         "?param=%s,day,,,65,qfq" % sym, headers={"User-Agent": fm.UA}, timeout=8)
+        node = r.json()["data"][sym]
+        today_s = now_bj().strftime("%Y-%m-%d")
+        for x in (node.get("qfqday") or node.get("day") or []):
+            if len(x) < 5 or x[0] == today_s:
+                continue
+            try:
+                bars.append({"d": x[0], "c": float(x[2]), "h": float(x[3]), "l": float(x[4])})
+            except (TypeError, ValueError):
+                continue
+    except Exception:
+        bars = []
+    _BARS60[key] = bars
+    return bars
+
+
+def theme_streak(archive, snap, today):
+    """今日主线（快照 th 第一名）在归档里的连续出现天数（含今日）；今日/未来 key 不计。"""
+    th = snap.get("th") or []
+    if not th or not th[0]:
+        return "", 0
+    name = str(th[0][0])
+    n = 1
+    keys = sorted((k for k in archive if len(k) == 8 and k.isdigit() and k < today), reverse=True)
+    for k in keys[:8]:
+        a = (archive.get(k) or {}).get("th") or []
+        if a and str(a[0][0]) == name:
+            n += 1
+        else:
+            break
+    return name, n
+
+
+def dip_laggard_notify(st, snap, archive, quotes, dt, today, hm, cands, blocked):
+    """低位补涨龙（同题材成分内版，只提示）：主线连续 ≥3 日 → 同题材候选初筛（非涨停/涨幅≥3%/
+    成交额≥1亿/主力净入>0/未持仓未买）→ 仅前 10 只拉 60 日 K 确认「低位」→ 推「补涨龙观察」。
+    返回命中数。"""
+    if not cands:
+        return 0
+    name, n = theme_streak(archive, snap, today)
+    if n < DIP_THEME_DAYS:
+        return 0
+    pool = []
+    for c in cands:
+        if c.get("theme") != name:
+            continue
+        q = c.get("q") or {}
+        code = c["code"]
+        if code in blocked or "ST" in (c.get("name") or ""):
+            continue
+        if (q.get("chg") or 0) < DIP_MIN_CHG or (q.get("amount") or 0) < DIP_MIN_AMT:
+            continue
+        if (c.get("main") or 0) <= 0:
+            continue
+        lu = q.get("limit_up") or 0
+        if lu and (q.get("price") or 0) >= lu * 0.999:
+            continue
+        pool.append(c)
+    if not pool:
+        return 0
+    pool.sort(key=lambda c: -(c["q"].get("amount") or 0))
+    hits = 0
+    for c in pool[:DIP_MAX_N]:
+        code = c["code"]
+        bars = _bars60(_sym(code))
+        if len(bars) < 30:
+            continue
+        win = bars[-60:]
+        lo = min(b["l"] for b in win)
+        hi = max(b["h"] for b in win)
+        px = c["q"].get("price") or 0
+        if hi <= lo or px <= 0:
+            continue
+        pos = (px - lo) / (hi - lo)
+        dd = (hi - px) / hi * 100
+        if pos <= DIP_LOW_POS and dd >= DIP_MIN_DD:
+            hits += 1
+            push_alert(st, dt, "补涨龙观察",
+                       "低位补涨龙观察：%s(%s) 主线「%s」已 %d 日 · 今日%+.2f%% 成交额%.1f亿 主力%+.0f万 · "
+                       "60日位置%.0f%%（距高点-%.0f%%）→ 只提示：1~2 板介入，龙头退潮即走" % (
+                           c.get("name") or code, code, name, n, c["q"].get("chg") or 0,
+                           (c["q"].get("amount") or 0) / 10000.0, (c.get("main") or 0) / 1e4,
+                           pos * 100, dd),
+                       "dip_lag_" + code)
+    return hits
+
+
 def theme_auction_strength(pool, quotes):
     """按昨日主线分组统计竞价强度：竞价涨幅中位数、高开≥3% 家数、一字板家数、竞价额合计。"""
     groups = {}
@@ -3888,7 +4163,23 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
                 au_hint.extend(str(r[6] or "") for r in arr if len(r) > 6)
     close_codes = [o.get("code") for o in (st.get("close_orders") or [])
                    if o.get("status") == "pending" and o.get("date") == today]
-    codes = list(dict.fromkeys([c for c in hold_codes + close_codes + cand_hint + zt_prev + au_hint
+    # 竞价弱转强（9:20–9:42）：昨日弱档池每日只建一次（缓存进 state），代码并入行情抓取
+    weak_wp = {}
+    if trade_day and 915 <= hm <= 950:
+        _wpc = st.get("weak_pool") or {}
+        weak_wp = _wpc.get(today)
+        if weak_wp is None:
+            try:
+                weak_wp = weak_pool(archive, prev_key)
+            except Exception as e:
+                print("weak_pool fail: %s" % e, flush=True)
+                weak_wp = {}
+            _wpc[today] = weak_wp
+            st["weak_pool"] = {k: v for k, v in _wpc.items() if k == today}
+        weak_codes = list(weak_wp) if weak_wp else []
+    else:
+        weak_codes = []
+    codes = list(dict.fromkeys([c for c in hold_codes + close_codes + cand_hint + zt_prev + au_hint + weak_codes
                                 if c and re.match(r"^(60|00|30)\d{4}$", c)]))
     # 全市场竞价宽度（主板+创业板约 4600 只，700 只/批 ≈ 7 次请求，并入开盘啦取的涨停/隔日热点强势候选）：
     # 三次：9:21–9:23 竞价中段首个成功轮（竞价前）、9:25–9:30 开盘价定格（竞价）、9:32–9:34 开盘满 2 分钟（开盘，行情时间≥9:31:30）；
@@ -4097,6 +4388,13 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
     au_changed = False
     if trade_day and AUCTION_OPEN <= hm <= 945:
         au_changed = auction_step(st, snap, archive, quotes, dt, today, hm)
+    # 1.6) 竞价弱转强（隔日超预期）：9:20–9:25 判超预期 → 9:30–9:42 承接确认 → 9:42 截止（只提示）
+    if trade_day and weak_wp and 915 <= hm <= 950:
+        try:
+            if weak_step(st, weak_wp, quotes, dt, today, hm):
+                au_changed = True
+        except Exception as e:
+            print("weak_step skip: %s" % e, flush=True)
 
     can_enter = trade_now and (entry_window or hint_mode) and (not hard or hint_mode)
     max_board = max([int(t[4] or 0) for t in (snap.get("th") or [])[:4]] or [0])
@@ -4111,6 +4409,14 @@ def run(snap_path="market_latest.json", archive_path="archive.json", state_path=
         n_main_held = sum(1 for x in st["positions"] if (x.get("src") or "main") != "hot")
         held_themes = _held_themes(st["positions"])
         cool = st.get("cool") or {}
+
+        # 低位补涨龙（同题材成分内版）：只提示，不进候选、不下单
+        if trade_day and hm >= 930 and not post_close:
+            try:
+                dip_laggard_notify(st, snap, archive, quotes, dt, today, hm, cands,
+                                   set(hold_codes) | set(today_picks))
+            except Exception as e:
+                print("dip skip: %s" % e, flush=True)
 
         # 推荐候选（rec）：只看市场本身的标准（涨幅额度/均价/资金/回撤/板数/板块前排），
         # 不因模拟盘是否已持有、当日是否已买、主线是否已占而排除——推荐是给其他账户看的信号。
